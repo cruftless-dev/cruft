@@ -312,7 +312,7 @@ impl<'src> Scanner<'src> {
         let mut in_strip: Vec<bool> = vec![false; self.toks.len()];
         for (start, end) in &self.strips {
             for (idx, tok) in self.toks.iter().enumerate() {
-                if tok.span.start >= *start && tok.span.end <= *end {
+                if tok.span.start() >= *start && tok.span.end() <= *end {
                     in_strip[idx] = true;
                 }
             }
@@ -410,8 +410,8 @@ impl<'src> Scanner<'src> {
                 }
             }
             if all_unused {
-                let start = self.toks[i].span.start;
-                let end = self.toks[stmt_end_idx].span.end;
+                let start = self.toks[i].span.start();
+                let end = self.toks[stmt_end_idx].span.end();
                 new_strips.push((start, end));
             }
             i = stmt_end_idx + 1;
@@ -473,8 +473,8 @@ impl<'src> Scanner<'src> {
                         && matches!(self.toks[after_name].kind, TokenKind::Punct(Punct::Lt))
                     {
                         if let Some(close) = self.match_angle(after_name) {
-                            let start = self.toks[after_name].span.start;
-                            let end = self.toks[close].span.end;
+                            let start = self.toks[after_name].span.start();
+                            let end = self.toks[close].span.end();
                             self.strips.push((start, end));
 
                         }
@@ -487,8 +487,8 @@ impl<'src> Scanner<'src> {
                         && matches!(self.toks[after_name].kind, TokenKind::Punct(Punct::Lt))
                     {
                         if let Some(close) = self.match_angle(after_name) {
-                            let start = self.toks[after_name].span.start;
-                            let end = self.toks[close].span.end;
+                            let start = self.toks[after_name].span.start();
+                            let end = self.toks[close].span.end();
                             self.strips.push((start, end));
                         }
                     }
@@ -520,8 +520,8 @@ impl<'src> Scanner<'src> {
                         && matches!(self.toks[j].kind, TokenKind::Punct(Punct::LBrace))
                         && j > i
                     {
-                        let start = t.span.start;
-                        let end = self.toks[j - 1].span.end;
+                        let start = t.span.start();
+                        let end = self.toks[j - 1].span.end();
                         self.strips.push((start, end));
                     }
                 }
@@ -543,10 +543,10 @@ impl<'src> Scanner<'src> {
                                      requires synthesizing `this.x = x`, which the \
                                      type-eraser does not emit"
                                     .to_string(),
-                                pos: t.span.start,
+                                pos: t.span.start(),
                             });
                         }
-                        self.strips.push((t.span.start, t.span.end));
+                        self.strips.push((t.span.start(), t.span.end()));
                     }
                 }
 
@@ -663,11 +663,11 @@ impl<'src> Scanner<'src> {
                                         && matches!(&self.toks[i - 1].kind,
                                         TokenKind::Ident(n) if n == "function")
                                     {
-                                        self.toks[i - 1].span.start
+                                        self.toks[i - 1].span.start()
                                     } else {
-                                        t.span.start
+                                        t.span.start()
                                     };
-                                    let end = self.toks[k].span.end;
+                                    let end = self.toks[k].span.end();
                                     self.strips.push((start, end));
 
                                     return Ok(k + 1);
@@ -680,8 +680,8 @@ impl<'src> Scanner<'src> {
                 if name == "interface" && self.next_is_ident(i + 1) {
                     if let Some(brace_open) = self.find_punct(i + 2, Punct::LBrace) {
                         if let Some(brace_close) = self.match_braces(brace_open) {
-                            let start = t.span.start;
-                            let end = self.toks[brace_close].span.end;
+                            let start = t.span.start();
+                            let end = self.toks[brace_close].span.end();
                             self.strips.push((start, end));
                             return Ok(brace_close + 1);
                         }
@@ -690,8 +690,8 @@ impl<'src> Scanner<'src> {
 
                 if name == "type" && self.is_stmt_start(i) && self.next_is_ident(i + 1) {
                     if let Some(end_idx) = self.find_stmt_end(i + 2) {
-                        let start = t.span.start;
-                        let end = self.toks[end_idx].span.end;
+                        let start = t.span.start();
+                        let end = self.toks[end_idx].span.end();
                         self.strips.push((start, end));
                         return Ok(end_idx + 1);
                     }
@@ -704,8 +704,8 @@ impl<'src> Scanner<'src> {
                     && matches!(&self.toks[i + 2].kind, TokenKind::Punct(Punct::Assign))
                 {
                     if let Some(end_idx) = self.find_stmt_end(i + 1) {
-                        let start = t.span.start;
-                        let end = self.toks[end_idx].span.end;
+                        let start = t.span.start();
+                        let end = self.toks[end_idx].span.end();
                         self.strips.push((start, end));
                         return Ok(end_idx + 1);
                     }
@@ -723,8 +723,8 @@ impl<'src> Scanner<'src> {
                                 && matches!(&self.toks[i + 3].kind, TokenKind::Ident(n) if n == "from")))))
                 {
                     if let Some(end_idx) = self.find_stmt_end(i + 1) {
-                        let start = t.span.start;
-                        let end = self.toks[end_idx].span.end;
+                        let start = t.span.start();
+                        let end = self.toks[end_idx].span.end();
                         self.strips.push((start, end));
                         return Ok(end_idx + 1);
                     }
@@ -752,8 +752,8 @@ impl<'src> Scanner<'src> {
                                 }
                                 break;
                             }
-                            let start = self.toks[start_idx].span.start;
-                            let end = self.toks[brace_close].span.end;
+                            let start = self.toks[start_idx].span.start();
+                            let end = self.toks[brace_close].span.end();
                             if is_ambient {
 
                                 self.strips.push((start, end));
@@ -783,7 +783,7 @@ impl<'src> Scanner<'src> {
                                          namespace requires lowering to a runtime object, \
                                          which the type-eraser does not emit"
                                         .to_string(),
-                                    pos: t.span.start,
+                                    pos: t.span.start(),
                                 });
                             }
                         }
@@ -795,8 +795,8 @@ impl<'src> Scanner<'src> {
                         Some(tk) if matches!(&tk.kind, TokenKind::Ident(n) if n == "enum"));
                     if !next_is_enum {
                         if let Some(end_idx) = self.find_stmt_end(i + 1) {
-                            let start = t.span.start;
-                            let end = self.toks[end_idx].span.end;
+                            let start = t.span.start();
+                            let end = self.toks[end_idx].span.end();
                             self.strips.push((start, end));
                             return Ok(end_idx + 1);
                         }
@@ -808,24 +808,24 @@ impl<'src> Scanner<'src> {
                     && self.is_expr_terminator(i - 1)
                     && !self.in_module_specifier_alias(i)
                 {
-                    let type_start = t.span.start;
+                    let type_start = t.span.start();
                     let after = self.skip_type(i + 1);
                     let type_end = if after > i + 1 {
-                        self.toks[after - 1].span.end
+                        self.toks[after - 1].span.end()
                     } else {
-                        t.span.end
+                        t.span.end()
                     };
                     self.strips.push((type_start, type_end));
                     return Ok(after);
                 }
 
                 if name == "satisfies" && i > 0 && self.is_expr_terminator(i - 1) {
-                    let type_start = t.span.start;
+                    let type_start = t.span.start();
                     let after = self.skip_type(i + 1);
                     let type_end = if after > i + 1 {
-                        self.toks[after - 1].span.end
+                        self.toks[after - 1].span.end()
                     } else {
-                        t.span.end
+                        t.span.end()
                     };
                     self.strips.push((type_start, type_end));
                     return Ok(after);
@@ -848,18 +848,18 @@ impl<'src> Scanner<'src> {
                 }
 
                 if self.is_annotation_colon(i) {
-                    let start = t.span.start;
+                    let start = t.span.start();
                     let after = self.skip_type(i + 1);
                     let end = if after > i + 1 {
-                        self.toks[after - 1].span.end
+                        self.toks[after - 1].span.end()
                     } else {
-                        t.span.end
+                        t.span.end()
                     };
                     self.strips.push((start, end));
 
                     if i > 0 {
                         if let TokenKind::Ident(nm) = &self.toks[i - 1].kind {
-                            let ty_text = &self.src[t.span.end..end];
+                            let ty_text = &self.src[t.span.end()..end];
                             self.witnesses.push(TypeWitness {
                                 kind: TypeWitnessKind::LocalBinding {
                                     name: nm.clone(),
@@ -883,7 +883,7 @@ impl<'src> Scanner<'src> {
                     && i > 0
                     && matches!(self.toks[i - 1].kind, TokenKind::Ident(_))
                 {
-                    self.strips.push((t.span.start, t.span.end));
+                    self.strips.push((t.span.start(), t.span.end()));
                     return Ok(i + 1);
                 }
 
@@ -900,7 +900,7 @@ impl<'src> Scanner<'src> {
             TokenKind::Punct(Punct::LogicalNot) => {
 
                 if i > 0 && self.is_expr_terminator(i - 1) && self.next_is_postfix_context(i + 1) {
-                    self.strips.push((t.span.start, t.span.end));
+                    self.strips.push((t.span.start(), t.span.end()));
                     return Ok(i + 1);
                 }
                 Ok(i + 1)
@@ -939,8 +939,8 @@ impl<'src> Scanner<'src> {
 
                         let prev_is_expr_terminator = i > 0 && self.is_expr_terminator(i - 1);
                         let _ = prev_is_expr_terminator;
-                        let start = self.toks[i].span.start;
-                        let end = self.toks[close].span.end;
+                        let start = self.toks[i].span.start();
+                        let end = self.toks[close].span.end();
                         self.strips.push((start, end));
                     }
 
@@ -950,8 +950,8 @@ impl<'src> Scanner<'src> {
                         && !matches!(self.toks[after].kind, TokenKind::Punct(Punct::LParen))
                         && self.token_can_start_angle_asserted_expr(after)
                     {
-                        let start = self.toks[i].span.start;
-                        let end = self.toks[close].span.end;
+                        let start = self.toks[i].span.start();
+                        let end = self.toks[close].span.end();
                         self.strips.push((start, end));
                     }
                 }

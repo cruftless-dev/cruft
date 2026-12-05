@@ -4,7 +4,7 @@ publish.workspace = true
 name = "rusty-js-punycode"
 version = "0.1.0"
 edition = "2021"
-description = "Hand-derived RFC 3492 Punycode (Bootstring) for Cruft."
+description = "Hand-derived RFC 3492 Punycode (Bootstring) substrate for cruftless."
 
 [lib]
 path = "src/lib.rs"

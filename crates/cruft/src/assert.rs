@@ -24,12 +24,17 @@ fn assertion_error_proto(rt: &Runtime) -> Option<ObjectRef> {
 
 fn build_assertion_error(rt: &mut Runtime, msg: String) -> Value {
     let proto = assertion_error_proto(rt);
-    let mut o = Object::new_ordinary();
-    o.internal_kind = InternalKind::Error;
+    let stack_message = msg.clone();
+
+    let id =
+        rusty_js_runtime::intrinsics::make_error_instance(rt, "Error", &msg).unwrap_or_else(|| {
+            let mut o = Object::new_ordinary();
+            o.internal_kind = InternalKind::Error;
+            rt.alloc_object(o)
+        });
     if let Some(p) = proto {
-        o.proto = Some(p);
+        rt.set_object_prototype_internal(id, Some(p));
     }
-    let id = rt.alloc_object(o);
     rt.object_set(
         id,
         "name".into(),
@@ -49,6 +54,23 @@ fn build_assertion_error(rt: &mut Runtime, msg: String) -> Value {
             "ERR_ASSERTION",
         ))),
     );
+
+    if let Some(desc) = rt.obj(id).get_own("__error_stack__") {
+        if let Value::String(stack) = &desc.value {
+            let tail = stack
+                .as_str()
+                .find("\n    at ")
+                .map(|at| &stack.as_str()[at..])
+                .unwrap_or("");
+            rt.set_engine_sentinel(
+                id,
+                "__error_stack__",
+                Value::String(Rc::new(rusty_js_runtime::value::JsString::from(format!(
+                    "AssertionError: {stack_message}{tail}"
+                )))),
+            );
+        }
+    }
     Value::Object(id)
 }
 
@@ -115,30 +137,7 @@ fn node_code_type_error_value(rt: &mut Runtime, code: &str, msg: &str) -> Value 
 }
 
 fn invalid_fn_arg_suffix(rt: &Runtime, v: &Value) -> String {
-    match v {
-        Value::String(s) => format!(" Received type string ('{}')", s.as_str()),
-        Value::Number(_) => {
-            format!(
-                " Received type number ({})",
-                abstract_ops::to_string(v).as_str()
-            )
-        }
-        Value::Boolean(b) => format!(" Received type boolean ({b})"),
-        Value::Null => " Received null".into(),
-        Value::Undefined => " Received undefined".into(),
-        Value::Object(id) => {
-            let name = match &rt.obj(*id).internal_kind {
-                InternalKind::Array => "Array",
-                InternalKind::RegExp(_) => "RegExp",
-                InternalKind::Function(_)
-                | InternalKind::Closure(_)
-                | InternalKind::BoundFunction(_) => "Function",
-                _ => "Object",
-            };
-            format!(" Received an instance of {name}")
-        }
-        _ => format!(" Received {}", abstract_ops::to_string(v).as_str()),
-    }
+    rusty_js_runtime::node_received::received_suffix(rt, Some(v))
 }
 
 fn validate_assert_callable_fn(rt: &mut Runtime, f: &Value) -> Result<(), RuntimeError> {
@@ -226,6 +225,9 @@ fn assert_instance_diff(rt: &Runtime) -> Option<String> {
 }
 
 fn assert_instance_skip_prototype(rt: &Runtime) -> bool {
+    if UTIL_DEEP_EQUAL_SKIP_PROTOTYPE.with(|flag| flag.get()) {
+        return true;
+    }
     match rt.current_this() {
         Value::Object(id) => matches!(
             rt.object_get(id, "__assert_skip_prototype"),
@@ -233,6 +235,10 @@ fn assert_instance_skip_prototype(rt: &Runtime) -> bool {
         ),
         _ => false,
     }
+}
+
+thread_local! {
+    static UTIL_DEEP_EQUAL_SKIP_PROTOTYPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn missing_args_error(rt: &mut Runtime) -> RuntimeError {
@@ -354,6 +360,62 @@ fn assert_scalar_display(value: &Value) -> String {
     }
 }
 
+fn resolved_assert_message(
+    rt: &mut Runtime,
+    args: &[Value],
+    idx: usize,
+    operator: &str,
+    fallback: &str,
+) -> Result<String, RuntimeError> {
+    let message = args.get(idx).cloned().unwrap_or(Value::Undefined);
+    if rt.is_callable(&message) || custom_error_message_arg(rt, args, idx).is_some() {
+        if args.len() > idx + 1 {
+            let description = if rt.is_callable(&message) {
+                let name = match &message {
+                    Value::Object(id) => abstract_ops::to_string(&rt.object_get(*id, "name")),
+                    _ => abstract_ops::to_string(&message),
+                };
+                format!("function \"{}\"", name.as_str())
+            } else {
+                crate::util::inspect_default(rt, &message)
+            };
+            return Err(node_code_type_error(rt, "ERR_AMBIGUOUS_ARGUMENT", &format!(
+                "The \"message\" argument is ambiguous. The error message with {description} has trailing arguments that would be ignored."
+            )));
+        }
+        if !rt.is_callable(&message) {
+            return Err(RuntimeError::Thrown(message));
+        }
+        let receiver = rt.alloc_object(Object::new_array());
+        rt.object_set(receiver, "0".into(), message.clone());
+
+        if let Ok(Value::String(text)) =
+            rt.call_function(message, Value::Object(receiver), args[..idx].to_vec())
+        {
+            return Ok(text.as_str().to_string());
+        }
+        return Ok(format!(
+            "{} {operator} {}",
+            crate::util::inspect_default(rt, &args[0]),
+            crate::util::inspect_default(rt, &args[1])
+        ));
+    }
+    match &message {
+        Value::Undefined | Value::Null => Ok(fallback.to_string()),
+        Value::String(_) => Ok(arg_msg(args, idx, fallback)),
+        _ => {
+            let suffix = rusty_js_runtime::node_received::received_suffix(rt, Some(&message));
+            Err(node_code_type_error(
+                rt,
+                "ERR_INVALID_ARG_TYPE",
+                &format!(
+                    "The \"message\" argument must be one of type string or function.{suffix}"
+                ),
+            ))
+        }
+    }
+}
+
 fn custom_error_message_arg(rt: &Runtime, args: &[Value], idx: usize) -> Option<Value> {
     let Some(Value::Object(id)) = args.get(idx) else {
         return None;
@@ -415,11 +477,15 @@ fn assert_regex_default_msg(rt: &Runtime, args: &[Value], negated: bool) -> Stri
 
 fn assert_multiline_diff_lines(s: &str, marker: &str, limit: Option<usize>) -> String {
     let mut out = Vec::new();
-    let lines = s.split_inclusive('\n');
-    for (idx, line) in lines.take(limit.unwrap_or(usize::MAX)).enumerate() {
+    let lines: Vec<&str> = s
+        .split_inclusive('\n')
+        .take(limit.unwrap_or(usize::MAX))
+        .collect();
+    for (idx, line) in lines.iter().enumerate() {
         let escaped = line.replace('\n', "\\n");
         let pad = if idx == 0 { "" } else { "  " };
-        out.push(format!("{marker} {pad}'{escaped}' +"));
+        let continuation = if idx + 1 < lines.len() { " +" } else { "" };
+        out.push(format!("{marker} {pad}'{escaped}'{continuation}"));
     }
     out.join("\n")
 }
@@ -632,7 +698,20 @@ fn assert_simple_diff(
     (message, true)
 }
 
-fn assert_loose_deep_diff(rt: &mut Runtime, actual: &Value, expected: &Value) -> Option<String> {
+fn assert_loose_deep_diff(
+    rt: &mut Runtime,
+    actual: &Value,
+    expected: &Value,
+    diff: Option<&str>,
+) -> Option<String> {
+    if matches!(actual, Value::String(s) if s.as_str().contains('\n'))
+        || matches!(expected, Value::String(s) if s.as_str().contains('\n'))
+        || (matches!(diff, Some("simple"))
+            && matches!(actual, Value::String(_))
+            && matches!(expected, Value::String(_)))
+    {
+        return None;
+    }
     let ia = crate::util::inspect_for_assert_diff(rt, actual)?;
     let ib = crate::util::inspect_for_assert_diff(rt, expected)?;
     Some(format!(
@@ -646,6 +725,9 @@ fn assert_negated_single_message(
     operator: &str,
     actual: &Value,
 ) -> Option<String> {
+    if matches!(actual, Value::String(s) if s.as_str().contains('\n')) {
+        return None;
+    }
     let mut base = match operator {
         "notDeepStrictEqual" => "Expected \"actual\" not to be strictly deep-equal to:",
         "notStrictEqual" => "Expected \"actual\" to be strictly unequal to:",
@@ -657,6 +739,9 @@ fn assert_negated_single_message(
     }
     let ia = crate::util::inspect_for_assert_diff(rt, actual)?;
     let lines: Vec<&str> = ia.split('\n').collect();
+    if lines.len() > 50 && assert_instance_diff(rt).as_deref() != Some("full") {
+        return Some(format!("{base}\n\n{}\n...\n", lines[..46].join("\n")));
+    }
     if lines.len() == 1 {
         let sep = if lines[0].chars().count() > 5 {
             "\n\n"
@@ -699,6 +784,73 @@ fn assert_readable_operator(operator: &str) -> Option<&'static str> {
     }
 }
 
+fn project_error_for_diff(
+    rt: &mut Runtime,
+    id: ObjectRef,
+    seen: &mut HashMap<ObjectRef, ObjectRef>,
+) -> ObjectRef {
+    if let Some(copy) = seen.get(&id) {
+        return *copy;
+    }
+    let mut object = Object::new_ordinary();
+    object.proto = rt.obj(id).proto;
+    object.internal_kind = InternalKind::Error;
+    for key in rt.obj(id).string_keys() {
+        if let Some(desc) = rt.obj(id).get_own(key) {
+            if key != "stack" && (desc.enumerable || matches!(key, "name" | "message" | "cause")) {
+                object.insert_str(key, desc.clone());
+            }
+        }
+    }
+    for (key, desc) in &rt.obj(id).properties {
+        if matches!(key, PropertyKey::Symbol(_)) && desc.enumerable {
+            object.properties.insert(key.clone(), desc.clone());
+        }
+    }
+
+    object.set_own_internal("stack".into(), Value::Undefined);
+    let copy = rt.alloc_object(object);
+    let _root = rt.push_temporary_value_roots(&[Value::Object(copy)]);
+    seen.insert(id, copy);
+    if let Some(mut cause) = rt.obj(copy).get_own("cause").cloned() {
+        if let Value::Object(child) = cause.value {
+            if matches!(rt.obj(child).internal_kind, InternalKind::Error) {
+                cause.value = Value::Object(project_error_for_diff(rt, child, seen));
+                rt.obj_mut(copy).insert_str("cause", cause);
+            }
+        }
+    }
+    copy
+}
+
+fn inspect_assert_pair(
+    rt: &mut Runtime,
+    actual: &Value,
+    expected: &Value,
+) -> Option<(String, String)> {
+    let _inputs = rt.push_temporary_value_roots(&[actual.clone(), expected.clone()]);
+    let (mut actual, mut expected) = (actual.clone(), expected.clone());
+    if let (Value::Object(a), Value::Object(b)) = (&actual, &expected) {
+        if matches!(rt.obj(*a).internal_kind, InternalKind::Error)
+            && matches!(rt.obj(*b).internal_kind, InternalKind::Error)
+        {
+            let (a, b) = (*a, *b);
+            actual = Value::Object(project_error_for_diff(rt, a, &mut HashMap::new()));
+            let _actual = rt.push_temporary_value_roots(&[actual.clone()]);
+            expected = Value::Object(project_error_for_diff(rt, b, &mut HashMap::new()));
+            let _expected = rt.push_temporary_value_roots(&[expected.clone()]);
+            return Some((
+                crate::util::inspect_for_assert_diff(rt, &actual)?,
+                crate::util::inspect_for_assert_diff(rt, &expected)?,
+            ));
+        }
+    }
+    Some((
+        crate::util::inspect_for_assert_diff(rt, &actual)?,
+        crate::util::inspect_for_assert_diff(rt, &expected)?,
+    ))
+}
+
 fn assert_structural_diff(
     rt: &mut Runtime,
     actual: &Value,
@@ -708,9 +860,13 @@ fn assert_structural_diff(
 ) -> Option<String> {
     let header_op = assert_readable_operator(operator)?;
 
+    if matches!((actual, expected), (Value::String(a), Value::String(b)) if a.as_str().contains('\n') || b.as_str().contains('\n'))
+    {
+        return None;
+    }
+
     let header = custom_message.unwrap_or(header_op);
-    let ia = crate::util::inspect_for_assert_diff(rt, actual)?;
-    let ib = crate::util::inspect_for_assert_diff(rt, expected)?;
+    let (ia, ib) = inspect_assert_pair(rt, actual, expected)?;
     let la: Vec<&str> = ia.split('\n').collect();
     let lb: Vec<&str> = ib.split('\n').collect();
 
@@ -736,6 +892,13 @@ fn assert_structural_diff(
 
         let ni_header =
             custom_message.unwrap_or("Values have same structure but are not reference-equal:");
+        if la.len() > 50 && assert_instance_diff(rt).as_deref() != Some("full") {
+            let body = la[..50].join("\n");
+            return Some(format!(
+                "{ni_header}\n\n... Skipped lines\n{body}\n...{}\n",
+                la.last()?
+            ));
+        }
         return Some(format!("{}\n\n{}\n", ni_header, ia));
     }
     let diff = myers_diff(&la, &lb, actual_is_object);
@@ -869,21 +1032,19 @@ fn generated_assert_message(
 
 fn if_error_display(rt: &Runtime, value: &Value) -> String {
     if let Value::Object(id) = value {
-        let message = match rt.object_get(*id, "message") {
-            Value::String(s) => s.as_str().to_string(),
-            _ => String::new(),
-        };
-        if !message.is_empty() {
-            return message;
-        }
-        if let Value::String(name) = rt.object_get(*id, "name") {
-            let name = name.as_str();
-            if !name.is_empty() && name != "Error" {
-                return name.to_string();
+        if let Value::String(message) = rt.object_get(*id, "message") {
+            if !message.as_str().is_empty() {
+                return message.as_str().to_string();
             }
+            if let Value::Object(ctor) = rt.object_get(*id, "constructor") {
+                if let Value::String(name) = rt.object_get(ctor, "name") {
+                    return name.as_str().to_string();
+                }
+            }
+            return String::new();
         }
     }
-    abstract_ops::to_string(value).as_str().to_string()
+    crate::util::inspect_default(rt, value)
 }
 
 fn async_assert_value_name(rt: &Runtime, v: &Value) -> String {
@@ -958,24 +1119,22 @@ fn accepted_async_assert_subject(rt: &Runtime, v: &Value) -> bool {
     rt.is_callable(&rt.object_get(*id, "then")) && rt.is_callable(&rt.object_get(*id, "catch"))
 }
 
-fn assert_rejects_expected_matches(rt: &Runtime, reason: &Value, expected: &Value) -> bool {
+fn assert_rejects_expected_matches(
+    rt: &mut Runtime,
+    reason: &Value,
+    expected: &Value,
+) -> Result<bool, RuntimeError> {
     match expected {
-        Value::Undefined => true,
-        Value::Object(_) if rt.is_callable(expected) => true,
+        Value::Undefined => Ok(true),
+        Value::Object(_) if rt.is_callable(expected) => Ok(true),
         Value::Object(expected_id) => {
-            let Value::Object(reason_id) = reason else {
-                return false;
-            };
-            for key in rt.ordinary_own_enumerable_string_keys(*expected_id) {
-                let ev = rt.object_get(*expected_id, &key);
-                let rv = rt.object_get(*reason_id, &key);
-                if !deep_equal(rt, &rv, &ev, true) {
-                    return false;
-                }
+            if matches!(rt.obj(*expected_id).internal_kind, InternalKind::RegExp(_)) {
+                return assert_throws_matcher_accepts(rt, reason, expected, &mut None);
             }
-            true
+
+            assert_object_matcher_accepts(rt, reason, *expected_id)
         }
-        _ => true,
+        _ => Ok(true),
     }
 }
 
@@ -998,15 +1157,43 @@ fn assert_rejects_mismatch_error(
             Value::String(Rc::new(rusty_js_runtime::value::JsString::from("rejects"))),
         );
         rt.object_set(*id, "generatedMessage".into(), Value::Boolean(generated));
-        rt.object_set(
+        rt.set_engine_sentinel(
             *id,
-            "stack".into(),
+            "__error_stack__",
             Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
                 "AssertionError [ERR_ASSERTION]\n    at Function.rejects",
             ))),
         );
     }
     err
+}
+
+fn annotate_assert_rejects_reason_stack(rt: &mut Runtime, reason: &Value) {
+    let Value::Object(id) = reason else {
+        return;
+    };
+    let Some(stack) = rt
+        .obj(*id)
+        .get_own("__error_stack__")
+        .and_then(|desc| match &desc.value {
+            Value::String(stack) => Some(stack.as_str().to_string()),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    if stack
+        .lines()
+        .any(|line| line.contains("at async assert.rejects"))
+    {
+        return;
+    }
+    let annotated = format!("{stack}\n    at async assert.rejects");
+    rt.set_engine_sentinel(
+        *id,
+        "__error_stack__",
+        Value::String(Rc::new(rusty_js_runtime::value::JsString::from(annotated))),
+    );
 }
 
 fn assert_rejects_caught_display(rt: &Runtime, reason: &Value) -> String {
@@ -1085,34 +1272,43 @@ fn does_not_throw_assertion_message(rt: &Runtime, args: &[Value], thrown: &Value
     };
     let details = match args.get(2) {
         Some(m) if !matches!(m, Value::Undefined) => {
-            format!(": {}", abstract_ops::to_string(m).as_str())
+            let rendered = match assert_error_name_message(rt, m) {
+                Some((name, message)) if !message.is_empty() => format!("{name}: {message}"),
+                Some((name, _)) => name,
+                None => abstract_ops::to_string(m).as_str().to_string(),
+            };
+            format!(": {rendered}")
         }
         _ => ".".to_string(),
     };
     format!("Got unwanted exception{details}\nActual message: \"{actual_message}\"")
 }
 
+fn assert_exception_string(rt: &mut Runtime, thrown: &Value) -> Result<Value, RuntimeError> {
+    if let Value::Object(receiver) = thrown {
+        let to_string = rt.object_get(*receiver, "toString");
+        if rt.is_callable(&to_string) {
+            return rt.call_function(to_string, thrown.clone(), Vec::new());
+        }
+    }
+    Ok(Value::String(Rc::new(
+        rusty_js_runtime::value::JsString::from(abstract_ops::to_string(thrown).as_str()),
+    )))
+}
+
 fn assert_throws_matcher_accepts(
     rt: &mut Runtime,
     thrown: &Value,
     matcher: &Value,
+    validation_result: &mut Option<Value>,
 ) -> Result<bool, RuntimeError> {
     if matches!(matcher, Value::Undefined) {
         return Ok(true);
     }
     if let Value::Object(id) = matcher {
         if matches!(rt.obj(*id).internal_kind, InternalKind::RegExp(_)) {
-            let input = match assert_error_name_message(rt, thrown) {
-                Some((name, message)) if !message.is_empty() => Value::String(Rc::new(
-                    rusty_js_runtime::value::JsString::from(format!("{name}: {message}")),
-                )),
-                Some((name, _)) => Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
-                    name.as_str(),
-                ))),
-                None => Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
-                    abstract_ops::to_string(thrown).as_str(),
-                ))),
-            };
+
+            let input = assert_exception_string(rt, thrown)?;
             let test = rt.object_get(*id, "test");
             let verdict = rt.call_function(test, Value::Object(*id), vec![input])?;
             return Ok(abstract_ops::to_boolean(&verdict));
@@ -1129,38 +1325,32 @@ fn assert_throws_matcher_accepts(
                 return Ok(true);
             }
         }
+
         if matches!(
             rt.obj(*id).internal_kind,
             InternalKind::Ordinary | InternalKind::Error
-        ) && !assert_object_matcher_is_assertion_expectation(rt, thrown, *id)
-        {
+        ) {
             return assert_object_matcher_accepts(rt, thrown, *id);
         }
     }
     if rt.is_callable(matcher) {
         let verdict = rt.call_function(matcher.clone(), Value::Undefined, vec![thrown.clone()])?;
-        return Ok(matches!(verdict, Value::Boolean(true)));
+        let accepted = matches!(verdict, Value::Boolean(true));
+        if !accepted {
+            *validation_result = Some(verdict);
+        }
+        return Ok(accepted);
+    }
+
+    if !matches!(matcher, Value::Undefined | Value::Null | Value::Object(_)) {
+        let suffix = invalid_fn_arg_suffix(rt, matcher);
+        return Err(node_code_type_error(
+            rt,
+            "ERR_INVALID_ARG_TYPE",
+            &format!("The \"error\" argument must be of type function or an instance of Error, RegExp, or Object.{suffix}"),
+        ));
     }
     Ok(true)
-}
-
-fn assert_object_matcher_is_assertion_expectation(
-    rt: &Runtime,
-    thrown: &Value,
-    id: ObjectRef,
-) -> bool {
-    let keys = rt.ordinary_own_enumerable_string_keys(id);
-    let thrown_is_assertion_error = matches!(
-        thrown,
-        Value::Object(actual)
-            if matches!(rt.object_get(*actual, "name"), Value::String(s) if s.as_str() == "AssertionError")
-                || matches!(rt.object_get(*actual, "code"), Value::String(s) if s.as_str() == "ERR_ASSERTION")
-    );
-    matches!(rt.object_get(id, "code"), Value::String(s) if s.as_str().starts_with("ERR_"))
-        || matches!(rt.object_get(id, "generatedMessage"), Value::Boolean(_))
-        || rt.obj(id).has_own_str("operator")
-        || matches!(rt.object_get(id, "name"), Value::String(s) if s.as_str() == "AssertionError")
-        || (thrown_is_assertion_error && keys.len() == 1 && keys[0] == "message")
 }
 
 fn assert_regexp_value_accepts(
@@ -1186,6 +1376,12 @@ fn assert_object_matcher_actual(rt: &Runtime, thrown: &Value, key: &str) -> Opti
             return Some(Value::String(Rc::new(
                 rusty_js_runtime::value::JsString::from(value.as_str()),
             )));
+        }
+    }
+
+    if key == "stack" {
+        if let Some(stack) = rt.obj(*id).get_own("__error_stack__") {
+            return Some(stack.value.clone());
         }
     }
     if rt.obj(*id).has_own_str(key) {
@@ -1222,7 +1418,9 @@ fn assert_object_matcher_accepts(
             return Ok(false);
         };
         if let Value::Object(regex) = expected {
-            if matches!(rt.obj(regex).internal_kind, InternalKind::RegExp(_)) {
+            if matches!(rt.obj(regex).internal_kind, InternalKind::RegExp(_))
+                && matches!(actual, Value::String(_))
+            {
                 if !assert_regexp_value_accepts(rt, regex, &actual)? {
                     return Ok(false);
                 }
@@ -1306,8 +1504,49 @@ fn assert_object_constructor_name(rt: &Runtime, value: &Value) -> Option<String>
     }
 }
 
-fn assert_throws_mismatch_error(rt: &mut Runtime, thrown: Value, matcher: Value) -> RuntimeError {
+fn assert_throws_mismatch_error(
+    rt: &mut Runtime,
+    thrown: Value,
+    matcher: Value,
+    message: Option<&Value>,
+    validation_result: Option<Value>,
+) -> RuntimeError {
+    if let Some(result) = validation_result {
+        let name = if let Value::Object(id) = &matcher {
+            match rt.object_get(*id, "name") {
+                Value::String(name) if !name.as_str().is_empty() => {
+                    format!(" \"{}\"", name.as_str())
+                }
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let rendered = crate::util::inspect_default(rt, &result);
+        let mut diagnostic = format!(
+            "The{name} validation function is expected to return \"true\". Received {rendered}"
+        );
+        if matches!(&thrown, Value::Object(id) if matches!(rt.obj(*id).internal_kind, InternalKind::Error))
+        {
+            let text = match assert_exception_string(rt, &thrown) {
+                Ok(text) => abstract_ops::to_string(&text).as_str().to_string(),
+                Err(error) => return error,
+            };
+            diagnostic.push_str(&format!("\n\nCaught error:\n\n{text}"));
+        }
+        return assert_error_with_fields(rt, diagnostic, thrown, matcher, "throws", true, None);
+    }
     if let Some(expected_name) = assert_matcher_constructor_name(rt, &matcher) {
+        let is_error = matches!(&thrown, Value::Object(id)
+            if matches!(rt.obj(*id).internal_kind, InternalKind::Error));
+        if !is_error {
+            let actual = crate::util::inspect_shallow_received(rt, &thrown);
+            return assert_error_with_fields(
+                rt,
+                format!("The error is expected to be an instance of \"{expected_name}\". Received \"{actual}\""),
+                thrown, matcher, "throws", true, assert_instance_diff(rt).as_deref(),
+            );
+        }
         let (actual_name, actual_message) =
             assert_error_name_message(rt, &thrown).unwrap_or_else(|| {
                 (
@@ -1316,10 +1555,15 @@ fn assert_throws_mismatch_error(rt: &mut Runtime, thrown: Value, matcher: Value)
                 )
             });
         let actual_name = assert_object_constructor_name(rt, &thrown).unwrap_or(actual_name);
+        let received = if actual_name == expected_name {
+            "an error with identical name but a different prototype.".to_string()
+        } else {
+            format!("\"{actual_name}\"")
+        };
         return assert_error_with_fields(
             rt,
             format!(
-                "The error is expected to be an instance of \"{expected_name}\". Received \"{actual_name}\"\n\nError message:\n\n{actual_message}"
+                "The error is expected to be an instance of \"{expected_name}\". Received {received}\n\nError message:\n\n{actual_message}"
             ),
             thrown,
             matcher,
@@ -1328,7 +1572,134 @@ fn assert_throws_mismatch_error(rt: &mut Runtime, thrown: Value, matcher: Value)
             assert_instance_diff(rt).as_deref(),
         );
     }
+    if let Value::Object(id) = &matcher {
+        if matches!(
+            rt.obj(*id).internal_kind,
+            InternalKind::Ordinary | InternalKind::Error
+        ) {
+            return assert_object_mismatch_error(rt, thrown.clone(), *id, message);
+        }
+    }
     assertion_error(rt, "Thrown error did not match.".into())
+}
+
+fn assert_object_mismatch_error(
+    rt: &mut Runtime,
+    thrown: Value,
+    expected_id: ObjectRef,
+    custom: Option<&Value>,
+) -> RuntimeError {
+    let custom = custom.filter(|value| abstract_ops::to_boolean(value));
+    if !matches!(thrown, Value::Object(_)) {
+        let header = custom.map(|value| match assert_error_name_message(rt, value) {
+            Some((name, message)) => format!("{name}: {message}"),
+            None => abstract_ops::to_string(value).as_str().to_string(),
+        });
+        let expected = Value::Object(expected_id);
+        let message =
+            assert_structural_diff(rt, &thrown, &expected, "deepStrictEqual", header.as_deref())
+                .unwrap_or_else(|| "Thrown error did not match.".into());
+        return assert_error_with_fields(
+            rt,
+            message,
+            thrown,
+            expected,
+            "throws",
+            custom.is_none(),
+            None,
+        );
+    }
+    if let Some(value) = custom {
+        if let Value::Object(id) = value {
+            if matches!(rt.obj(*id).internal_kind, InternalKind::Error)
+                || assert_object_looks_error_branded(rt, *id)
+            {
+                return RuntimeError::Thrown(value.clone());
+            }
+        }
+        let message = abstract_ops::to_string(value).as_str().to_string();
+        return assert_error_with_fields(
+            rt,
+            message,
+            thrown,
+            Value::Object(expected_id),
+            "throws",
+            false,
+            None,
+        );
+    }
+
+    let _ = rt.run_script(
+        "globalThis.__cruft_assert_comparison_ctor = class Comparison {};",
+        "cruft:internal/assert/comparison.js",
+    );
+    let ctor = rt.global_get("__cruft_assert_comparison_ctor");
+    let _ = rt.run_script(
+        "delete globalThis.__cruft_assert_comparison_ctor;",
+        "cruft:internal/assert/comparison-cleanup.js",
+    );
+    let proto = match &ctor {
+        Value::Object(c) => match rt.object_get(*c, "prototype") {
+            Value::Object(p) => Some(p),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut keys = rt.ordinary_own_enumerable_string_keys(expected_id);
+    if matches!(rt.obj(expected_id).internal_kind, InternalKind::Error) {
+        for key in ["name", "message"] {
+            if !keys.iter().any(|k| k == key) {
+                keys.push(key.into());
+            }
+        }
+    }
+    let actual_cmp = new_object(rt);
+    let expected_cmp = new_object(rt);
+    let _roots = rt.push_temporary_value_roots(&[
+        thrown.clone(),
+        Value::Object(expected_id),
+        Value::Object(actual_cmp),
+        Value::Object(expected_cmp),
+        ctor.clone(),
+    ]);
+    if let Some(proto) = proto {
+        rt.obj_mut(actual_cmp).proto = Some(proto);
+        rt.obj_mut(expected_cmp).proto = Some(proto);
+    }
+    for key in &keys {
+        let actual = assert_object_matcher_actual(rt, &thrown, key);
+        if let Some(actual) = &actual {
+            rt.object_set(actual_cmp, key.clone().into(), actual.clone());
+        }
+        let expected = rt.object_get(expected_id, key);
+        let shown = match (&expected, &actual) {
+            (Value::Object(regex), Some(actual @ Value::String(_)))
+                if matches!(rt.obj(*regex).internal_kind, InternalKind::RegExp(_))
+                    && assert_regexp_value_accepts(rt, *regex, actual).unwrap_or(false) =>
+            {
+                actual.clone()
+            }
+            _ => expected,
+        };
+        rt.object_set(expected_cmp, key.clone().into(), shown);
+    }
+    let message = assert_structural_diff(
+        rt,
+        &Value::Object(actual_cmp),
+        &Value::Object(expected_cmp),
+        "deepStrictEqual",
+        None,
+    )
+    .unwrap_or_else(|| "Thrown error did not match.".into());
+    assert_error_with_fields(
+        rt,
+        message,
+        thrown,
+        Value::Object(expected_id),
+        "throws",
+        true,
+        None,
+    )
 }
 
 fn suppressed_rejected_promise(rt: &mut Runtime, reason: Value) -> Result<Value, RuntimeError> {
@@ -1353,24 +1724,41 @@ fn ok_impl(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
     if abstract_ops::to_boolean(&v) {
         Ok(Value::Undefined)
     } else {
-        if let Some(err) = custom_error_message_arg(rt, args, 1) {
-            return Err(RuntimeError::Thrown(err));
-        }
-        let msg = if args.len() > 1 && !matches!(args.get(1), Some(Value::Undefined)) {
-            arg_msg(args, 1, "assertion failed")
+        let generated = matches!(args.get(1), None | Some(Value::Undefined | Value::Null));
+        let msg = if !generated {
+            let mut message_args = vec![v.clone(), Value::Boolean(true)];
+            message_args.extend_from_slice(&args[1..]);
+            resolved_assert_message(rt, &message_args, 2, "==", "assertion failed")?
         } else if args.is_empty() {
             "No value argument passed to `assert.ok()`".into()
-        } else if matches!(v, Value::Null) {
-            let rendered_args = if args.len() > 1 {
-                "assert.ok(null, undefined)"
-            } else {
-                "assert.ok(null)"
-            };
-            format!("The expression evaluated to a falsy value:\n\n  {rendered_args}\n")
+        } else if let Some(expression) = rt.active_invocation_expression() {
+            let expression: String = expression
+                .chars()
+                .map(|ch| match ch {
+                    '\u{0008}' => "\\b".to_string(),
+                    '\u{000c}' => "\\f".to_string(),
+                    '\t' | '\n' | '\r' => ch.to_string(),
+                    '\u{0000}'..='\u{001f}' => format!("\\u{:04x}", ch as u32),
+                    _ => ch.to_string(),
+                })
+                .collect();
+            format!("The expression evaluated to a falsy value:\n\n  {expression}\n")
         } else {
             "assertion failed".into()
         };
-        Err(assertion_error(rt, msg))
+        let error = assertion_error(rt, msg);
+
+        if let RuntimeError::Thrown(Value::Object(id)) = &error {
+            rt.object_set(*id, "generatedMessage".into(), Value::Boolean(generated));
+            rt.object_set(
+                *id,
+                "operator".into(),
+                Value::String(Rc::new(rusty_js_runtime::value::JsString::from("=="))),
+            );
+            rt.object_set(*id, "actual".into(), v.clone());
+            rt.object_set(*id, "expected".into(), Value::Boolean(true));
+        }
+        Err(error)
     }
 }
 
@@ -1447,12 +1835,16 @@ fn assert_compare_value(rt: &mut Runtime, value: &Value) -> Result<Value, Runtim
     Ok(Value::Object(id))
 }
 
-fn deep_equal_checked(
+pub fn deep_equal_checked(
     rt: &mut Runtime,
     a: &Value,
     b: &Value,
     strict: bool,
 ) -> Result<bool, RuntimeError> {
+
+    if strict && strict_eq(a, b) {
+        return Ok(true);
+    }
     assert_proxy_own_keys_preflight(rt, a)?;
     assert_proxy_own_keys_preflight(rt, b)?;
     let a = assert_compare_value(rt, a)?;
@@ -1460,7 +1852,100 @@ fn deep_equal_checked(
     Ok(deep_equal(rt, &a, &b, strict))
 }
 
-fn partial_deep_equal_checked(
+pub fn deep_equal_checked_skip_prototype(
+    rt: &mut Runtime,
+    a: &Value,
+    b: &Value,
+    strict: bool,
+    skip_prototype: bool,
+) -> Result<bool, RuntimeError> {
+    UTIL_DEEP_EQUAL_SKIP_PROTOTYPE.with(|flag| {
+        let previous = flag.replace(skip_prototype);
+        let result = deep_equal_checked(rt, a, b, strict);
+        flag.set(previous);
+        result
+    })
+}
+
+fn deep_equal_crypto_key_object(rt: &Runtime, a: ObjectRef, b: ObjectRef) -> Option<bool> {
+    let slot = |id, name: &str| {
+        rt.obj(id)
+            .private_members()
+            .and_then(|members| members.fields.get(name))
+            .cloned()
+            .unwrap_or(Value::Undefined)
+    };
+    let a_key = matches!(slot(a, "__cruft_key_object"), Value::Boolean(true));
+    let b_key = matches!(slot(b, "__cruft_key_object"), Value::Boolean(true));
+    if !a_key && !b_key {
+        return None;
+    }
+    if !(a_key && b_key) {
+        return Some(false);
+    }
+    let a_type = slot(a, "__cruft_key_type");
+    let same_type = strict_eq(&a_type, &slot(b, "__cruft_key_type"));
+    let material_key = if matches!(a_type, Value::String(ref kind) if kind.as_str() == "secret") {
+        "__cruft_key_bytes"
+    } else {
+        "__cruft_key_pem"
+    };
+    Some(same_type && strict_eq(&slot(a, material_key), &slot(b, material_key)))
+}
+
+fn deep_equal_webcrypto_key_material(rt: &Runtime, a: ObjectRef, b: ObjectRef) -> Option<bool> {
+    match (
+        rusty_js_runtime::crypto_key_slot(rt, a, "token"),
+        rusty_js_runtime::crypto_key_slot(rt, b, "token"),
+    ) {
+        (Value::Undefined, Value::Undefined) => None,
+        (Value::Object(left), Value::Object(right)) => {
+            if left == right {
+
+                Some(webcrypto_key_slots_equal(rt, a, b))
+            } else {
+                Some(false)
+            }
+        }
+        _ => Some(false),
+    }
+}
+
+fn webcrypto_key_slots_equal(rt: &Runtime, a: ObjectRef, b: ObjectRef) -> bool {
+    let slot = |o, n| rusty_js_runtime::crypto_key_slot(rt, o, n);
+    strict_eq(&slot(a, "type"), &slot(b, "type"))
+        && strict_eq(&slot(a, "extractable"), &slot(b, "extractable"))
+        && plain_value_signature(rt, &slot(a, "usages"), 0)
+            == plain_value_signature(rt, &slot(b, "usages"), 0)
+        && plain_value_signature(rt, &slot(a, "algorithm"), 0)
+            == plain_value_signature(rt, &slot(b, "algorithm"), 0)
+}
+
+fn plain_value_signature(rt: &Runtime, v: &Value, depth: usize) -> String {
+    if depth > 4 {
+        return "...".into();
+    }
+    match v {
+        Value::Object(o) => {
+            if let Some(bytes) = typed_array_raw_bytes(rt, *o) {
+                return format!("bytes{bytes:?}");
+            }
+            let mut out = String::from("{");
+            for key in rt.ordinary_own_enumerable_string_keys(*o) {
+                let child = rt.object_get(*o, &key);
+                out.push_str(&format!(
+                    "{key}:{};",
+                    plain_value_signature(rt, &child, depth + 1)
+                ));
+            }
+            out.push('}');
+            out
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+pub fn partial_deep_equal_checked(
     rt: &mut Runtime,
     actual: &Value,
     expected: &Value,
@@ -1522,6 +2007,7 @@ fn deep_equal_error(
     a: ObjectRef,
     b: ObjectRef,
     strict: bool,
+    partial: bool,
     memo: &mut DeepEqualMemo,
 ) -> Option<bool> {
     let a_is_error = assert_error_like(rt, a);
@@ -1532,6 +2018,11 @@ fn deep_equal_error(
     if a_is_error != b_is_error {
         return Some(false);
     }
+    let compare = if partial {
+        partial_deep_equal_inner
+    } else {
+        deep_equal_inner
+    };
     for key in ["name", "message"] {
         if !deep_equal_inner(
             rt,
@@ -1546,11 +2037,11 @@ fn deep_equal_error(
     for key in ["cause", "errors"] {
         let a_has = rt.obj(a).has_own_str(key);
         let b_has = rt.obj(b).has_own_str(key);
-        if a_has != b_has {
+        if (partial && b_has && !a_has) || (!partial && a_has != b_has) {
             return Some(false);
         }
-        if a_has
-            && !deep_equal_inner(
+        if b_has
+            && !compare(
                 rt,
                 &rt.object_get(a, key),
                 &rt.object_get(b, key),
@@ -1558,6 +2049,33 @@ fn deep_equal_error(
                 memo,
             )
         {
+            return Some(false);
+        }
+    }
+    let keys = |id| {
+        rt.ordinary_own_enumerable_property_keys(id)
+            .into_iter()
+            .filter(|key| strict || matches!(key, PropertyKey::String(_)))
+            .collect::<Vec<_>>()
+    };
+    let actual_keys = keys(a);
+    let expected_keys = keys(b);
+    if !partial && actual_keys.len() != expected_keys.len() {
+        return Some(false);
+    }
+    for key in expected_keys {
+        if !actual_keys.contains(&key) {
+            return Some(false);
+        }
+        let get = |id| match &key {
+            PropertyKey::String(name) => rt.object_get(id, name),
+            PropertyKey::Symbol(symbol) => rt
+                .obj(id)
+                .get_own_symbol(symbol)
+                .map(|desc| desc.value.clone())
+                .unwrap_or(Value::Undefined),
+        };
+        if !compare(rt, &get(a), &get(b), strict, memo) {
             return Some(false);
         }
     }
@@ -1631,21 +2149,41 @@ fn typed_array_raw_bytes(rt: &Runtime, id: ObjectRef) -> Option<Vec<u8>> {
 }
 
 fn binary_public_keys(rt: &Runtime, id: ObjectRef) -> Vec<String> {
+    let object = rt.obj(id);
+    let is_array = matches!(object.internal_kind, InternalKind::Array);
     let indexed_len = typed_array_len(rt, id);
-    rt.ordinary_own_enumerable_string_keys(id)
-        .into_iter()
-        .filter(|key| {
-            if matches!(key.as_str(), "length" | "byteLength") || key.starts_with("__") {
-                return false;
+    let is_typed_array = indexed_len.is_some();
+    let mut keys = Vec::new();
+
+    if let Some(shape) = object.shape.as_ref() {
+        for (name, _) in shape.iter_slots() {
+            let key = name.to_string();
+            if !key.starts_with("__")
+                && !matches!(key.as_str(), "length" | "byteLength")
+                && !indexed_len.is_some_and(|len| key.parse::<usize>().is_ok_and(|idx| idx < len))
+            {
+                keys.push(key);
             }
-            if let Some(len) = indexed_len {
-                if key.parse::<usize>().is_ok_and(|idx| idx < len) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect()
+        }
+    }
+    for (key, desc) in object.properties.iter() {
+        if !desc.enumerable || !key.is_string() {
+            continue;
+        }
+        let key = key.as_str();
+        if key == "__primitive__"
+            || key.starts_with("@@sym:")
+            || key.starts_with("__")
+            || matches!(key, "length" | "byteLength")
+            || (is_array && key == "length")
+            || (is_typed_array && matches!(key, "buffer" | "byteOffset" | "__kind" | "__ta_kind"))
+            || indexed_len.is_some_and(|len| key.parse::<usize>().is_ok_and(|idx| idx < len))
+        {
+            continue;
+        }
+        keys.push(key.to_string());
+    }
+    keys
 }
 
 #[derive(Clone, Default)]
@@ -1725,7 +2263,7 @@ fn deep_equal_binary_props(
             return false;
         }
     }
-    !strict || deep_equal_symbol_props(rt, a, b, strict, memo)
+    !strict || deep_equal_binary_symbol_props(rt, a, b, strict, memo)
 }
 
 fn partial_deep_equal_binary_props(
@@ -1753,6 +2291,53 @@ fn partial_deep_equal_binary_props(
         }
     }
     !strict || deep_equal_symbol_props(rt, actual, expected, strict, memo)
+}
+
+fn binary_public_symbol_keys(rt: &Runtime, id: ObjectRef) -> Vec<Rc<String>> {
+    rt.obj(id)
+        .properties
+        .iter()
+        .filter(|(_, desc)| desc.enumerable)
+        .filter_map(|(key, _)| match key {
+            PropertyKey::Symbol(symbol) => Some(symbol.clone()),
+            PropertyKey::String(key) if key.starts_with("@@sym:") => Some(Rc::new(key.clone())),
+            PropertyKey::String(_) => None,
+        })
+        .collect()
+}
+
+fn deep_equal_binary_symbol_props(
+    rt: &Runtime,
+    a: ObjectRef,
+    b: ObjectRef,
+    strict: bool,
+    memo: &mut DeepEqualMemo,
+) -> bool {
+    let ka = binary_public_symbol_keys(rt, a);
+    let kb = binary_public_symbol_keys(rt, b);
+    if ka.len() != kb.len() {
+        return false;
+    }
+    let sb: HashSet<&Rc<String>> = kb.iter().collect();
+    for sym in &ka {
+        if !sb.contains(sym) {
+            return false;
+        }
+        let av = rt
+            .obj(a)
+            .get_own_symbol(sym)
+            .map(|desc| desc.value.clone())
+            .unwrap_or(Value::Undefined);
+        let bv = rt
+            .obj(b)
+            .get_own_symbol(sym)
+            .map(|desc| desc.value.clone())
+            .unwrap_or(Value::Undefined);
+        if !deep_equal_inner(rt, &av, &bv, strict, memo) {
+            return false;
+        }
+    }
+    true
 }
 
 fn assert_public_string_keys(rt: &Runtime, id: ObjectRef, internal_slots: &[&str]) -> Vec<String> {
@@ -1878,41 +2463,56 @@ fn partial_deep_equal_array(
     let Value::Number(expected_len_num) = rt.object_get(expected, "length") else {
         return false;
     };
-    if actual_len_num != expected_len_num || actual_len_num < 0.0 {
+    if actual_len_num < expected_len_num || actual_len_num < 0.0 {
         return false;
     }
-    let len = actual_len_num as usize;
+    let actual_len = actual_len_num as usize;
+    let expected_len = expected_len_num as usize;
     let actual_keys = rt.ordinary_own_enumerable_string_keys(actual);
     let expected_keys = rt.ordinary_own_enumerable_string_keys(expected);
     let actual_indices: HashSet<usize> = actual_keys
         .iter()
-        .filter_map(|key| array_index_key(key, len))
+        .filter_map(|key| array_index_key(key, actual_len))
         .collect();
     let expected_indices: HashSet<usize> = expected_keys
         .iter()
-        .filter_map(|key| array_index_key(key, len))
+        .filter_map(|key| array_index_key(key, expected_len))
         .collect();
-    if actual_indices.is_subset(&expected_indices) || expected_indices.is_subset(&actual_indices) {
-        if actual_indices != expected_indices {
-            return false;
+
+    let mut next_actual = 0usize;
+    for expected_idx in 0..expected_len {
+        if !expected_indices.contains(&expected_idx) {
+            continue;
         }
-    }
-    for idx in actual_indices.intersection(&expected_indices) {
-        let key = idx.to_string();
-        if !partial_deep_equal_inner(
-            rt,
-            &rt.object_get(actual, &key),
-            &rt.object_get(expected, &key),
-            strict,
-            memo,
-        ) {
+        let expected_value = rt.object_get(expected, &expected_idx.to_string());
+        let mut found = false;
+        while next_actual < actual_len {
+            let actual_idx = next_actual;
+            next_actual += 1;
+            if !actual_indices.contains(&actual_idx) {
+                continue;
+            }
+            let mut candidate_memo = memo.clone();
+            if partial_deep_equal_inner(
+                rt,
+                &rt.object_get(actual, &actual_idx.to_string()),
+                &expected_value,
+                strict,
+                &mut candidate_memo,
+            ) {
+                *memo = candidate_memo;
+                found = true;
+                break;
+            }
+        }
+        if !found {
             return false;
         }
     }
     let actual_key_set: HashSet<&String> = actual_keys.iter().collect();
     for key in expected_keys
         .iter()
-        .filter(|key| array_index_key(key, len).is_none())
+        .filter(|key| array_index_key(key, expected_len).is_none())
     {
         if !actual_key_set.contains(key) {
             return false;
@@ -2150,10 +2750,14 @@ fn partial_deep_equal_boxed_primitive(
 }
 
 fn regexp_signature(rt: &Runtime, id: ObjectRef) -> Option<(String, String)> {
-    match &rt.obj(id).internal_kind {
-        InternalKind::RegExp(re) => Some((re.source.as_ref().clone(), re.flags.as_ref().clone())),
-        _ => None,
-    }
+
+    let InternalKind::RegExp(re) = &rt.obj(id).internal_kind else {
+        return None;
+    };
+    Some((
+        rusty_js_runtime::regexp::escape_regexp_pattern(&re.source),
+        re.flags.as_ref().clone(),
+    ))
 }
 
 fn deep_equal_regexp(
@@ -2273,11 +2877,23 @@ fn deep_equal_inner(
             if assert_is_function_object(rt, *ia) || assert_is_function_object(rt, *ib) {
                 return false;
             }
+
+            if matches!(rt.obj(*ia).internal_kind, InternalKind::Promise(_))
+                || matches!(rt.obj(*ib).internal_kind, InternalKind::Promise(_))
+            {
+                return false;
+            }
             return with_deep_equal_pair(memo, *ia, *ib, |memo| {
-                if let Some(eq) = deep_equal_error(rt, *ia, *ib, strict, memo) {
+                if let Some(eq) = deep_equal_error(rt, *ia, *ib, strict, false, memo) {
                     return eq;
                 }
                 if let Some(eq) = deep_equal_dom_exception(rt, *ia, *ib) {
+                    return eq;
+                }
+                if let Some(eq) = deep_equal_crypto_key_object(rt, *ia, *ib) {
+                    return eq;
+                }
+                if let Some(eq) = deep_equal_webcrypto_key_material(rt, *ia, *ib) {
                     return eq;
                 }
                 if strict
@@ -2618,11 +3234,22 @@ fn partial_deep_equal_inner(
             if assert_is_function_object(rt, *ia) || assert_is_function_object(rt, *ib) {
                 return false;
             }
+            if matches!(rt.obj(*ia).internal_kind, InternalKind::Promise(_))
+                || matches!(rt.obj(*ib).internal_kind, InternalKind::Promise(_))
+            {
+                return false;
+            }
             return with_deep_equal_pair(memo, *ia, *ib, |memo| {
-                if let Some(eq) = deep_equal_error(rt, *ia, *ib, strict, memo) {
+                if let Some(eq) = deep_equal_error(rt, *ia, *ib, strict, true, memo) {
                     return eq;
                 }
                 if let Some(eq) = deep_equal_dom_exception(rt, *ia, *ib) {
+                    return eq;
+                }
+                if let Some(eq) = deep_equal_crypto_key_object(rt, *ia, *ib) {
+                    return eq;
+                }
+                if let Some(eq) = deep_equal_webcrypto_key_material(rt, *ia, *ib) {
                     return eq;
                 }
                 if strict
@@ -2861,55 +3488,34 @@ pub fn install(rt: &mut Runtime) {
             "AssertionError",
         ))),
     );
-    rt.define_data_property_attrs(
-        ae_proto,
-        "stack",
-        Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
-            "AssertionError",
-        ))),
-        true,
-        false,
-        true,
-    );
     let ae_ctor = make_callable(rt, "AssertionError", |rt, args| {
-        let msg = match args.first() {
+        let opts = match args.first() {
 
-            Some(Value::Object(o)) => match rt.object_get(*o, "message") {
-                Value::String(s) => s.as_str().to_string(),
-                Value::Undefined => String::new(),
-                v => abstract_ops::to_string(&v).as_str().to_string(),
-            },
+            Some(Value::Object(o)) => *o,
             Some(v) => return Err(invalid_options_arg_error(rt, v)),
             None => return Err(invalid_options_arg_error(rt, &Value::Undefined)),
         };
+        let msg = match rt.object_get(opts, "message") {
+            Value::String(s) => s.as_str().to_string(),
+            Value::Undefined => String::new(),
+            v => abstract_ops::to_string(&v).as_str().to_string(),
+        };
         let err = build_assertion_error(rt, msg);
-        if let Value::Object(this_id) = rt.current_this() {
-            rt.define_data_property_attrs(
-                this_id,
-                "stack",
-                Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
-                    "AssertionError",
-                ))),
-                true,
-                false,
-                true,
-            );
+        let stack_start = match rt.object_get(opts, "stackStartFunction") {
+            Value::Undefined => rt.object_get(opts, "stackStartFn"),
+            value => value,
+        };
+        if let (Value::Object(error), Value::Object(stack_start)) = (&err, stack_start) {
+            if let Value::Object(error_ctor) = rt.global_get("Error") {
+                let capture = rt.object_get(error_ctor, "captureStackTrace");
+                rt.call_function(
+                    capture,
+                    Value::Object(error_ctor),
+                    vec![Value::Object(*error), Value::Object(stack_start)],
+                )?;
+            }
         }
-        if let Value::Object(id) = err {
-            rt.define_data_property_attrs(
-                id,
-                "stack",
-                Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
-                    "AssertionError",
-                ))),
-                true,
-                false,
-                true,
-            );
-            Ok(Value::Object(id))
-        } else {
-            Ok(err)
-        }
+        Ok(err)
     });
     set_constant(rt, ae_ctor, "prototype", Value::Object(ae_proto));
     rt.object_set(ae_proto, "constructor".into(), Value::Object(ae_ctor));
@@ -2932,7 +3538,7 @@ pub fn install(rt: &mut Runtime) {
                     crate::util::inspect_default(rt, &b)
                 )
             } else {
-                arg_msg(args, 2, "equal failed")
+                resolved_assert_message(rt, args, 2, "==", "equal failed")?
             };
             Err(assert_error_with_fields(
                 rt,
@@ -2962,7 +3568,7 @@ pub fn install(rt: &mut Runtime) {
                     assert_scalar_display(&b)
                 )
             } else {
-                arg_msg(args, 2, "notEqual failed")
+                resolved_assert_message(rt, args, 2, "!=", "notEqual failed")?
             };
             Err(assert_error_with_fields(
                 rt,
@@ -3012,11 +3618,16 @@ pub fn install(rt: &mut Runtime) {
                     }),
 
                 Some(Value::String(s)) => {
-                    let custom = s.as_str().to_string();
+                    let custom = arg_msg(args, 2, s.as_str());
                     assert_structural_diff(rt, &a, &b, structural_operator, Some(&custom))
                         .unwrap_or(custom)
                 }
-                Some(_) => arg_msg(args, 2, "strictEqual failed"),
+                Some(_) => {
+                    let custom =
+                        resolved_assert_message(rt, args, 2, "strictEqual", "strictEqual failed")?;
+                    assert_structural_diff(rt, &a, &b, structural_operator, Some(&custom))
+                        .unwrap_or(custom)
+                }
             };
             Err(assert_error_with_fields(
                 rt,
@@ -3053,7 +3664,7 @@ pub fn install(rt: &mut Runtime) {
                     ),
                 }
             } else {
-                arg_msg(args, 2, "notStrictEqual failed")
+                resolved_assert_message(rt, args, 2, "notStrictEqual", "notStrictEqual failed")?
             };
             Err(assert_error_with_fields(
                 rt,
@@ -3080,7 +3691,7 @@ pub fn install(rt: &mut Runtime) {
             let generated = args.get(2).is_none();
             let msg = if generated {
 
-                match assert_loose_deep_diff(rt, &a, &b) {
+                match assert_loose_deep_diff(rt, &a, &b, diff.as_deref()) {
                     Some(s) => s,
                     None => generated_assert_message(
                         &a,
@@ -3091,7 +3702,7 @@ pub fn install(rt: &mut Runtime) {
                     ),
                 }
             } else {
-                arg_msg(args, 2, "deepEqual failed")
+                resolved_assert_message(rt, args, 2, "deepEqual", "deepEqual failed")?
             };
             Err(assert_error_with_fields(
                 rt,
@@ -3118,7 +3729,7 @@ pub fn install(rt: &mut Runtime) {
                 assert_not_loose_deep_message(rt, &a, &b)
                     .unwrap_or_else(|| "notDeepEqual failed".to_string())
             } else {
-                arg_msg(args, 2, "notDeepEqual failed")
+                resolved_assert_message(rt, args, 2, "notDeepEqual", "notDeepEqual failed")?
             };
             Err(assert_error_with_fields(
                 rt,
@@ -3157,12 +3768,22 @@ pub fn install(rt: &mut Runtime) {
                 ),
 
                 Some(Value::String(s)) => {
-                    let custom = s.as_str().to_string();
+                    let custom = arg_msg(args, 2, s.as_str());
                     assert_structural_diff(rt, &a, &b, "deepStrictEqual", Some(&custom))
                         .unwrap_or(custom)
                 }
 
-                Some(_) => arg_msg(args, 2, "deepStrictEqual failed"),
+                Some(_) => {
+                    let custom = resolved_assert_message(
+                        rt,
+                        args,
+                        2,
+                        "deepStrictEqual",
+                        "deepStrictEqual failed",
+                    )?;
+                    assert_structural_diff(rt, &a, &b, "deepStrictEqual", Some(&custom))
+                        .unwrap_or(custom)
+                }
             };
             Err(assert_error_with_fields(
                 rt,
@@ -3189,7 +3810,13 @@ pub fn install(rt: &mut Runtime) {
                 assert_negated_single_message(rt, "notDeepStrictEqual", &a)
                     .unwrap_or_else(|| "notDeepStrictEqual failed".to_string())
             } else {
-                arg_msg(args, 2, "notDeepStrictEqual failed")
+                resolved_assert_message(
+                    rt,
+                    args,
+                    2,
+                    "notDeepStrictEqual",
+                    "notDeepStrictEqual failed",
+                )?
             };
             Err(assert_error_with_fields(
                 rt,
@@ -3211,9 +3838,30 @@ pub fn install(rt: &mut Runtime) {
         if partial_deep_equal_checked(rt, &actual, &expected, true)? {
             Ok(Value::Undefined)
         } else {
+
+            let message = match args.get(2) {
+                Some(_) => {
+                    let custom = resolved_assert_message(
+                        rt,
+                        args,
+                        2,
+                        "partialDeepStrictEqual",
+                        "partialDeepStrictEqual failed",
+                    )?;
+                    let diff =
+                        assert_structural_diff(rt, &actual, &expected, "deepStrictEqual", None);
+                    let body = diff
+                        .unwrap_or_default()
+                        .split_once("\n")
+                        .map(|(_, rest)| rest.to_string())
+                        .unwrap_or_default();
+                    format!("{}\n{}", custom, body)
+                }
+                _ => arg_msg(args, 2, "partialDeepStrictEqual failed"),
+            };
             Err(assert_error_with_fields(
                 rt,
-                arg_msg(args, 2, "partialDeepStrictEqual failed"),
+                message,
                 actual,
                 expected,
                 "partialDeepStrictEqual",
@@ -3245,28 +3893,81 @@ pub fn install(rt: &mut Runtime) {
     register_method(rt, assert, "throws", |rt, args| {
         let f = args.first().cloned().unwrap_or(Value::Undefined);
         validate_assert_callable_fn(rt, &f)?;
-        match rt.call_function(f, Value::Undefined, vec![]) {
+        let outcome = rt.call_function(f, Value::Undefined, vec![]);
+        match catchable_as_thrown(rt, outcome) {
             Err(RuntimeError::Thrown(thrown)) => {
                 let matcher = args.get(1).cloned().unwrap_or(Value::Undefined);
                 assert_validate_throws_matcher(rt, &thrown, &matcher)?;
-                if assert_throws_matcher_accepts(rt, &thrown, &matcher)? {
+                if let Value::Object(id) = &matcher {
+                    if matches!(rt.obj(*id).internal_kind, InternalKind::RegExp(_)) {
+                        let input = assert_exception_string(rt, &thrown)?;
+                        let test = rt.object_get(*id, "test");
+                        let verdict =
+                            rt.call_function(test, matcher.clone(), vec![input.clone()])?;
+                        if abstract_ops::to_boolean(&verdict) {
+                            return Ok(Value::Undefined);
+                        }
+                        let message =
+                            assert_regex_default_msg(rt, &[input, matcher.clone()], false);
+                        return Err(assert_error_with_fields(
+                            rt,
+                            message,
+                            thrown,
+                            matcher,
+                            "throws",
+                            true,
+                            assert_instance_diff(rt).as_deref(),
+                        ));
+                    }
+                }
+                let mut validation_result = None;
+                if (matches!(matcher, Value::String(_)) && args.len() < 3)
+                    || matches!(matcher, Value::Null)
+                    || assert_throws_matcher_accepts(rt, &thrown, &matcher, &mut validation_result)?
+                {
                     Ok(Value::Undefined)
                 } else {
-                    Err(assert_throws_mismatch_error(rt, thrown, matcher))
+                    Err(assert_throws_mismatch_error(
+                        rt,
+                        thrown,
+                        matcher,
+                        args.get(2),
+                        validation_result,
+                    ))
                 }
             }
-            Err(_) => Ok(Value::Undefined),
+
+            Err(other) => Err(other),
             Ok(_) => {
                 let matcher = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let msg = match assert_matcher_constructor_name(rt, &matcher) {
-                    Some(name) => format!("Missing expected exception ({name})."),
-                    None => "Missing expected exception.".into(),
+                let string_message = matches!(matcher, Value::String(_)) && args.len() < 3;
+                if !string_message
+                    && !matches!(matcher, Value::Undefined | Value::Null | Value::Object(_))
+                {
+                    let suffix = invalid_fn_arg_suffix(rt, &matcher);
+                    return Err(node_code_type_error(rt, "ERR_INVALID_ARG_TYPE", &format!(
+                        "The \"error\" argument must be of type function or an instance of Error, RegExp, or Object.{suffix}"
+                    )));
+                }
+                let (matcher, message) = if matches!(matcher, Value::String(_)) && args.len() < 3 {
+                    (Value::Undefined, matcher)
+                } else {
+                    (matcher, args.get(2).cloned().unwrap_or(Value::Undefined))
                 };
+                let name = assert_matcher_constructor_name(rt, &matcher)
+                    .map(|name| format!(" ({name})"))
+                    .unwrap_or_default();
+                let details = if abstract_ops::to_boolean(&message) {
+                    format!(": {}", abstract_ops::to_string(&message).as_str())
+                } else {
+                    ".".to_string()
+                };
+                let msg = format!("Missing expected exception{name}{details}");
                 Err(assert_error_with_fields(
                     rt,
                     msg,
                     Value::Undefined,
-                    Value::Undefined,
+                    matcher,
                     "throws",
                     false,
                     assert_instance_diff(rt).as_deref(),
@@ -3277,20 +3978,35 @@ pub fn install(rt: &mut Runtime) {
     register_method(rt, assert, "doesNotThrow", |rt, args| {
         let f = args.first().cloned().unwrap_or(Value::Undefined);
         validate_assert_callable_fn(rt, &f)?;
-        match rt.call_function(f, Value::Undefined, vec![]) {
+        let outcome = rt.call_function(f, Value::Undefined, vec![]);
+        match catchable_as_thrown(rt, outcome) {
             Ok(_) => Ok(Value::Undefined),
             Err(RuntimeError::Thrown(thrown)) => {
                 let matcher = args.get(1).cloned().unwrap_or(Value::Undefined);
-                if matches!(matcher, Value::Undefined)
-                    || assert_throws_matcher_accepts(rt, &thrown, &matcher)?
-                {
-                    let msg = does_not_throw_assertion_message(rt, args, &thrown);
+                let normalized;
+                let (matcher, message_args) = if matches!(matcher, Value::String(_)) {
+                    normalized = vec![args[0].clone(), Value::Undefined, matcher];
+                    (Value::Undefined, normalized.as_slice())
+                } else {
+                    (matcher, args)
+                };
+                let has_filter = abstract_ops::to_boolean(&matcher);
+                let is_regexp = matches!(&matcher, Value::Object(id)
+                    if matches!(rt.obj(*id).internal_kind, InternalKind::RegExp(_)));
+                if has_filter && !rt.is_callable(&matcher) && !is_regexp {
+                    let suffix = invalid_fn_arg_suffix(rt, &matcher);
+                    return Err(node_code_type_error(rt, "ERR_INVALID_ARG_TYPE", &format!(
+                        "The \"expected\" argument must be of type function or an instance of RegExp.{suffix}"
+                    )));
+                }
+                if !has_filter || assert_throws_matcher_accepts(rt, &thrown, &matcher, &mut None)? {
+                    let msg = does_not_throw_assertion_message(rt, message_args, &thrown);
                     let diff = assert_instance_diff(rt);
                     Err(assert_error_with_fields(
                         rt,
                         msg,
                         thrown.clone(),
-                        args.get(1).cloned().unwrap_or(Value::Undefined),
+                        matcher,
                         "doesNotThrow",
                         false,
                         diff.as_deref(),
@@ -3323,18 +4039,16 @@ pub fn install(rt: &mut Runtime) {
     });
 
     register_method(rt, assert, "match", |rt, args| {
+        validate_match_regexp(rt, args)?;
         if !matches!(args.first(), Some(Value::String(_))) {
             return Err(assert_match_string_arg_error(rt, args, "match"));
         }
         if regexp_test(rt, args)? {
             Ok(Value::Undefined)
         } else {
-            if let Some(err) = custom_error_message_arg(rt, args, 2) {
-                return Err(RuntimeError::Thrown(err));
-            }
             let default = assert_regex_default_msg(rt, args, false);
             let generated = matches!(args.get(2), None | Some(Value::Undefined));
-            let msg = arg_msg(args, 2, &default);
+            let msg = resolved_assert_message(rt, args, 2, "match", &default)?;
             let diff = assert_instance_diff(rt);
             Err(assert_error_with_fields(
                 rt,
@@ -3348,18 +4062,16 @@ pub fn install(rt: &mut Runtime) {
         }
     });
     register_method(rt, assert, "doesNotMatch", |rt, args| {
+        validate_match_regexp(rt, args)?;
         if !matches!(args.first(), Some(Value::String(_))) {
             return Err(assert_match_string_arg_error(rt, args, "doesNotMatch"));
         }
         if !regexp_test(rt, args)? {
             Ok(Value::Undefined)
         } else {
-            if let Some(err) = custom_error_message_arg(rt, args, 2) {
-                return Err(RuntimeError::Thrown(err));
-            }
             let default = assert_regex_default_msg(rt, args, true);
             let generated = matches!(args.get(2), None | Some(Value::Undefined));
-            let msg = arg_msg(args, 2, &default);
+            let msg = resolved_assert_message(rt, args, 2, "doesNotMatch", &default)?;
             let diff = assert_instance_diff(rt);
             Err(assert_error_with_fields(
                 rt,
@@ -3377,58 +4089,6 @@ pub fn install(rt: &mut Runtime) {
     register_method(rt, assert, "doesNotReject", |rt, args| {
         does_not_reject_impl(rt, args)
     });
-
-    let assertion_error_ctor = make_callable(rt, "AssertionError", |rt, args| {
-        let this = match rt.current_this() {
-            Value::Object(obj) => obj,
-            _ => rt.alloc_object(rusty_js_runtime::value::Object::new_ordinary()),
-        };
-        let message = match args.first() {
-            Some(Value::Object(opts)) => match rt.object_get(*opts, "message") {
-                Value::String(s) => s.as_str().to_string(),
-                _ => String::new(),
-            },
-            Some(v) => return Err(invalid_options_arg_error(rt, v)),
-            None => return Err(invalid_options_arg_error(rt, &Value::Undefined)),
-        };
-        rt.object_set(
-            this,
-            "name".into(),
-            Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
-                "AssertionError",
-            ))),
-        );
-        rt.object_set(
-            this,
-            "message".into(),
-            Value::String(Rc::new(rusty_js_runtime::value::JsString::from(message))),
-        );
-        rt.object_set(
-            this,
-            "code".into(),
-            Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
-                "ERR_ASSERTION",
-            ))),
-        );
-        Ok(Value::Object(this))
-    });
-    set_constant(
-        rt,
-        assertion_error_ctor,
-        "prototype",
-        Value::Object(ae_proto),
-    );
-    rt.object_set(
-        ae_proto,
-        "constructor".into(),
-        Value::Object(assertion_error_ctor),
-    );
-    set_constant(
-        rt,
-        assert,
-        "AssertionError",
-        Value::Object(assertion_error_ctor),
-    );
 
     let strict = make_callable(rt, "strict", ok_impl);
 
@@ -3456,11 +4116,7 @@ pub fn install(rt: &mut Runtime) {
         let m = rt.object_get(assert, src);
         rt.object_set(strict, (*dst).to_string(), m);
     }
-    rt.object_set(
-        strict,
-        "AssertionError".into(),
-        Value::Object(assertion_error_ctor),
-    );
+    rt.object_set(strict, "AssertionError".into(), Value::Object(ae_ctor));
     rt.object_set(strict, "strict".into(), Value::Object(strict));
     set_constant(rt, assert, "strict", Value::Object(strict));
 
@@ -3468,7 +4124,7 @@ pub fn install(rt: &mut Runtime) {
     let assert_class = make_callable_rooted(
         rt,
         "Assert",
-        vec![assert, strict, assertion_error_ctor],
+        vec![assert, strict, ae_ctor],
         move |rt, args| {
             if rt.current_new_target.is_none() {
                 return Err(node_code_type_error(
@@ -3487,11 +4143,15 @@ pub fn install(rt: &mut Runtime) {
                         diff_mode = s.as_str().to_string();
                     }
                     Value::Undefined => {}
-                    _ => {
+                    other => {
+                        let received =
+                            rusty_js_runtime::node_received::arg_value_received(rt, &other);
                         return Err(node_code_type_error(
                             rt,
                             "ERR_INVALID_ARG_VALUE",
-                            "The property 'options.diff' must be one of: 'simple', 'full'",
+                            &format!(
+                                "The property 'options.diff' must be one of: 'simple', 'full'. Received {received}"
+                            ),
                         ));
                     }
                 }
@@ -3511,7 +4171,7 @@ pub fn install(rt: &mut Runtime) {
                 this,
                 assert,
                 strict,
-                assertion_error_ctor,
+                ae_ctor,
                 strict_mode,
                 &diff_mode,
                 skip_prototype,
@@ -3532,6 +4192,7 @@ pub fn install(rt: &mut Runtime) {
     set_constant(rt, assert, "Assert", Value::Object(assert_class));
     rt.object_set(strict, "Assert".into(), Value::Object(assert_class));
 
+    rt.define_global_property("assert", Value::Object(assert));
     let internal_myers = new_object(rt);
     register_method(rt, internal_myers, "myersDiff", |rt, args| {
         let len = |rt: &Runtime, v: Option<&Value>| -> f64 {
@@ -3563,11 +4224,27 @@ pub fn install(rt: &mut Runtime) {
         Ok(Value::Object(rt.alloc_object(Object::new_array())))
     });
     rt.define_global_property("__node_assert_strict", Value::Object(strict));
+
+    rt.define_data_property_attrs(assert, "default", Value::Object(assert), true, false, true);
     rt.define_global_property("__node_assert", Value::Object(assert));
     rt.define_global_property(
         "__cruft_internal_assert_myers_diff",
         Value::Object(internal_myers),
     );
+}
+
+fn validate_match_regexp(rt: &mut Runtime, args: &[Value]) -> Result<(), RuntimeError> {
+    let value = args.get(1).cloned().unwrap_or(Value::Undefined);
+    if let Value::Object(id) = &value {
+        if matches!(rt.obj(*id).internal_kind, InternalKind::RegExp(_)) {
+            return Ok(());
+        }
+    }
+    let message = format!(
+        "The \"regexp\" argument must be an instance of RegExp.{}",
+        invalid_fn_arg_suffix(rt, &value)
+    );
+    Err(node_code_type_error(rt, "ERR_INVALID_ARG_TYPE", &message))
 }
 
 fn regexp_test(rt: &mut Runtime, args: &[Value]) -> Result<bool, RuntimeError> {
@@ -3636,11 +4313,19 @@ fn rejects_impl(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError>
     }
 
     let out = new_promise(rt);
+
+    let _setup_roots =
+        rt.push_temporary_value_roots(&[actual.clone(), expected.clone(), Value::Object(out)]);
     let fulfilled_expected = expected.clone();
-    let on_fulfilled = Value::Object(make_callable_rooted(
+    let mut fulfilled_roots = vec![out];
+    if let Value::Object(id) = &expected {
+        fulfilled_roots.push(*id);
+    }
+    let fulfilled_expected_sentinel = expected.clone();
+    let on_fulfilled_id = make_callable_rooted(
         rt,
         "assertRejectsFulfilled",
-        vec![out],
+        fulfilled_roots,
         move |rt, _args| {
             let msg = if rt.is_callable(&fulfilled_expected) {
                 match &fulfilled_expected {
@@ -3666,13 +4351,26 @@ fn rejects_impl(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError>
             reject_promise(rt, out, err);
             Ok(Value::Undefined)
         },
-    ));
-    let on_rejected = Value::Object(make_callable_rooted(
+    );
+
+    rt.set_engine_sentinel(
+        on_fulfilled_id,
+        "__assert_rejects_expected".into(),
+        fulfilled_expected_sentinel,
+    );
+    let on_fulfilled = Value::Object(on_fulfilled_id);
+    let mut rejected_roots = vec![out];
+    if let Value::Object(id) = &expected {
+        rejected_roots.push(*id);
+    }
+    let rejected_expected_sentinel = expected.clone();
+    let on_rejected_id = make_callable_rooted(
         rt,
         "assertRejectsRejected",
-        vec![out],
+        rejected_roots,
         move |rt, args| {
             let reason = args.first().cloned().unwrap_or(Value::Undefined);
+            annotate_assert_rejects_reason_stack(rt, &reason);
             if rt.is_callable(&expected) {
 
                 if rt.instanceof_operator(&reason, &expected).unwrap_or(false) {
@@ -3714,7 +4412,7 @@ fn rejects_impl(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError>
                     reject_promise(rt, out, err);
                     return Ok(Value::Undefined);
                 }
-            } else if !assert_rejects_expected_matches(rt, &reason, &expected) {
+            } else if !assert_rejects_expected_matches(rt, &reason, &expected)? {
                 let err = assert_rejects_mismatch_error(
                     rt,
                     reason,
@@ -3727,7 +4425,13 @@ fn rejects_impl(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError>
             resolve_promise(rt, out, Value::Undefined);
             Ok(Value::Undefined)
         },
-    ));
+    );
+    rt.set_engine_sentinel(
+        on_rejected_id,
+        "__assert_rejects_expected".into(),
+        rejected_expected_sentinel,
+    );
+    let on_rejected = Value::Object(on_rejected_id);
     let promise = rt.promise_resolve_via(&actual)?;
     let _ = rt.promise_then_via(&[promise, on_fulfilled, on_rejected])?;
     Ok(Value::Object(out))
@@ -3755,19 +4459,31 @@ fn does_not_reject_impl(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runti
     }
 
     let out = new_promise(rt);
-    let on_fulfilled = Value::Object(make_callable_rooted(
+    let _setup_roots =
+        rt.push_temporary_value_roots(&[actual.clone(), expected.clone(), Value::Object(out)]);
+    let mut fulfilled_roots = vec![out];
+    if let Value::Object(id) = &expected {
+        fulfilled_roots.push(*id);
+    }
+    let on_fulfilled_id = make_callable_rooted(
         rt,
         "assertDoesNotRejectFulfilled",
-        vec![out],
+        fulfilled_roots,
         move |rt, _args| {
             resolve_promise(rt, out, Value::Undefined);
             Ok(Value::Undefined)
         },
-    ));
-    let on_rejected = Value::Object(make_callable_rooted(
+    );
+    let on_fulfilled = Value::Object(on_fulfilled_id);
+    let mut rejected_roots = vec![out];
+    if let Value::Object(id) = &expected {
+        rejected_roots.push(*id);
+    }
+    let expected_sentinel = expected.clone();
+    let on_rejected_id = make_callable_rooted(
         rt,
         "assertDoesNotRejectRejected",
-        vec![out],
+        rejected_roots,
         move |rt, args| {
             let reason = args.first().cloned().unwrap_or(Value::Undefined);
             if rt.is_callable(&expected) {
@@ -3796,9 +4512,9 @@ fn does_not_reject_impl(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runti
                         "doesNotReject",
                     ))),
                 );
-                rt.object_set(
+                rt.set_engine_sentinel(
                     *id,
-                    "stack".into(),
+                    "__error_stack__",
                     Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
                         "AssertionError [ERR_ASSERTION]\n    at processTicksAndRejections",
                     ))),
@@ -3807,7 +4523,13 @@ fn does_not_reject_impl(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runti
             reject_promise(rt, out, err);
             Ok(Value::Undefined)
         },
-    ));
+    );
+    rt.set_engine_sentinel(
+        on_rejected_id,
+        "__assert_does_not_reject_expected".into(),
+        expected_sentinel,
+    );
+    let on_rejected = Value::Object(on_rejected_id);
     let promise = rt.promise_resolve_via(&actual)?;
     let _ = rt.promise_then_via(&[promise, on_fulfilled, on_rejected])?;
     Ok(Value::Object(out))
@@ -3829,4 +4551,21 @@ fn json_stringify_via_intrinsic(rt: &mut Runtime, v: &Value) -> Result<String, R
         Value::String(s) => s.as_str().to_string(),
         _ => String::new(),
     })
+}
+
+fn catchable_as_thrown(
+    rt: &mut Runtime,
+    outcome: Result<Value, RuntimeError>,
+) -> Result<Value, RuntimeError> {
+    let (name, message) = match &outcome {
+        Err(RuntimeError::TypeError(m)) => ("TypeError", m.clone()),
+        Err(RuntimeError::RangeError(m)) => ("RangeError", m.clone()),
+        Err(RuntimeError::ReferenceError(m)) => ("ReferenceError", m.clone()),
+        Err(RuntimeError::SyntaxError(m)) => ("SyntaxError", m.clone()),
+        _ => return outcome,
+    };
+    match rusty_js_runtime::intrinsics::make_error_instance(rt, name, &message) {
+        Some(error) => Err(RuntimeError::Thrown(Value::Object(error))),
+        None => outcome,
+    }
 }

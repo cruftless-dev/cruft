@@ -4,7 +4,7 @@ publish.workspace = true
 name = "rusty-js-idna"
 version = "0.1.0"
 edition = "2021"
-description = "Hand-derived UTS-46 IDNA processing (mapping + NFC + bidi) composing rusty-js-punycode."
+description = "Hand-derived UTS-46 IDNA processing (Phase C: mapping + NFC + bidi) composing rusty-js-punycode, for cruftless."
 
 [lib]
 path = "src/lib.rs"

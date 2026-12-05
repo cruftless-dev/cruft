@@ -2,7 +2,7 @@
 license.workspace = true
 publish.workspace = true
 name = "cruft"
-version = "0.0.9"
+version = "0.1.0"
 edition = "2021"
 build = "build.rs"
 
@@ -40,8 +40,11 @@ rusty-web-crypto = { path = "../web-crypto" }
 rusty-wasm = { path = "../wasm" }
 rusty-x509 = { path = "../x509" }
 rusty-tls = { path = "../tls" }
+rusty-dtls = { path = "../dtls" }
 rusty-asn1-der = { path = "../asn1-der" }
 rusty-http2-conn = { path = "../http2-conn" }
+rusty-http2-codec = { path = "../http2-codec" }
+rusty-http2-hpack = { path = "../http2-hpack" }
 rusty-js-punycode = { path = "../rusty-js-punycode" }
 rusty-js-url = { path = "../rusty-js-url" }
 rusty-js-basen = { path = "../rusty-js-basen" }

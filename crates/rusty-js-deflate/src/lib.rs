@@ -47,6 +47,12 @@ impl std::error::Error for DecodeError {}
 
 pub const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct DecodedMember {
+    pub output: Vec<u8>,
+    pub consumed: usize,
+}
+
 struct BitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,
@@ -84,6 +90,10 @@ impl<'a> BitReader<'a> {
             self.bit_pos = 0;
             self.byte_pos += 1;
         }
+    }
+
+    fn consumed_bytes(&self) -> usize {
+        self.byte_pos + usize::from(self.bit_pos != 0)
     }
 
     fn read_aligned_u16_le(&mut self) -> Result<u16, DecodeError> {
@@ -311,6 +321,13 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
 }
 
 pub fn inflate_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>, DecodeError> {
+    Ok(inflate_member_with_limit(data, max_output)?.output)
+}
+
+pub fn inflate_member_with_limit(
+    data: &[u8],
+    max_output: usize,
+) -> Result<DecodedMember, DecodeError> {
     let mut br = BitReader::new(data);
     let mut out = Vec::new();
     loop {
@@ -349,7 +366,10 @@ pub fn inflate_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>, Dec
             break;
         }
     }
-    Ok(out)
+    Ok(DecodedMember {
+        output: out,
+        consumed: br.consumed_bytes(),
+    })
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -471,6 +491,13 @@ pub fn zlib_inflate(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
 }
 
 pub fn zlib_inflate_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>, DecodeError> {
+    Ok(zlib_inflate_member_with_limit(data, max_output)?.output)
+}
+
+pub fn zlib_inflate_member_with_limit(
+    data: &[u8],
+    max_output: usize,
+) -> Result<DecodedMember, DecodeError> {
     if data.len() < 6 {
         return Err(DecodeError::UnexpectedEnd);
     }
@@ -486,19 +513,29 @@ pub fn zlib_inflate_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>
 
         return Err(DecodeError::GzipReservedFlags);
     }
-    let payload = &data[2..data.len() - 4];
-    let trailer = &data[data.len() - 4..];
-
-    let out = inflate_with_limit(payload, max_output)?;
+    let member = inflate_member_with_limit(&data[2..], max_output)?;
+    let trailer_start = 2usize
+        .checked_add(member.consumed)
+        .ok_or(DecodeError::UnexpectedEnd)?;
+    let trailer_end = trailer_start
+        .checked_add(4)
+        .ok_or(DecodeError::UnexpectedEnd)?;
+    if trailer_end > data.len() {
+        return Err(DecodeError::UnexpectedEnd);
+    }
+    let trailer = &data[trailer_start..trailer_end];
 
     let adler_expected = ((trailer[0] as u32) << 24)
         | ((trailer[1] as u32) << 16)
         | ((trailer[2] as u32) << 8)
         | (trailer[3] as u32);
-    if adler32(&out) != adler_expected {
+    if adler32(&member.output) != adler_expected {
         return Err(DecodeError::GzipCrcMismatch);
     }
-    Ok(out)
+    Ok(DecodedMember {
+        output: member.output,
+        consumed: trailer_end,
+    })
 }
 
 pub fn http_deflate_inflate(data: &[u8]) -> Result<Vec<u8>, DecodeError> {

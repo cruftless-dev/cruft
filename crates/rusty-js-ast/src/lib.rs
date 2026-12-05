@@ -1,13 +1,87 @@
 
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdentifierAtom(Arc<str>);
+
+impl IdentifierAtom {
+    pub fn from_shared(value: Arc<str>) -> Self {
+        Self(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for IdentifierAtom {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl fmt::Display for IdentifierAtom {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl From<String> for IdentifierAtom {
+    fn from(value: String) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+impl From<&str> for IdentifierAtom {
+    fn from(value: &str) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+impl PartialEq<str> for IdentifierAtom {
+    fn eq(&self, other: &str) -> bool {
+        self.0.as_ref() == other
+    }
+}
+
+impl PartialEq<IdentifierAtom> for String {
+    fn eq(&self, other: &IdentifierAtom) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
-    pub start: usize,
-    pub end: usize,
+    start: u32,
+    end: u32,
 }
 
 impl Span {
     pub fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
+        Self {
+            start: u32::try_from(start).expect("source offset exceeds u32 span representation"),
+            end: u32::try_from(end).expect("source offset exceeds u32 span representation"),
+        }
+    }
+
+    pub fn start(&self) -> usize {
+        self.start as usize
+    }
+
+    pub fn end(&self) -> usize {
+        self.end as usize
+    }
+
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.start()..self.end()
     }
 }
 
@@ -38,7 +112,7 @@ pub enum Expr {
         span: Span,
     },
     Identifier {
-        name: String,
+        name: IdentifierAtom,
         span: Span,
     },
     This {
@@ -119,7 +193,7 @@ pub enum Expr {
     },
 
     Function {
-        name: Option<BindingIdentifier>,
+        name: Option<Box<BindingIdentifier>>,
         is_async: bool,
         is_generator: bool,
 
@@ -131,7 +205,7 @@ pub enum Expr {
 
     Class {
         decorators: Vec<String>,
-        name: Option<BindingIdentifier>,
+        name: Option<Box<BindingIdentifier>>,
         super_class: Option<Box<Expr>>,
         members: Vec<ClassMember>,
         span: Span,
@@ -219,7 +293,7 @@ pub enum ClassMemberName {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemberProperty {
-    Identifier { name: String, span: Span },
+    Identifier { name: IdentifierAtom, span: Span },
     Computed { expr: Expr, span: Span },
     Private { name: String, span: Span },
 }
@@ -419,7 +493,7 @@ pub enum Stmt {
     ClassDecl {
         decorators: Vec<String>,
         name: Option<BindingIdentifier>,
-        super_class: Option<Expr>,
+        super_class: Option<Box<Expr>>,
         members: Vec<ClassMember>,
         span: Span,
     },
@@ -432,23 +506,23 @@ pub enum Stmt {
     },
 
     For {
-        init: Option<ForInit>,
-        test: Option<Expr>,
-        update: Option<Expr>,
+        init: Option<Box<ForInit>>,
+        test: Option<Box<Expr>>,
+        update: Option<Box<Expr>>,
         body: Box<Stmt>,
         span: Span,
     },
 
     ForIn {
-        left: ForBinding,
-        right: Expr,
+        left: Box<ForBinding>,
+        right: Box<Expr>,
         body: Box<Stmt>,
         span: Span,
     },
 
     ForOf {
-        left: ForBinding,
-        right: Expr,
+        left: Box<ForBinding>,
+        right: Box<Expr>,
         body: Box<Stmt>,
         await_: bool,
         span: Span,
@@ -555,7 +629,7 @@ pub struct Parameter {
 
     pub target: BindingPattern,
 
-    pub default: Option<Expr>,
+    pub default: Option<Box<Expr>>,
 
     pub rest: bool,
     pub span: Span,

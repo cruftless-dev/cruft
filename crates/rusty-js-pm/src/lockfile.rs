@@ -9,8 +9,6 @@ use rusty_json_manifest::{Map, Value};
 
 pub const LOCKFILE_NAME: &str = "cruft-lock.json";
 
-pub const LEGACY_LOCKFILE_NAME: &str = "cruftless-lock.json";
-
 pub const LOCKFILE_VERSION: u32 = 2;
 
 pub const LOCKFILE_VERSION_V1: u32 = 1;

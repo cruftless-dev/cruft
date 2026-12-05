@@ -1,23 +1,80 @@
 
 use std::borrow::Borrow;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::hash::{Hash, Hasher};
 use std::ops::Index;
 
 const INDEX_THRESHOLD: usize = 16;
 
+struct IndexKeyHasher {
+    hash: u64,
+}
+
+impl Default for IndexKeyHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325,
+        }
+    }
+}
+
+impl Hasher for IndexKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.hash ^= u64::from(*byte);
+            self.hash = self.hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
 #[inline]
 fn key_hash<Q: Hash + ?Sized>(q: &Q) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = IndexKeyHasher::default();
     q.hash(&mut h);
     h.finish()
 }
+
+#[derive(Default)]
+struct U64IdentityHasher {
+    value: u64,
+}
+
+impl Hasher for U64IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.value
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut value = 0u64;
+        for (shift, byte) in bytes.iter().take(8).enumerate() {
+            value |= u64::from(*byte) << (shift * 8);
+        }
+        self.value = value;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.value = i;
+    }
+}
+
+type HashIndex = HashMap<u64, Vec<usize>, BuildHasherDefault<U64IdentityHasher>>;
 
 #[derive(Clone, Debug)]
 pub struct IndexMap<K, V> {
     entries: Vec<(K, V)>,
 
-    index: Option<std::collections::HashMap<u64, Vec<usize>>>,
+    index: Option<HashIndex>,
 }
 
 impl<K: PartialEq, V: PartialEq> PartialEq for IndexMap<K, V> {
@@ -80,6 +137,10 @@ impl<K, V> IndexMap<K, V> {
         self.entries.get(index).map(|(k, v)| (k, v))
     }
 
+    pub fn get_index_mut(&mut self, index: usize) -> Option<(&K, &mut V)> {
+        self.entries.get_mut(index).map(|(k, v)| (&*k, v))
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.index = None;
@@ -106,8 +167,10 @@ impl<K: Eq + Hash, V> IndexMap<K, V> {
     }
 
     fn build_index(&mut self) {
-        let mut idx: std::collections::HashMap<u64, Vec<usize>> =
-            std::collections::HashMap::with_capacity(self.entries.len());
+        let mut idx: HashIndex = HashMap::with_capacity_and_hasher(
+            self.entries.len(),
+            BuildHasherDefault::<U64IdentityHasher>::default(),
+        );
         for (i, (k, _)) in self.entries.iter().enumerate() {
             idx.entry(key_hash(k)).or_default().push(i);
         }
@@ -175,6 +238,25 @@ impl<K: Eq + Hash, V> IndexMap<K, V> {
         self.find_pos(key).map(|i| &self.entries[i].1)
     }
 
+    pub fn get_by_hash_match<Q, F>(&self, key: &Q, mut matches: F) -> Option<&V>
+    where
+        Q: Hash + ?Sized,
+        F: FnMut(&K) -> bool,
+    {
+        if let Some(idx) = &self.index {
+            let cands = idx.get(&key_hash(key))?;
+            for &i in cands {
+                if matches(&self.entries[i].0) {
+                    return Some(&self.entries[i].1);
+                }
+            }
+            return None;
+        }
+        self.entries
+            .iter()
+            .find_map(|(k, v)| if matches(k) { Some(v) } else { None })
+    }
+
     pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
@@ -182,6 +264,39 @@ impl<K: Eq + Hash, V> IndexMap<K, V> {
     {
         let pos = self.find_pos(key)?;
         Some(&mut self.entries[pos].1)
+    }
+
+    pub fn get_mut_by_hash_match<Q, F>(&mut self, key: &Q, mut matches: F) -> Option<&mut V>
+    where
+        Q: Hash + ?Sized,
+        F: FnMut(&K) -> bool,
+    {
+        let pos = if let Some(idx) = &self.index {
+            let cands = idx.get(&key_hash(key))?;
+            let mut found = None;
+            for &i in cands {
+                if matches(&self.entries[i].0) {
+                    found = Some(i);
+                    break;
+                }
+            }
+            found?
+        } else {
+            self.entries.iter().position(|(k, _)| matches(k))?
+        };
+        Some(&mut self.entries[pos].1)
+    }
+
+    pub fn position_by_hash_match<Q, F>(&self, key: &Q, mut matches: F) -> Option<usize>
+    where
+        Q: Hash + ?Sized,
+        F: FnMut(&K) -> bool,
+    {
+        if let Some(idx) = &self.index {
+            let cands = idx.get(&key_hash(key))?;
+            return cands.iter().copied().find(|&i| matches(&self.entries[i].0));
+        }
+        self.entries.iter().position(|(k, _)| matches(k))
     }
 
     pub fn shift_remove<Q>(&mut self, key: &Q) -> Option<V>

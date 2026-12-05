@@ -1,5 +1,7 @@
 
-use crate::register::{native_function, new_object, register_method, set_constant};
+use crate::register::{
+    native_function, new_object, register_method, register_method_with_length, set_constant,
+};
 use rusty_js_runtime::value::{InternalKind, JsString, Object, ObjectRef, PropertyKey};
 use rusty_js_runtime::{Runtime, RuntimeError, Value};
 use std::borrow::Cow;
@@ -120,9 +122,10 @@ fn percent_encode_code_units(units: &[u16]) -> Option<String> {
         let u = units[i];
         let cp = if (0xD800..=0xDBFF).contains(&u) {
             match units.get(i + 1).copied() {
-                Some(lo) if (0xDC00..=0xDFFF).contains(&lo) => {
+                Some(lo) => {
                     i += 1;
-                    0x1_0000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
+
+                    0x1_0000 + (((u as u32 & 0x03ff) << 10) | (lo as u32 & 0x03ff))
                 }
                 _ => return None,
             }
@@ -1089,7 +1092,7 @@ pub fn install(rt: &mut Runtime) {
     };
     rt.object_set(qs, "unescape".into(), original_unescape);
 
-    register_method(rt, qs, "parse", move |rt, args| {
+    register_method_with_length(rt, qs, "parse", 4, move |rt, args| {
         let input = node_querystring_parse_input(args, 0);
         if input.is_empty() {
             let out = rt.alloc_object_with_explicit_null_proto(Object::new_dictionary());
@@ -1163,7 +1166,7 @@ pub fn install(rt: &mut Runtime) {
         Ok(Value::Object(out))
     });
 
-    register_method(rt, qs, "stringify", |rt, args| {
+    register_method_with_length(rt, qs, "stringify", 4, |rt, args| {
         let obj = match args.first() {
             Some(Value::Object(id)) => *id,
             _ => return Ok(sval("")),

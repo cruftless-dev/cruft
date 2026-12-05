@@ -3,8 +3,10 @@ pub mod compiler;
 pub mod constants;
 pub mod disasm;
 pub mod op;
+pub mod startup_snapshot;
 
 pub use compiler::{
+    lazy_function_source_fingerprint, BindingOrigin, BindingOriginKind, CallMethodSite,
     CompileError, CompiledModule, Compiler, DirectEvalSuperContext, ExportBinding, FunctionProto,
     ImportBinding, ImportBindingKind, LocalDescriptor, ModuleHoistedFunction, UpvalueDescriptor,
     UpvalueSource,
@@ -12,6 +14,15 @@ pub use compiler::{
 pub use constants::{Constant, ConstantsPool};
 pub use disasm::disassemble;
 pub use op::{encode_op, Op};
+pub use startup_snapshot::{
+    validate_startup_snapshot_bytecode, validate_startup_snapshot_frame_bytecode,
+    validate_startup_snapshot_script_bytecode, StartupSnapshotBytecodeError,
+    StartupSnapshotClosureFamilyProtoRecord, StartupSnapshotFrameConstant,
+    StartupSnapshotFunctionFrameRecord, StartupSnapshotFunctionRecord,
+    StartupSnapshotFunctionRecordError, StartupSnapshotScriptBytecodeError,
+    StartupSnapshotScriptFactoryRecord, StartupSnapshotScriptRecord,
+    StartupSnapshotScriptRecordError, STARTUP_SNAPSHOT_MAX_FUNCTION_BYTECODE,
+};
 
 pub mod compile_profile {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3781,7 +3792,7 @@ pub fn compile_module_with_url_force_strict(
     };
     let ast = parsed.map_err(|e| CompileError {
         span: e.span,
-        message: format!("parse: {} @byte{}", e.message, e.span.start),
+        message: format!("parse: {} @byte{}", e.message, e.span.start()),
     })?;
     let mut c = Compiler::new();
     c.set_source_line_starts(compute_line_starts(src));
@@ -3870,7 +3881,7 @@ pub fn compile_module_goal_with_url_force_strict(
     };
     let ast = parsed.map_err(|e| CompileError {
         span: e.span,
-        message: format!("parse: {} @byte{}", e.message, e.span.start),
+        message: format!("parse: {} @byte{}", e.message, e.span.start()),
     })?;
     let mut c = Compiler::new();
     c.set_source_line_starts(compute_line_starts(src));
@@ -3888,7 +3899,7 @@ pub fn compile_script_goal_with_url(src: &str, url: &str) -> Result<CompiledModu
     let _parse_profile_source = rusty_js_parser::parser::parse_profile::SourceLabelGuard::new(url);
     let ast = rusty_js_parser::parse_script(src).map_err(|e| CompileError {
         span: e.span,
-        message: format!("parse: {} @byte{}", e.message, e.span.start),
+        message: format!("parse: {} @byte{}", e.message, e.span.start()),
     })?;
 
     if let Some(span) = rusty_js_parser::Parser::module_items_new_target_span(&ast.body) {
@@ -3896,7 +3907,7 @@ pub fn compile_script_goal_with_url(src: &str, url: &str) -> Result<CompiledModu
             span,
             message: format!(
                 "parse: `new.target` is not allowed at script top level @byte{}",
-                span.start
+                span.start()
             ),
         });
     }
@@ -3926,7 +3937,7 @@ pub fn compile_script_goal_with_url_and_super_context_force_strict(
     };
     let ast = parsed.map_err(|e| CompileError {
         span: e.span,
-        message: format!("parse: {} @byte{}", e.message, e.span.start),
+        message: format!("parse: {} @byte{}", e.message, e.span.start()),
     })?;
     let mut c = Compiler::new();
     c.set_source_line_starts(compute_line_starts(src));
@@ -3950,7 +3961,7 @@ pub fn compile_repl_with_url(src: &str, url: &str) -> Result<CompiledModule, Com
     let _parse_profile_source = rusty_js_parser::parser::parse_profile::SourceLabelGuard::new(url);
     let ast = rusty_js_parser::parse_script(src).map_err(|e| CompileError {
         span: e.span,
-        message: format!("parse: {} @byte{}", e.message, e.span.start),
+        message: format!("parse: {} @byte{}", e.message, e.span.start()),
     })?;
     let mut c = Compiler::new();
     c.set_source_line_starts(compute_line_starts(src));
@@ -3985,7 +3996,7 @@ pub fn compile_script_with_url_and_super_context_force_strict(
     };
     let ast = parsed.map_err(|e| CompileError {
         span: e.span,
-        message: format!("parse: {} @byte{}", e.message, e.span.start),
+        message: format!("parse: {} @byte{}", e.message, e.span.start()),
     })?;
     let mut c = Compiler::new();
     c.set_source_line_starts(compute_line_starts(src));
@@ -4027,6 +4038,34 @@ pub fn byte_offset_to_line_col(line_starts: &[u32], offset: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_default_function_declaration_is_module_hoisted() {
+        let compiled = compile_module(
+            "import value from './self.js'; export default function() { return 23; }",
+        )
+        .expect("anonymous default function module compiles");
+        let default_slot = compiled
+            .exports
+            .iter()
+            .find_map(|export| match export {
+                ExportBinding::Local { exported, local } if exported == "default" => Some(*local),
+                _ => None,
+            })
+            .expect("default export has a local binding");
+
+        assert_eq!(compiled.module_hoisted_functions.len(), 1);
+        let hoisted = &compiled.module_hoisted_functions[0];
+        assert_eq!(hoisted.slot, default_slot);
+        assert_ne!(
+            compiled.imports[0].slot, default_slot,
+            "the self-import binding and default export must not share a local slot"
+        );
+        assert!(matches!(
+            compiled.constants.get(hoisted.function_const),
+            Some(Constant::Function(proto)) if proto.display_name == "default" && !proto.is_generator
+        ));
+    }
 
     #[test]
     fn parsed_module_compile_matches_parse_compile_entry_shape() {
@@ -4306,7 +4345,7 @@ mod tests {
             .bytecode
             .contains(&(crate::op::Op::SetIndex as u8)));
 
-        let lazy_webpack_module_arrow_with_hoisted_helper_require = compile_script_with_url(
+        let webpack_module_arrow_with_hoisted_helper_require = compile_script_with_url(
             r#"
             const require = function require() { return { __esModule: true, default: 1 }; };
             const moduleFactory = ((module, exports, __webpack_require__) => {
@@ -4329,21 +4368,22 @@ mod tests {
             "file:///tmp/lazy-webpack-helper-require-module-arrow.js",
         )
         .expect("CJS wrapper with Webpack helper compiles");
-        let webpack_module_arrow = lazy_webpack_module_arrow_with_hoisted_helper_require
+
+        let webpack_module_arrow = webpack_module_arrow_with_hoisted_helper_require
             .constants
             .entries()
             .iter()
             .find_map(|constant| match constant {
-                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                Constant::Function(proto) if proto.function_length == 3 => Some(proto),
                 _ => None,
             })
-            .expect("Webpack module arrow is emitted as lazy constant");
+            .expect("Webpack module arrow with a hoisted require helper stays eager");
         assert!(
             webpack_module_arrow
-                .captures()
+                .upvalues
                 .iter()
                 .any(|capture| capture.name == "require"),
-            "module wrapper preflight must capture CJS require for hoisted helper bodies"
+            "module wrapper must capture CJS require for hoisted helper bodies"
         );
 
         let lazy_arrow_assign_strict_eq = compile_script_with_url(
@@ -4402,18 +4442,32 @@ mod tests {
             "nested function assignment targets must seed the enclosing lazy method capture set"
         );
 
-        let eager_ambient_member_nested_call_arrow = compile_script_with_url(
+        let ambient_member_nested_call_arrow = compile_script_with_url(
             "const { Buffer } = require('node:buffer'); function call(fn) { return fn(); } call(() => Array.from(Buffer.from([1])));",
             "file:///tmp/eager-ambient-member-nested-call-arrow.js",
         )
         .expect("ambient member nested-call arrow compiles");
-        assert!(
-            !eager_ambient_member_nested_call_arrow
-                .constants
-                .entries()
+        let nested_call_arrow = ambient_member_nested_call_arrow
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 0 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordered preflight admits the nested call arrow");
+        assert_eq!(
+            nested_call_arrow
+                .captures()
                 .iter()
-                .any(|constant| matches!(constant, Constant::LazyFunction(lazy) if lazy.metadata().function_length == 0)),
-            "ambient-global member calls with nested call arguments must use eager arrow compilation"
+                .map(|capture| capture.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Buffer"],
+            "the lexical Buffer shadows the ambient name"
+        );
+        assert_eq!(
+            nested_call_arrow.proto_rc().upvalues,
+            nested_call_arrow.captures()
         );
 
         let lazy_nested_callee = compile_script_with_url(
@@ -4452,6 +4506,794 @@ mod tests {
         assert!(nested_callee_proto
             .bytecode
             .contains(&(crate::op::Op::Call as u8)));
+
+        let lazy_webpack_module_function_with_ordered_body = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports, __webpack_require__) {
+              var version = "1.0";
+              Object.defineProperty(exports, "__esModule", ({ value: true }));
+              function pick(flag) {
+                if (flag && __webpack_require__) {
+                  return version;
+                }
+                return "fallback";
+              }
+              if (module && module.hot) {
+                module.hot.accept();
+              }
+              exports.value = pick(true);
+              return exports.value;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-ordered-body.js",
+        )
+        .expect("Webpack module function with ordered body compiles");
+        let webpack_module_function = lazy_webpack_module_function_with_ordered_body
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                _ => None,
+            })
+            .expect("Webpack module function is emitted as lazy constant");
+        assert_eq!(webpack_module_function.materialization_count_for_tests(), 0);
+        assert!(webpack_module_function.captures().is_empty());
+        let webpack_module_proto = webpack_module_function.proto_rc();
+        assert_eq!(webpack_module_function.materialization_count_for_tests(), 1);
+        assert!(webpack_module_proto
+            .bytecode
+            .contains(&(crate::op::Op::Call as u8)));
+
+        let lazy_ordinary_arguments_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports, __webpack_require__) {
+              function count() {
+                return arguments.length;
+              }
+              exports.count = count(1, 2, 3);
+              return exports.count;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-arguments.js",
+        )
+        .expect("Webpack module function with ordinary arguments compiles");
+        let arguments_wrapper = lazy_ordinary_arguments_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                _ => None,
+            })
+            .expect("arguments-using Webpack module function is emitted as lazy constant");
+        assert_eq!(arguments_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_ordinary_this_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports, __webpack_require__) {
+              var self = this;
+              if (self && module) {
+                exports.receiver = self;
+              }
+              exports.ok = !!self;
+              return exports.ok;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-this.js",
+        )
+        .expect("Webpack module function with ordinary this compiles");
+        let this_wrapper = lazy_ordinary_this_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                _ => None,
+            })
+            .expect("this-using Webpack module function is emitted as lazy constant");
+        assert_eq!(this_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_nested_assign_call_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports, __webpack_require__) {
+              function publish(value) {
+                return value;
+              }
+              if (module && module.exports) {
+                exports.value = publish(this);
+                publish(exports.value);
+              }
+              return exports.value;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-nested-assign-call.js",
+        )
+        .expect("Webpack module function with nested assign/call compiles");
+        let nested_assign_call_wrapper = lazy_nested_assign_call_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                _ => None,
+            })
+            .expect("nested assign/call Webpack module function is emitted as lazy constant");
+        assert_eq!(
+            nested_assign_call_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_for_in_pattern_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              var key;
+              var source = module.exports;
+              for (key in source) {
+                exports[key] = source[key];
+              }
+              return exports;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-for-in-pattern.js",
+        )
+        .expect("Webpack module function with existing for-in binding compiles");
+        let for_in_pattern_wrapper = lazy_for_in_pattern_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("for-in pattern Webpack module function is emitted as lazy constant");
+        assert_eq!(for_in_pattern_wrapper.materialization_count_for_tests(), 0);
+        assert_eq!(
+            for_in_pattern_wrapper.proto_rc().upvalues,
+            for_in_pattern_wrapper.captures()
+        );
+
+        let lazy_nested_this_function_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              exports.Hash = function Hash() {};
+              exports.Hash.prototype.digest = function digest(enc) {
+                if (this.endian === 'big') {
+                  return enc ? this._hash().toString(enc) : this._hash();
+                }
+                return this._hash();
+              };
+              return exports.Hash;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-nested-this-function.js",
+        )
+        .expect("Webpack module function with nested ordinary this function compiles");
+        let nested_this_function_wrapper = lazy_nested_this_function_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("nested ordinary this function wrapper is emitted as lazy constant");
+        assert_eq!(
+            nested_this_function_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_nested_this_decl_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              function publish(enc) {
+                if (this.endian === 'big') {
+                  return enc ? this.value : 0;
+                }
+                return this.value;
+              }
+              exports.publish = publish;
+              return exports;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-nested-this-decl.js",
+        )
+        .expect("Webpack module function with nested ordinary this declaration compiles");
+        let nested_this_decl_wrapper = lazy_nested_this_decl_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("nested ordinary this declaration wrapper is emitted as lazy constant");
+        assert_eq!(
+            nested_this_decl_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_compound_assign_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              exports.BN = function BN(number) {
+                this.words = [0, 0];
+                var off = 0;
+                var w = number | 0;
+                this.words[0] |= (w << off) & 0x3ffffff;
+                off += 24;
+                return this.words[0];
+              };
+              return exports.BN;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-compound-assign.js",
+        )
+        .expect("Webpack module function with compound assignment compiles");
+        let compound_assign_wrapper = lazy_compound_assign_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("compound assignment Webpack module function is emitted as lazy constant");
+        assert_eq!(compound_assign_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_labelled_loop_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              exports.read = function read(input) {
+                var pos = 0;
+                loop: while (pos < input.length) {
+                  if (input[pos] === 32) {
+                    pos++;
+                  } else {
+                    break loop;
+                  }
+                }
+                return pos;
+              };
+              return exports.read;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-labelled-loop.js",
+        )
+        .expect("Webpack module function with labelled loop compiles");
+        let labelled_loop_wrapper = lazy_labelled_loop_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("labelled loop Webpack module function is emitted as lazy constant");
+        assert_eq!(labelled_loop_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_spread_call_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              exports.attach = function attach(comments, node) {
+                if (node.comments == null) {
+                  node.comments = [];
+                }
+                node.comments.push(...comments);
+                return fn.apply(exports, [node].concat(comments));
+              };
+              return exports.attach;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-spread-call.js",
+        )
+        .expect("Webpack module function with spread call compiles");
+        let spread_call_wrapper = lazy_spread_call_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("spread call Webpack module function is emitted as lazy constant");
+        assert_eq!(spread_call_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_ambient_nested_call_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports, Buffer) {
+              exports.bytes = Object.keys(Buffer.from(exports.input()).toJSON()).length;
+              return exports.bytes;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-ambient-nested-call.js",
+        )
+        .expect("ordinary module wrapper with ambient member nested call compiles");
+        let ambient_nested_call_wrapper = lazy_ambient_nested_call_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper ambient nested call is emitted as lazy constant");
+        assert_eq!(
+            ambient_nested_call_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_if_block_lexical_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports, make_node) {
+              exports.best = function best(orig, alt, first) {
+                if (first) {
+                  let stat = make_node(exports.Statement, alt, { body: alt });
+                  return choose(orig, stat) === stat ? alt : orig;
+                }
+                return choose(orig, alt);
+              };
+              return exports.best;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-if-block-lexical.js",
+        )
+        .expect("ordinary module wrapper with lexical if block compiles");
+        let if_block_lexical_wrapper = lazy_if_block_lexical_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper lexical if block is emitted as lazy constant");
+        assert_eq!(
+            if_block_lexical_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_object_target_wrapper = compile_script_with_url(
+            r#"
+            const fallback = function fallback(source) { return source.missing; };
+            const moduleFactory = (function(module, exports, source) {
+              exports.pick = function pick(node) {
+                ({ value: exports.value, extra: exports.extra = fallback(source) } = node);
+                return exports.value;
+              };
+              return exports.pick;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-object-target.js",
+        )
+        .expect("ordinary module wrapper with object destructuring target compiles");
+        let object_target_wrapper = lazy_object_target_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper object target is emitted as lazy constant");
+        assert_eq!(object_target_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_array_target_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports, source) {
+              exports.pick = function pick(node) {
+                [exports.first, exports.second = source.next()] = node;
+                return exports.first;
+              };
+              return exports.pick;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-array-target.js",
+        )
+        .expect("ordinary module wrapper with array destructuring target compiles");
+        let array_target_wrapper = lazy_array_target_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 3 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper array target is emitted as lazy constant");
+        assert_eq!(array_target_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_for_pattern_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              exports.sum = function sum(entries) {
+                var total = 0;
+                for (var [key, value = exports.zero] of entries) {
+                  total += value;
+                  exports.lastKey = key;
+                }
+                return total;
+              };
+              return exports.sum;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-for-pattern.js",
+        )
+        .expect("ordinary module wrapper with for-of binding pattern compiles");
+        let for_pattern_wrapper = lazy_for_pattern_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper for-of pattern is emitted as lazy constant");
+        assert_eq!(for_pattern_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_guarded_ambient_probe_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              var objectTypes = { "function": true, "object": true };
+              var freeSelf = typeof self == "object" && self && self.Object === Object && self;
+              var root = objectTypes[typeof window] && window || freeSelf || this;
+              var commonjsGlobal = typeof window !== "undefined" ? window
+                : typeof global !== "undefined" ? global
+                : typeof self !== "undefined" ? self : {};
+              var core = module.exports = { version: "2.5.5" };
+              if (typeof __e == "number") __e = core;
+              if (typeof console === "undefined") {
+                console = { log: print };
+              }
+              var parser = typeof module !== "undefined" && module.exports
+                ? module.exports
+                : window.parser;
+              var encoded = Buffer.from
+                ? Buffer.from("ok").toString("base64")
+                : window.btoa("ok");
+              var decoded = Buffer.from
+                ? Buffer.from("b2s=", "base64").toString()
+                : atob("b2s=");
+              var fromBase64 = Buffer.from && Buffer.from !== Uint8Array.from
+                ? Buffer.from("b2s=", "base64").toString()
+                : (typeof "b2s=" !== "string" ? new Errror("bad") : atob("b2s="));
+              var maybeBrowser = typeof XMLHttpRequest === "function"
+                && window.require
+                && window.process;
+              var scope = (typeof global !== "undefined" && global)
+                || (typeof self !== "undefined" && self)
+                || window;
+              var _global = global;
+              var html = _global.document && document.documentElement;
+              var intrinsics = { eval: eval, Array: Array };
+              function disableScriptTags() {
+                window.removeEventListener("DOMContentLoaded", transformScriptTags);
+              }
+              function runScript(transformFn, script) {
+                var scriptEl = document.createElement("script");
+                scriptEl.text = transformFn(script);
+                return scriptEl;
+              }
+              exports.root = root || commonjsGlobal;
+              exports.parser = parser;
+              exports.encoded = encoded;
+              exports.decoded = decoded;
+              exports.fromBase64 = fromBase64;
+              exports.scope = scope;
+              exports.maybeBrowser = maybeBrowser;
+              exports.html = html;
+              exports.intrinsics = intrinsics;
+              return exports.root;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-guarded-ambient-probes.js",
+        )
+        .expect("ordinary module wrapper with guarded ambient probes compiles");
+        let guarded_ambient_probe_wrapper = lazy_guarded_ambient_probe_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper guarded ambient probes are emitted as lazy constant");
+        assert_eq!(
+            guarded_ambient_probe_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_sloppy_global_read_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              function baseClone(value, isFlat) {
+                var keysFunc = isFlat ? keysIn : Object.keys;
+                return keysFunc(value).length;
+              }
+              exports.baseClone = baseClone;
+              return exports.baseClone;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-sloppy-global-read.js",
+        )
+        .expect("ordinary sloppy module wrapper leaves unresolved reads as globals");
+        let sloppy_global_read_wrapper = lazy_sloppy_global_read_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper sloppy global read shape is emitted as lazy constant");
+        assert_eq!(
+            sloppy_global_read_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_strict_global_tostring_arrow_wrapper = compile_script_with_url(
+            r#"
+            const createCommonjsModule = function(factory) { return factory({ exports: {} }); };
+            const moduleValue = createCommonjsModule(function(module) {
+              "use strict";
+              var previous = module.exports;
+              previous = previous;
+              const isSymbol = key => typeof key === "symbol" || toString.call(key) === "[object Symbol]";
+              module.exports = isSymbol;
+              return module.exports;
+            });
+            moduleValue;
+            "#,
+            "file:///tmp/lazy-strict-global-tostring-arrow-wrapper.js",
+        )
+        .expect("strict CJS factory arrow admits inherited global toString");
+        let strict_global_tostring_arrow = lazy_strict_global_tostring_arrow_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 1 => Some(lazy),
+                _ => None,
+            })
+            .expect("strict factory global-toString arrow is emitted as lazy constant");
+        assert!(
+            strict_global_tostring_arrow
+                .captures()
+                .iter()
+                .all(|capture| capture.name != "toString"),
+            "inherited global toString must remain a global read, not a closure capture"
+        );
+
+        let lazy_for_head_hoist_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              var _loop = function _loop() {
+                if (_isArray) {
+                  if (_i >= _iterator.length) return "break";
+                  _ref = _iterator[_i++];
+                } else {
+                  _i = _iterator.next();
+                  if (_i.done) return "break";
+                  _ref = _i.value;
+                }
+                exports.last = _ref;
+              };
+              for (var _iterator = exports.items, _isArray = Array.isArray(_iterator), _i = 0, _iterator = _isArray ? _iterator : _iterator[Symbol.iterator]();;) {
+                var _ref;
+                var _ret = _loop();
+                if (_ret === "break") break;
+              }
+              return exports.last;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-for-head-var-hoist.js",
+        )
+        .expect("ordinary module wrapper sees var names hoisted from later for heads");
+        let for_head_hoist_wrapper = lazy_for_head_hoist_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper for-head hoist shape is emitted as lazy constant");
+        assert_eq!(for_head_hoist_wrapper.materialization_count_for_tests(), 0);
+
+        let lazy_unreachable_switch_tail_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              exports.print = function print(node) {
+                switch (node.type) {
+                  case "Literal":
+                    return String(node.value);
+                  case "Identifier":
+                    return node.name;
+                  default:
+                    throw new Error("unknown type: " + node.type);
+                }
+                return unreachableName;
+              };
+              return exports.print;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-unreachable-switch-tail.js",
+        )
+        .expect("ordinary module wrapper ignores unreachable tail after exiting switch");
+        let unreachable_switch_tail_wrapper = lazy_unreachable_switch_tail_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect(
+                "ordinary module wrapper with unreachable switch tail is emitted as lazy constant",
+            );
+        assert_eq!(
+            unreachable_switch_tail_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_nested_function_decl_hoist_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              exports.shiftNextLine = function shiftNextLine(source) {
+                var remainingLines = source.split("\n");
+                var remainingLinesIndex = 0;
+                var lineContents = getNextLine();
+                var newLine = getNextLine() || "";
+                return lineContents + newLine;
+
+                function getNextLine() {
+                  return remainingLinesIndex < remainingLines.length
+                    ? remainingLines[remainingLinesIndex++]
+                    : undefined;
+                }
+              };
+              return exports.shiftNextLine;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-nested-decl-hoist.js",
+        )
+        .expect("ordinary module wrapper sees nested function declarations before use");
+        let nested_function_decl_hoist_wrapper = lazy_nested_function_decl_hoist_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect(
+                "ordinary module wrapper with nested function declaration hoist is emitted as lazy constant",
+            );
+        assert_eq!(
+            nested_function_decl_hoist_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_nested_decl_inside_decl_hoist_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              function outer(value) {
+                return inner(value);
+                function inner(arg) {
+                  return arg && arguments.length;
+                }
+              }
+              exports.outer = outer;
+              return exports.outer;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-function-nested-decl-inside-decl-hoist.js",
+        )
+        .expect("ordinary module wrapper sees hoists inside nested function declarations");
+        let nested_decl_inside_decl_hoist_wrapper = lazy_nested_decl_inside_decl_hoist_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect(
+                "ordinary module wrapper with nested declaration inside declaration is emitted as lazy constant",
+            );
+        assert_eq!(
+            nested_decl_inside_decl_hoist_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_sloppy_assignment_target_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              var prefix = "the argument to above must be ";
+              exports.assertAbove = function assertAbove(kind) {
+                if (kind === "date") {
+                  errorMessage = prefix + "a date";
+                } else {
+                  errorMessage = prefix + "a number";
+                }
+                return errorMessage;
+              };
+              return exports.assertAbove;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-sloppy-assignment-target.js",
+        )
+        .expect("ordinary module wrapper admits sloppy undeclared assignment targets");
+        let sloppy_assignment_target_wrapper = lazy_sloppy_assignment_target_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect(
+                "ordinary module wrapper with sloppy assignment target is emitted as lazy constant",
+            );
+        assert_eq!(
+            sloppy_assignment_target_wrapper.materialization_count_for_tests(),
+            0
+        );
+
+        let lazy_arrow_later_helper_wrapper = compile_script_with_url(
+            r#"
+            const moduleFactory = (function(module, exports) {
+              exports.makeVisitor = () => {
+                return {
+                  BinaryExpression(path) {
+                    return undefinedToNull(path.left) + undefinedToNull(path.right);
+                  }
+                };
+                function undefinedToNull(path) {
+                  return path == null ? "null" : "value";
+                }
+              };
+              return exports.makeVisitor;
+            });
+            moduleFactory;
+            "#,
+            "file:///tmp/lazy-webpack-module-arrow-later-helper.js",
+        )
+        .expect("ordinary module wrapper arrow sees later same-body helper declarations");
+        let arrow_later_helper_wrapper = lazy_arrow_later_helper_wrapper
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().function_length == 2 => Some(lazy),
+                _ => None,
+            })
+            .expect("ordinary module wrapper with arrow later helper is emitted as lazy constant");
+        assert_eq!(
+            arrow_later_helper_wrapper.materialization_count_for_tests(),
+            0
+        );
 
         let eager_nested_eval_callee = compile_script_with_url(
             "const f = function namedNestedEval() { (function inner() { eval('1'); })(); return 1; }; f;",

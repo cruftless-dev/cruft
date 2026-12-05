@@ -1,7 +1,17 @@
 
-use cruft::install_cruft_host;
+use cruft::startup_snapshot::{
+    build_startup_snapshot_script_with_code_cache_mode, generate_default_startup_snapshot_source,
+    parse_startup_snapshot_cli, render_startup_snapshot_restore_error,
+    resolve_startup_snapshot_build_plan, restore_startup_snapshot_script,
+    StartupSnapshotBuildScriptError, EMBEDDED_SNAPSHOT_MAIN_ENTRY,
+    GENERATE_DEFAULT_SNAPSHOT_SOURCE_ENTRY,
+};
+use cruft::{install_cruft_host, node_options_token_is_disallowed, validate_heap_percentage_flag};
 use rusty_js_runtime::{Runtime, RuntimeError, Value};
+use std::collections::HashSet;
 use std::process::ExitCode;
+
+const DISPLAY_VERSION: &str = "0.1";
 
 mod agent;
 mod caps_closure;
@@ -160,24 +170,111 @@ fn format_thrown(rt: &Runtime, v: &Value) -> String {
     }
 }
 
+fn emit_interpreter_body_profile() {
+    if std::env::var_os("CRUFT_PROFILE_INTERP_BODY").is_none() {
+        return;
+    }
+
+    let profile_limit = std::env::var("CRUFT_PROFILE_INTERP_BODY_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|limit| *limit > 0 && *limit <= 256)
+        .unwrap_or(16);
+
+    for (op, count, ns) in rusty_js_runtime::interp::interp_op_profile_summary(profile_limit) {
+        eprintln!("cruft-interp-op-profile: op={op} count={count} ns={ns}");
+    }
+    for (op, count, ns) in
+        rusty_js_runtime::interp::interp_op_exclusive_profile_summary(profile_limit)
+    {
+        eprintln!("cruft-interp-op-exclusive-profile: op={op} count={count} ns={ns}");
+    }
+    for (frame, op, count, ns) in
+        rusty_js_runtime::interp::interp_op_frame_profile_summary(profile_limit)
+    {
+        eprintln!("cruft-interp-op-frame-profile: frame={frame} op={op} count={count} ns={ns}");
+    }
+    for (frame, op, count, ns) in
+        rusty_js_runtime::interp::interp_op_exclusive_frame_profile_summary(profile_limit)
+    {
+        eprintln!(
+            "cruft-interp-op-exclusive-frame-profile: frame={frame} op={op} count={count} ns={ns}"
+        );
+    }
+    for (callee, op, count, ns) in
+        rusty_js_runtime::interp::interp_op_exclusive_callee_profile_summary(profile_limit)
+    {
+        eprintln!(
+            "cruft-interp-op-exclusive-callee-profile: callee={callee} op={op} count={count} ns={ns}"
+        );
+    }
+    for (frame, op, key, count, ns) in
+        rusty_js_runtime::interp::interp_member_op_frame_profile_summary(profile_limit)
+    {
+        eprintln!(
+            "cruft-interp-member-op-frame-profile: frame={frame} op={op} key={key} count={count} ns={ns}"
+        );
+    }
+}
+
+fn node_error_property_value(value: &Value) -> String {
+    match value {
+        Value::String(value) => format!("'{}'", value.as_str().replace('\'', "\\'")),
+        Value::Boolean(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Null => "null".to_string(),
+        Value::Undefined => "undefined".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn node_error_property_suffix(rt: &Runtime, id: rusty_js_runtime::value::ObjectRef) -> String {
+    let properties: Vec<_> = rt
+        .ordinary_own_enumerable_string_keys(id)
+        .into_iter()
+        .filter(|key| key != "name" && key != "message" && key != "stack")
+        .map(|key| {
+            let value = node_error_property_value(&rt.object_get(id, &key));
+            format!("  {key}: {value}")
+        })
+        .collect();
+    if properties.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{{\n{}\n}}", properties.join(",\n"))
+    }
+}
+
 fn thrown_stack_or_format_with_mode(
     rt: &Runtime,
     v: &Value,
     mode: DiagnosticDisclosureMode,
 ) -> String {
     if let Value::Object(id) = v {
+
+        if matches!(rt.global_get("Error"), Value::Object(error_ctor) if matches!(rt.object_get(error_ctor, "stackTraceLimit"), Value::Number(limit) if limit == 0.0))
+        {
+            if let (Value::String(name), Value::String(message)) =
+                (rt.object_get(*id, "name"), rt.object_get(*id, "message"))
+            {
+                return format!("[{}: {}]", name.as_str(), message.as_str());
+            }
+        }
+
+        if let Value::String(stack) = rt.object_get(*id, "stack") {
+            let stack = stack.as_str();
+            if !stack.trim().is_empty() {
+                let stack = mode.redact_error_text(&node_resolution_stack_projection(stack));
+                return format!("{stack}{}", node_error_property_suffix(rt, *id));
+            }
+        }
         if let Some(desc) = rt.obj(*id).get_own("__error_stack__") {
             if let Value::String(stack) = &desc.value {
                 let stack = stack.as_str();
                 if !stack.trim().is_empty() {
-                    return mode.redact_error_text(&node_resolution_stack_projection(stack));
+                    let stack = mode.redact_error_text(&node_resolution_stack_projection(stack));
+                    return format!("{stack}{}", node_error_property_suffix(rt, *id));
                 }
-            }
-        }
-        if let Value::String(stack) = rt.object_get(*id, "stack") {
-            let stack = stack.as_str();
-            if !stack.trim().is_empty() {
-                return mode.redact_error_text(&node_resolution_stack_projection(stack));
             }
         }
     }
@@ -223,28 +320,206 @@ fn node_resolution_stack_projection(stack: &str) -> String {
 }
 
 fn dispatch_uncaught_exception(rt: &mut Runtime, thrown: &Value) -> Option<ExitCode> {
-    if !cruft::process::has_process_listener(rt, "uncaughtException") {
-        return None;
+    dispatch_uncaught_exception_at_boundary(rt, thrown, true)
+}
+
+fn dispatch_uncaught_exception_at_boundary(
+    rt: &mut Runtime,
+    thrown: &Value,
+    emit_exit: bool,
+) -> Option<ExitCode> {
+    match handle_uncaught_exception(rt, thrown) {
+        Err(code) => Some(code),
+        Ok(false) => None,
+        Ok(true) => {
+            let code = cruft::process::current_exit_code(rt).unwrap_or(0);
+            Some(if emit_exit {
+                finish_process_exit(rt, code)
+            } else {
+                ExitCode::from((code & 0xff) as u8)
+            })
+        }
     }
-    cruft::process::emit_process_event(
+}
+
+fn handle_uncaught_exception(rt: &mut Runtime, thrown: &Value) -> Result<bool, ExitCode> {
+
+    if cruft::process::has_process_listener(rt, "uncaughtExceptionMonitor") {
+        if let Err(error) = cruft::process::emit_process_event_checked(
+            rt,
+            "uncaughtExceptionMonitor",
+            vec![
+                thrown.clone(),
+                Value::String(std::rc::Rc::new(rusty_js_runtime::value::JsString::from(
+                    "uncaughtException",
+                ))),
+            ],
+        ) {
+
+            match error {
+                RuntimeError::Thrown(value) | RuntimeError::AsyncHookFatal(value) => {
+                    eprintln!("{}", thrown_stack_or_format(rt, &value));
+                }
+                RuntimeError::TypeError(message) => eprintln!("TypeError: {message}"),
+                RuntimeError::RangeError(message) => eprintln!("RangeError: {message}"),
+                RuntimeError::ReferenceError(message) => eprintln!("ReferenceError: {message}"),
+                RuntimeError::SyntaxError(message) => eprintln!("SyntaxError: {message}"),
+                other => eprintln!("{other:?}"),
+            }
+            return Err(ExitCode::from(1));
+        }
+    }
+
+    if let Value::Object(process) = cruft::process::canonical_process(rt) {
+        if rt
+            .obj(process)
+            .get_own_str_borrowed("_fatalException")
+            .is_some()
+            && matches!(rt.object_get(process, "_fatalException"), Value::Undefined)
+        {
+            return Err(ExitCode::from(6));
+        }
+    }
+    if !cruft::process::has_process_listener(rt, "uncaughtException") {
+        return Ok(false);
+    }
+    if let Err(handler_error) = cruft::process::emit_process_event_checked(
         rt,
         "uncaughtException",
-        vec![thrown.clone(), Value::Undefined],
-    );
-    let code = cruft::process::current_exit_code(rt).unwrap_or(0);
-    cruft::process::emit_process_event(rt, "exit", vec![Value::Number(code as f64)]);
-    Some(ExitCode::from(
-        (cruft::process::current_exit_code(rt).unwrap_or(0) & 0xff) as u8,
-    ))
+        vec![
+            thrown.clone(),
+            Value::String(std::rc::Rc::new(rusty_js_runtime::value::JsString::from(
+                "uncaughtException",
+            ))),
+        ],
+    ) {
+
+        if let Value::Object(error) = thrown {
+            if matches!(rt.object_get(*error, "rethrow"), Value::Boolean(true)) {
+
+                eprintln!("{}", thrown_stack_or_format(rt, thrown));
+                return Err(ExitCode::from(7));
+            }
+        }
+
+        match handler_error {
+            RuntimeError::Thrown(value) | RuntimeError::AsyncHookFatal(value) => {
+                eprintln!("{}", thrown_stack_or_format(rt, &value));
+            }
+            RuntimeError::TypeError(message) => eprintln!("TypeError: {message}"),
+            RuntimeError::RangeError(message) => eprintln!("RangeError: {message}"),
+            RuntimeError::ReferenceError(message) => eprintln!("ReferenceError: {message}"),
+            RuntimeError::SyntaxError(message) => eprintln!("SyntaxError: {message}"),
+            other => eprintln!("{other:?}"),
+        }
+        return Err(ExitCode::from(7));
+    }
+    Ok(true)
+}
+
+fn recover_quiescence_error(rt: &mut Runtime, error: RuntimeError) -> Result<(), ExitCode> {
+    let error = materialize_uncaught_runtime_error(rt, error);
+    match &error {
+        RuntimeError::Thrown(value) | RuntimeError::AsyncHookFatal(value) => {
+            if handle_uncaught_exception(rt, value)? {
+                return Ok(());
+            }
+            eprintln!("{}", thrown_stack_or_format(rt, value));
+        }
+        other => eprintln!("{other:?}"),
+    }
+    Err(fatal_exception_exit(rt))
+}
+
+fn finish_process_exit(rt: &mut Runtime, code: i32) -> ExitCode {
+    let process = cruft::process::canonical_process(rt);
+    if let Value::Object(process) = process {
+        rt.set_engine_sentinel(
+            process,
+            "__cruft_process_exit_dispatching",
+            Value::Boolean(true),
+        );
+        rt.object_set(process, "_exiting".into(), Value::Boolean(true));
+    }
+    let completion =
+        cruft::process::run_process_finalizers(rt, "exit").and_then(|_| match process {
+            Value::Object(process) => cruft::process::emit_process_event_checked_for(
+                rt,
+                process,
+                "exit",
+                vec![Value::Number(code as f64)],
+            ),
+            _ => Ok(false),
+        });
+    let status = match completion {
+        Ok(_) => {
+            ExitCode::from((cruft::process::current_exit_code(rt).unwrap_or(code) & 0xff) as u8)
+        }
+        Err(error) => {
+            let error = materialize_uncaught_runtime_error(rt, error);
+            let handled = match &error {
+                RuntimeError::Thrown(value) | RuntimeError::AsyncHookFatal(value) => {
+                    dispatch_uncaught_exception_at_boundary(rt, value, false)
+                }
+                _ => None,
+            };
+            handled.unwrap_or_else(|| {
+                match &error {
+                    RuntimeError::Thrown(value) | RuntimeError::AsyncHookFatal(value) => {
+                        eprintln!("{}", thrown_stack_or_format(rt, value));
+                    }
+                    other => eprintln!("{other:?}"),
+                }
+                ExitCode::from((cruft::process::current_exit_code(rt).unwrap_or(1) & 0xff) as u8)
+            })
+        }
+    };
+    cruft::ipc::terminate_cluster_children(rt);
+    status
+}
+
+fn fatal_exception_exit(rt: &mut Runtime) -> ExitCode {
+    if let Value::Object(process) = cruft::process::canonical_process(rt) {
+
+        if matches!(
+            rt.object_get(process, "__cruft_process_exit_dispatching"),
+            Value::Boolean(true)
+        ) {
+            cruft::ipc::terminate_cluster_children(rt);
+            return ExitCode::from(
+                (cruft::process::current_exit_code(rt).unwrap_or(1) & 0xff) as u8,
+            );
+        }
+        let _ = rt.set_or_throw_via(
+            &Value::Object(process),
+            &Value::String(std::rc::Rc::new(rusty_js_runtime::value::JsString::from(
+                "exitCode",
+            ))),
+            &Value::Number(1.0),
+        );
+    }
+    finish_process_exit(rt, 1)
 }
 
 fn dispatch_uncaught_runtime_error(rt: &mut Runtime, err: &RuntimeError) -> Option<ExitCode> {
+
+    if !emit_uncaught_runtime_error_if_handled(rt, err) {
+        return None;
+    }
+    let code = cruft::process::current_exit_code(rt).unwrap_or(0);
+    Some(finish_process_exit(rt, code))
+}
+
+fn emit_uncaught_runtime_error_if_handled(rt: &mut Runtime, err: &RuntimeError) -> bool {
+    if !cruft::process::has_process_listener(rt, "uncaughtException") {
+        return false;
+    }
     let (name, message) = match err {
         RuntimeError::TypeError(message) => ("TypeError", message.as_str()),
         RuntimeError::RangeError(message) => ("RangeError", message.as_str()),
         RuntimeError::ReferenceError(message) => ("ReferenceError", message.as_str()),
         RuntimeError::SyntaxError(message) => ("SyntaxError", message.as_str()),
-        _ => return None,
+        _ => return false,
     };
     let thrown = rusty_js_runtime::intrinsics::make_error_instance(rt, name, message)
         .map(Value::Object)
@@ -253,7 +528,237 @@ fn dispatch_uncaught_runtime_error(rt: &mut Runtime, err: &RuntimeError) -> Opti
                 format!("{name}: {message}"),
             )))
         });
-    dispatch_uncaught_exception(rt, &thrown)
+
+    cruft::process::emit_process_event_checked(
+        rt,
+        "uncaughtException",
+        vec![
+            thrown,
+            Value::String(std::rc::Rc::new(rusty_js_runtime::value::JsString::from(
+                "uncaughtException",
+            ))),
+        ],
+    )
+    .is_ok()
+}
+
+fn materialize_uncaught_runtime_error(rt: &mut Runtime, err: RuntimeError) -> RuntimeError {
+    let (name, message) = match err {
+        RuntimeError::TypeError(message) => ("TypeError", message),
+        RuntimeError::RangeError(message) => ("RangeError", message),
+        RuntimeError::ReferenceError(message) => ("ReferenceError", message),
+        RuntimeError::SyntaxError(message) | RuntimeError::CompileError(message) => {
+            ("SyntaxError", message)
+        }
+        other => return other,
+    };
+    rusty_js_runtime::intrinsics::make_error_instance(rt, name, &message)
+        .map(|id| {
+            if let Some(excerpt) = rt.pending_error_excerpt.take() {
+                rt.obj_mut(id).set_own_internal(
+                    "__cruft_diagnostic_excerpt__".into(),
+                    Value::String(std::rc::Rc::new(rusty_js_runtime::value::JsString::from(
+                        excerpt,
+                    ))),
+                );
+            }
+            RuntimeError::Thrown(Value::Object(id))
+        })
+        .unwrap_or_else(|| RuntimeError::TypeError(format!("{name}: {message}")))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Test262ChildProcessSnapshot {
+    user_ticks: u64,
+    system_ticks: u64,
+    rss_kb: u64,
+    voluntary_context_switches: u64,
+    involuntary_context_switches: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn test262_child_process_snapshot(pid: u32) -> Option<Test262ChildProcessSnapshot> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+
+    let (_, fields) = stat.rsplit_once(") ")?;
+    let fields = fields.split_whitespace().collect::<Vec<_>>();
+    let user_ticks = fields.get(11)?.parse().ok()?;
+    let system_ticks = fields.get(12)?.parse().ok()?;
+
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut rss_kb = None;
+    let mut voluntary_context_switches = None;
+    let mut involuntary_context_switches = None;
+    for line in status.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "VmRSS" => rss_kb = Some(value.split_whitespace().next()?.parse().ok()?),
+            "voluntary_ctxt_switches" => {
+                voluntary_context_switches = Some(value.split_whitespace().next()?.parse().ok()?)
+            }
+            "nonvoluntary_ctxt_switches" => {
+                involuntary_context_switches = Some(value.split_whitespace().next()?.parse().ok()?)
+            }
+            _ => {}
+        }
+    }
+    Some(Test262ChildProcessSnapshot {
+        user_ticks,
+        system_ticks,
+        rss_kb: rss_kb?,
+        voluntary_context_switches: voluntary_context_switches?,
+        involuntary_context_switches: involuntary_context_switches?,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn test262_child_process_snapshot(_pid: u32) -> Option<Test262ChildProcessSnapshot> {
+    None
+}
+
+fn classify_test262_child(path: &str, stdout: &str, rc: i32, timeout_secs: u64) -> String {
+
+    if rc == 0 {
+        for line in stdout.lines() {
+            if line.contains("\"status\":\"PASS\"")
+                || line.contains("\"status\":\"FAIL\"")
+                || line.contains("\"status\":\"SKIP\"")
+            {
+                return line.to_string();
+            }
+        }
+    }
+    let reason = match rc {
+        124 => format!(
+            "timeout (>{}s wall-clock cap; THP-3 deterministic budget pending)",
+            timeout_secs
+        ),
+        134 => "abort (SIGABRT; e.g. stack-overflow / proper-tail-calls)".to_string(),
+        139 => "segfault (SIGSEGV)".to_string(),
+        101 => "panic (engine aborted, rust panic)".to_string(),
+        70 => "eval-error exit (rc=70)".to_string(),
+        1 => "error exit (rc=1)".to_string(),
+        0 => "silent-exit (clean exit, no verdict emitted)".to_string(),
+        n => format!("abnormal-exit (rc={})", n),
+    };
+    serde_json::json!({"path": path, "status": "FAIL", "reason": reason}).to_string()
+}
+
+#[cfg(test)]
+mod test262_child_classification_tests {
+    use super::classify_test262_child;
+
+    #[test]
+    fn rejection_option_accepts_both_spellings_and_rejects_silent_modes() {
+        for policy in ["strict", "warn"] {
+            let values = vec![policy.to_string()];
+            assert_eq!(
+                super::test262_rejection_option("--unhandled-rejections", &mut values.iter())
+                    .unwrap(),
+                Some(policy)
+            );
+            assert_eq!(
+                super::test262_rejection_option(
+                    &format!("--unhandled-rejections={policy}"),
+                    &mut [].iter()
+                )
+                .unwrap(),
+                Some(policy)
+            );
+        }
+        for arg in [
+            "--unhandled-rejections",
+            "--unhandled-rejections=",
+            "--unhandled-rejections=none",
+            "--unhandled-rejections=invalid",
+        ] {
+            assert!(super::test262_rejection_option(arg, &mut [].iter()).is_err());
+        }
+        let values = vec!["keep".to_string()];
+        let mut rest = values.iter();
+        assert_eq!(
+            super::test262_rejection_option("--runner", &mut rest).unwrap(),
+            None
+        );
+        assert_eq!(rest.next().unwrap(), "keep");
+    }
+
+    #[test]
+    fn abnormal_exit_overrides_every_buffered_verdict() {
+        for status in ["PASS", "FAIL", "SKIP"] {
+            let stdout = format!(
+                "{{\"path\":\"probe\",\"status\":\"{}\",\"reason\":\"\"}}",
+                status
+            );
+            for rc in [1, 7, 70, 101, 124, 134, 139, -1] {
+                let result: serde_json::Value =
+                    serde_json::from_str(&classify_test262_child("probe", &stdout, rc, 10))
+                        .unwrap();
+                let result = result.as_object().unwrap();
+                assert_eq!(result.get("status").unwrap().as_str(), Some("FAIL"));
+                assert_eq!(result.get("path").unwrap().as_str(), Some("probe"));
+                assert!(!result.get("reason").unwrap().as_str().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn clean_exit_retains_verdict_and_requires_one() {
+        for status in ["PASS", "FAIL", "SKIP"] {
+            let verdict = format!(
+                "{{\"path\":\"probe\",\"status\":\"{}\",\"reason\":\"detail\"}}",
+                status
+            );
+            assert_eq!(
+                classify_test262_child("probe", &format!("noise\n{verdict}\n"), 0, 10),
+                verdict
+            );
+        }
+        let path = "quote\"and\\slash";
+        let result: serde_json::Value =
+            serde_json::from_str(&classify_test262_child(path, "noise", 0, 10)).unwrap();
+        let result = result.as_object().unwrap();
+        assert_eq!(result.get("path").unwrap().as_str(), Some(path));
+        assert_eq!(result.get("status").unwrap().as_str(), Some("FAIL"));
+        assert!(result
+            .get("reason")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("silent-exit"));
+    }
+}
+
+fn test262_rejection_option(
+    arg: &str,
+    rest: &mut std::slice::Iter<'_, String>,
+) -> Result<Option<&'static str>, String> {
+    let value = if arg == "--unhandled-rejections" {
+        rest.next().map(String::as_str).unwrap_or("")
+    } else if let Some(value) = arg.strip_prefix("--unhandled-rejections=") {
+        value
+    } else {
+        return Ok(None);
+    };
+    match value {
+        "strict" => Ok(Some("strict")),
+        "warn" => Ok(Some("warn")),
+        _ => Err("--unhandled-rejections requires strict or warn".to_string()),
+    }
+}
+
+fn test262_effective_rejection_policy(explicit: Option<&str>) -> String {
+    explicit.map(str::to_string).unwrap_or_else(|| {
+        match std::env::var("CRUFT_UNHANDLED_REJECTION").as_deref() {
+            Ok("warn") => "warn",
+            Ok("none" | "silent") => "none",
+            Ok("controlled") => "controlled",
+            _ => "strict",
+        }
+        .to_string()
+    })
 }
 
 fn run_test262_sweep(rest: &[String]) -> ExitCode {
@@ -271,6 +776,8 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
         .unwrap_or_else(|| "scripts/test262/runner-full.mjs".to_string());
     let mut harness = std::env::var("T262_HARNESS_DIR").ok();
     let mut out_file: Option<String> = None;
+    let mut timings_out_file: Option<String> = None;
+    let mut telemetry_out_file: Option<String> = None;
     let mut progress_file: Option<String> = None;
     let mut summary_file: Option<String> = None;
     let mut parallel: usize = if cfg!(target_os = "macos") { 1 } else { 8 };
@@ -278,8 +785,20 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
     let mut memory_min_free_percent: u32 = if cfg!(target_os = "macos") { 15 } else { 0 };
     let mut memory_poll_secs: u64 = 15;
     let mut progress_every: usize = 100;
+    let mut rejection_policy = None;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
+        match test262_rejection_option(a, &mut it) {
+            Ok(Some(policy)) => {
+                rejection_policy = Some(policy);
+                continue;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("cruft test262 sweep: {error}");
+                return ExitCode::from(64);
+            }
+        }
         match a.as_str() {
             "--paths" => paths_file = it.next().cloned(),
             "--runner" => {
@@ -289,6 +808,8 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
             }
             "--harness" => harness = it.next().cloned(),
             "--out" => out_file = it.next().cloned(),
+            "--timings-out" => timings_out_file = it.next().cloned(),
+            "--telemetry-out" => telemetry_out_file = it.next().cloned(),
             "--progress" => progress_file = it.next().cloned(),
             "--summary" => summary_file = it.next().cloned(),
             "--parallel" => {
@@ -349,33 +870,14 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
     };
     let timeout = Duration::from_secs(timeout_secs);
     let memory_poll = Duration::from_secs(memory_poll_secs);
+    let capture_child_process_snapshot = timings_out_file.is_some();
+    let capture_child_telemetry = telemetry_out_file.is_some();
+    let effective_rejection_policy = test262_effective_rejection_policy(rejection_policy);
+    let child_rejection_policy = effective_rejection_policy.clone();
+    eprintln!("cruft test262 sweep: unhandled-rejections={effective_rejection_policy}");
 
-    let classify = move |path: &str, stdout: &str, rc: i32| -> String {
-        for line in stdout.lines() {
-            if line.contains("\"status\":\"PASS\"")
-                || line.contains("\"status\":\"FAIL\"")
-                || line.contains("\"status\":\"SKIP\"")
-            {
-                return line.to_string();
-            }
-        }
-        let reason = match rc {
-            124 => format!(
-                "timeout (>{}s wall-clock cap; THP-3 deterministic budget pending)",
-                timeout_secs
-            ),
-            134 => "abort (SIGABRT; e.g. stack-overflow / proper-tail-calls)".to_string(),
-            139 => "segfault (SIGSEGV)".to_string(),
-            101 => "panic (engine aborted, rust panic)".to_string(),
-            70 => "eval-error exit (rc=70, no verdict emitted)".to_string(),
-            1 => "error exit (rc=1, no verdict emitted)".to_string(),
-            0 => "silent-exit (clean exit, no verdict emitted)".to_string(),
-            n => format!("abnormal-exit (rc={}, no verdict emitted)", n),
-        };
-        format!(
-            "{{\"path\":\"{}\",\"status\":\"FAIL\",\"reason\":\"{}\"}}",
-            path, reason
-        )
+    let classify = move |path: &str, stdout: &str, rc: i32| {
+        classify_test262_child(path, stdout, rc, timeout_secs)
     };
     let memory_free_percent = move || -> Option<u32> {
         if !cfg!(target_os = "macos") || memory_min_free_percent == 0 {
@@ -420,21 +922,72 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
         }
     };
 
-    let one = move |path: &str| -> String {
+    let one = move |path: &str| -> (String, String, Option<String>) {
         wait_for_memory();
+        let started = Instant::now();
         let mut cmd = Command::new(&exe);
         cmd.args(["test262", "run", path, "--runner", &runner]);
+        if let Some(policy) = rejection_policy {
+            cmd.arg(format!("--unhandled-rejections={policy}"));
+        }
         if let Some(h) = &harness {
             cmd.env("T262_HARNESS_DIR", h);
         }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.stdout(Stdio::piped())
+            .stderr(if capture_child_telemetry {
+                Stdio::piped()
+            } else if child_rejection_policy == "warn" {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(_) => return classify(path, "", 70),
+            Err(_) => {
+                let verdict = classify(path, "", 70);
+                let timing = serde_json::json!({
+                    "path": path, "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "timed_out": false, "exit_code": serde_json::JsonValue::Null, "spawn_failed": true,
+                    "unhandled_rejections": child_rejection_policy.as_str(),
+                }).to_string();
+                return (verdict, timing, None);
+            }
         };
+
+        let stderr_reader = capture_child_telemetry.then(|| {
+            let mut stderr = child.stderr.take().expect("telemetry stderr pipe");
+            std::thread::spawn(move || {
+                const TELEMETRY_STDERR_LIMIT: usize = 1024 * 1024;
+                let mut captured = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let mut truncated = false;
+                loop {
+                    let read = match stderr.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    let remaining = TELEMETRY_STDERR_LIMIT.saturating_sub(captured.len());
+                    let kept = read.min(remaining);
+                    captured.extend_from_slice(&buffer[..kept]);
+                    truncated |= kept != read;
+                }
+                (String::from_utf8_lossy(&captured).into_owned(), truncated)
+            })
+        });
+        let mut process_start = capture_child_process_snapshot
+            .then(|| test262_child_process_snapshot(child.id()))
+            .flatten();
+        let mut process_last = process_start;
+        let mut peak_rss_kb = process_last.map_or(0, |snapshot| snapshot.rss_kb);
         let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         let status = loop {
+            if capture_child_process_snapshot {
+                if let Some(snapshot) = test262_child_process_snapshot(child.id()) {
+                    peak_rss_kb = peak_rss_kb.max(snapshot.rss_kb);
+                    process_last = Some(snapshot);
+                }
+            }
             match child.try_wait() {
                 Ok(Some(s)) => break Some(s),
                 Ok(None) => {
@@ -449,10 +1002,19 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
                 Err(_) => break None,
             }
         };
+        if capture_child_process_snapshot {
+            if let Some(snapshot) = test262_child_process_snapshot(child.id()) {
+                peak_rss_kb = peak_rss_kb.max(snapshot.rss_kb);
+                process_last = Some(snapshot);
+            }
+        }
         let mut out = String::new();
         if let Some(mut so) = child.stdout.take() {
             let _ = so.read_to_string(&mut out);
         }
+        let stderr = stderr_reader
+            .and_then(|reader| reader.join().ok())
+            .filter(|(text, _)| !text.trim().is_empty());
         let rc: i32 = if timed_out {
             124
         } else if let Some(s) = status {
@@ -472,14 +1034,52 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
         } else {
             -1
         };
-        classify(path, &out, rc)
+        let verdict = classify(path, &out, rc);
+        let process_fields = match (process_start.take(), process_last) {
+            (Some(start), Some(end)) => format!(
+                ",\"cpu_user_ticks\":{},\"cpu_system_ticks\":{},\"peak_rss_kb\":{},\"voluntary_context_switches\":{},\"involuntary_context_switches\":{}",
+                end.user_ticks.saturating_sub(start.user_ticks),
+                end.system_ticks.saturating_sub(start.system_ticks),
+                peak_rss_kb,
+                end.voluntary_context_switches
+                    .saturating_sub(start.voluntary_context_switches),
+                end.involuntary_context_switches
+                    .saturating_sub(start.involuntary_context_switches),
+            ),
+            _ => String::new(),
+        };
+        let timing = format!(
+            "{{\"path\":\"{}\",\"elapsed_ms\":{},\"timed_out\":{},\"exit_code\":{},\"unhandled_rejections\":\"{}\"{}}}",
+            path,
+            started.elapsed().as_millis(),
+            timed_out,
+            rc,
+            child_rejection_policy,
+            process_fields,
+        );
+        let telemetry = stderr.map(|(stderr, truncated)| {
+            let diagnostic_lines = serde_json::JsonValue::Array(
+                stderr
+                    .lines()
+                    .map(|line| serde_json::JsonValue::String(line.to_string()))
+                    .collect(),
+            );
+            serde_json::json!({
+                "path": path,
+                "timed_out": timed_out,
+                "diagnostic_lines": diagnostic_lines,
+                "diagnostic_truncated": truncated,
+            })
+            .to_string()
+        });
+        (verdict, timing, telemetry)
     };
 
     let idx = Arc::new(AtomicUsize::new(0));
     let paths = Arc::new(paths);
     let count = paths.len();
     let one = Arc::new(one);
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<(String, String, Option<String>)>();
     let mut handles = Vec::new();
     for _ in 0..parallel.max(1) {
         let idx = Arc::clone(&idx);
@@ -509,6 +1109,26 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
         },
         None => Box::new(std::io::BufWriter::new(std::io::stdout())),
     };
+    let mut timings_out: Option<Box<dyn Write>> = match &timings_out_file {
+        Some(f) => match std::fs::File::create(f) {
+            Ok(file) => Some(Box::new(std::io::BufWriter::new(file))),
+            Err(e) => {
+                eprintln!("cruft test262 sweep: cannot write {}: {}", f, e);
+                return ExitCode::from(73);
+            }
+        },
+        None => None,
+    };
+    let mut telemetry_out: Option<Box<dyn Write>> = match &telemetry_out_file {
+        Some(f) => match std::fs::File::create(f) {
+            Ok(file) => Some(Box::new(std::io::BufWriter::new(file))),
+            Err(e) => {
+                eprintln!("cruft test262 sweep: cannot write {}: {}", f, e);
+                return ExitCode::from(73);
+            }
+        },
+        None => None,
+    };
     let progress: Option<Arc<Mutex<std::io::BufWriter<std::fs::File>>>> =
         match progress_file.as_ref() {
             Some(f) => match std::fs::File::create(f) {
@@ -526,7 +1146,7 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
     let mut fail = 0usize;
     let mut skip = 0usize;
     let progress_every = progress_every.max(1);
-    for line in rx {
+    for (line, timing, telemetry) in rx {
         completed += 1;
         if line.contains("\"status\":\"PASS\"") {
             pass += 1;
@@ -538,6 +1158,20 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
         if let Err(e) = writeln!(out, "{}", line).and_then(|_| out.flush()) {
             eprintln!("cruft test262 sweep: cannot write result: {}", e);
             return ExitCode::from(73);
+        }
+        if let Some(timings_out) = timings_out.as_mut() {
+            if let Err(e) = writeln!(timings_out, "{}", timing).and_then(|_| timings_out.flush()) {
+                eprintln!("cruft test262 sweep: cannot write timing: {}", e);
+                return ExitCode::from(73);
+            }
+        }
+        if let (Some(telemetry_out), Some(telemetry)) = (telemetry_out.as_mut(), telemetry) {
+            if let Err(e) =
+                writeln!(telemetry_out, "{}", telemetry).and_then(|_| telemetry_out.flush())
+            {
+                eprintln!("cruft test262 sweep: cannot write telemetry: {}", e);
+                return ExitCode::from(73);
+            }
         }
         if completed == 1 || completed % progress_every == 0 || completed == count {
             let elapsed = started.elapsed().as_secs_f64();
@@ -576,8 +1210,8 @@ fn run_test262_sweep(rest: &[String]) -> ExitCode {
             0.0
         };
         let summary = format!(
-            "test262 sweep\nSuite size:      {}\nResults emitted: {}\nPASS:            {}\nFAIL:            {}\nSKIP:            {}\nPass rate (runnable):    {:.1}%  ({} / {})\nPass rate (whole suite): {:.1}%  ({} / {})\n",
-            count, emitted, pass, fail, skip, runnable_rate, pass, runnable, whole_rate, pass, count
+            "test262 sweep\nUnhandled rejections: {}\nSuite size:      {}\nResults emitted: {}\nPASS:            {}\nFAIL:            {}\nSKIP:            {}\nPass rate (runnable):    {:.1}%  ({} / {})\nPass rate (whole suite): {:.1}%  ({} / {})\n",
+            effective_rejection_policy, count, emitted, pass, fail, skip, runnable_rate, pass, runnable, whole_rate, pass, count
         );
         if let Err(e) = std::fs::write(&summary_file, summary) {
             eprintln!("cruft test262 sweep: cannot write {}: {}", summary_file, e);
@@ -829,8 +1463,8 @@ fn run_fts_t0_entry(path: &str, raw: &str, check_only: bool) -> ExitCode {
                         "cruft: fts diagnostic in {} [{:?}] {}..{}: {}",
                         rejected.provenance.path,
                         diagnostic.code,
-                        diagnostic.span.start,
-                        diagnostic.span.end,
+                        diagnostic.span.start(),
+                        diagnostic.span.end(),
                         diagnostic.message
                     );
                 }
@@ -897,8 +1531,8 @@ fn run_fts_t0_entry(path: &str, raw: &str, check_only: bool) -> ExitCode {
                         "cruft: fts lowering diagnostic in {} [{:?}] {}..{}: {}",
                         checked_unit.provenance.path,
                         diagnostic.code,
-                        diagnostic.span.start,
-                        diagnostic.span.end,
+                        diagnostic.span.start(),
+                        diagnostic.span.end(),
                         diagnostic.message
                     );
                 }
@@ -1082,8 +1716,8 @@ fn emit_fts_boundary_tooling_lines(
             import.imported_name,
             policy_name,
             resolution_chain,
-            import.span.start,
-            import.span.end
+            import.span.start(),
+            import.span.end()
         );
     }
 
@@ -1098,8 +1732,8 @@ fn emit_fts_boundary_tooling_lines(
             policy_name,
             resolution_chain,
             function.application_scope.as_str(),
-            function.span.start,
-            function.span.end
+            function.span.start(),
+            function.span.end()
         );
     }
 }
@@ -1180,6 +1814,12 @@ fn parse_cap_flags(
                 }
             }
             "--allow-net-loopback" => allow_net_loopback = true,
+
+            "--use-bundled-ca"
+            | "--use-openssl-ca"
+            | "--no-use-openssl-ca"
+            | "--use-system-ca"
+            | "--no-use-system-ca" => {}
             _ if a.starts_with("--diagnostic-log=") => {
                 let value = a
                     .strip_prefix("--diagnostic-log=")
@@ -1212,6 +1852,10 @@ fn parse_cap_flags(
             .or_else(|_| std::env::var("CRUFTLESS_ALLOW_NET_LOOPBACK"))
             .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+    }
+
+    if std::env::var_os("CRUFT_NODE_CORE_TEST").is_some() {
+        allow_net_loopback = true;
     }
     if diagnostic_path.is_none() {
         diagnostic_path = std::env::var("CRUFT_DIAGNOSTIC_LOG")
@@ -1312,17 +1956,34 @@ fn write_diagnostic_artifact(
     }
 }
 
-fn drive_main_agent(rt: &mut rusty_js_runtime::Runtime) -> Result<(), rusty_js_runtime::RuntimeError> {
+fn drive_main_agent(
+    rt: &mut rusty_js_runtime::Runtime,
+) -> Result<(), rusty_js_runtime::RuntimeError> {
+    drive_main_agent_with_activity(rt).map(|_| ())
+}
+
+fn drive_main_agent_with_activity(
+    rt: &mut rusty_js_runtime::Runtime,
+) -> Result<bool, rusty_js_runtime::RuntimeError> {
     use rusty_js_runtime::agent_reactor::{
         agent_control_source, host_completion_inbox_source, host_poll_io_source,
         js_job_queue_source, AgentReactor, SourceRole,
     };
+
+    let scheduler = rusty_js_runtime::agent_scheduler::AgentScheduler::global();
+    let main_agent = rt.agent_id();
+    let registered = scheduler.register(rt.agent_handle());
+    cruft::node_stubs::node_timing_record_loop_turn(rt);
     let mut reactor = AgentReactor::new();
     reactor.register_with_role(js_job_queue_source(), SourceRole::Js);
     reactor.register_with_role(host_poll_io_source(), SourceRole::Host);
     reactor.register_with_role(host_completion_inbox_source(), SourceRole::Completion);
     reactor.register_with_role(agent_control_source(), SourceRole::Control);
-    reactor.run_main(rt)
+    let result = reactor.run_main_with_activity(rt);
+    if registered {
+        scheduler.deregister(main_agent);
+    }
+    result
 }
 
 fn drain_audit_log(rt: &rusty_js_runtime::Runtime, dest: Option<&str>) {
@@ -1340,7 +2001,7 @@ fn drain_audit_log(rt: &rusty_js_runtime::Runtime, dest: Option<&str>) {
         },
         None => Box::new(std::io::stderr()),
     };
-    use std::io::Write;
+    use std::io::{Read, Write};
     let _ = writeln!(sink, "# cruft audit log — {} records", records.len());
     let _ = writeln!(
         sink,
@@ -1370,19 +2031,15 @@ fn wire_root_caps_from_config(
 
         return None;
     }
-    let entry_path = entry_url.strip_prefix("file://").unwrap_or(entry_url);
+    let entry_path = caps_closure::entry_path_from_url(entry_url);
     let start_dir = Path::new(entry_path).parent()?;
 
-    const CAPS_CONFIG_NAMES: [&str; 2] = ["cruft-caps.json", "cruftless-caps.json"];
     let mut dir = Some(start_dir);
     let mut found: Option<(PathBuf, PathBuf)> = None;
     while let Some(d) = dir {
-        for name in CAPS_CONFIG_NAMES {
-            let candidate = d.join(name);
-            if candidate.is_file() {
-                found = Some((candidate, d.to_path_buf()));
-                break;
-            }
+        let candidate = d.join("cruft-caps.json");
+        if candidate.is_file() {
+            found = Some((candidate, d.to_path_buf()));
         }
         if found.is_some() {
             break;
@@ -1501,7 +2158,7 @@ fn wire_root_caps_from_config(
 }
 
 fn print_help(out: &mut dyn std::io::Write) {
-    let _ = writeln!(out, "cruft {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "cruft {DISPLAY_VERSION}");
     let _ = writeln!(out, "Run your cruft.");
     let _ = writeln!(out);
     let _ = writeln!(out, "USAGE:");
@@ -1625,7 +2282,7 @@ fn print_help(out: &mut dyn std::io::Write) {
 }
 
 fn print_version() {
-    println!("cruft {}", env!("CARGO_PKG_VERSION"));
+    println!("cruft {DISPLAY_VERSION}");
 }
 
 fn repl_eval(
@@ -1686,13 +2343,16 @@ fn repl_input_incomplete(buffer: &str) -> bool {
         Ok(_) => false,
         Err(e) => {
             let m = &e.message;
-            let at_eof = e.span.start >= buffer.trim_end().len();
+            let at_eof = e.span.start() >= buffer.trim_end().len();
 
             m.contains("Eof")
                 || (at_eof
                     && (m.contains("`RBrace`")
                         || m.contains("`RParen`")
                         || m.contains("`RBracket`")
+                        || m.contains("`}`")
+                        || m.contains("`)`")
+                        || m.contains("`]`")
                         || m.contains("expected object key")))
         }
     }
@@ -1795,7 +2455,9 @@ fn repl_complete(rt: &mut Runtime, buf: &str, cursor_char: usize) -> (String, Ve
         return (String::new(), vec![]);
     }
 
-    if token.starts_with('.') && !token[1..].contains('.') && chars[..start].iter().all(|c| c.is_whitespace())
+    if token.starts_with('.')
+        && !token[1..].contains('.')
+        && chars[..start].iter().all(|c| c.is_whitespace())
     {
         const DOTCMDS: &[&str] = &[".break", ".clear", ".exit", ".help", ".load", ".save"];
         let cands: Vec<String> = DOTCMDS
@@ -1858,6 +2520,8 @@ fn run_repl(
     is_tty: bool,
 ) -> ExitCode {
     use std::io::{BufRead, Write};
+    use std::sync::mpsc::TryRecvError;
+    use std::time::Duration;
     let mut rt = Runtime::new();
     rt.set_cap_mode(cap_mode);
     if allow_net_loopback {
@@ -1869,10 +2533,20 @@ fn run_repl(
     rt.install_intrinsics();
     install_cruft_host(&mut rt, args.to_vec());
 
-    println!(
-        "Welcome to Cruft {}. Alpha release. Do not use in production.",
-        env!("CARGO_PKG_VERSION")
-    );
+    println!("Welcome to Cruft {DISPLAY_VERSION} Alpha.");
+
+    let startup_eval = args
+        .windows(2)
+        .find(|pair| pair[0] == "-e" || pair[0] == "--eval")
+        .map(|pair| pair[1].as_str());
+    let startup_prompted = startup_eval.is_some();
+    if let Some(source) = startup_eval {
+        print!("> ");
+        let _ = std::io::stdout().flush();
+        if let Err(error) = rt.run_repl_script(source, "[eval]") {
+            println!("{}", repl_uncaught(&rt, &error));
+        }
+    }
 
     let mut n = 0usize;
 
@@ -1881,6 +2555,47 @@ fn run_repl(
     let mut history: Vec<String> = Vec::new();
 
     let mut reader = repl_edit::LineReader::new(is_tty);
+
+    let piped_input = if is_tty {
+        None
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            loop {
+                let mut line = String::new();
+                let input = match stdin.read_line(&mut line) {
+                    Ok(0) | Err(_) => repl_edit::Input::Eof,
+                    Ok(_) => {
+                        repl_edit::Input::Line(line.trim_end_matches(['\n', '\r']).to_string())
+                    }
+                };
+                let eof = matches!(input, repl_edit::Input::Eof);
+                if tx.send(input).is_err() || eof {
+                    break;
+                }
+            }
+        });
+        Some(rx)
+    };
+    let mut repl_reactor = if piped_input.is_some() {
+        use rusty_js_runtime::agent_reactor::{
+            agent_control_source, host_completion_inbox_source, host_poll_io_source,
+            js_job_queue_source, AgentReactor, SourceRole,
+        };
+        let mut reactor = AgentReactor::new();
+        reactor.register_with_role(js_job_queue_source(), SourceRole::Js);
+        reactor.register_with_role(host_poll_io_source(), SourceRole::Host);
+        reactor.register_with_role(host_completion_inbox_source(), SourceRole::Completion);
+        reactor.register_with_role(agent_control_source(), SourceRole::Control);
+        Some(reactor)
+    } else {
+        None
+    };
+    let repl_agent = rt.agent_id();
+    let repl_registered = piped_input.is_some()
+        && rusty_js_runtime::agent_scheduler::AgentScheduler::global().register(rt.agent_handle());
 
     let mut eval_and_print = |rt: &mut Runtime, src: &str, n: usize| {
 
@@ -1896,12 +2611,43 @@ fn run_repl(
 
             Err(e) => println!("{}", repl_uncaught(rt, &e)),
         }
+
+        if let Err(error) = rt.agent_run_tick() {
+            println!("{}", repl_uncaught(rt, &error));
+        }
     };
 
+    let mut startup_prompted = startup_prompted;
     loop {
-        let prompt = if buffer.is_empty() { "> " } else { "... " };
+        let prompt = if startup_prompted {
+            startup_prompted = false;
+            ""
+        } else if buffer.is_empty() {
+            "> "
+        } else {
+            "... "
+        };
 
-        let input = {
+        let input = if let Some(rx) = piped_input.as_ref() {
+
+            print!("{}", prompt);
+            let _ = std::io::stdout().flush();
+            loop {
+                match rx.try_recv() {
+                    Ok(input) => break input,
+                    Err(TryRecvError::Disconnected) => break repl_edit::Input::Eof,
+                    Err(TryRecvError::Empty) => {}
+                }
+                match repl_reactor
+                    .as_mut()
+                    .expect("piped REPL owns a reactor")
+                    .turn(&mut rt, Duration::from_millis(5))
+                {
+                    Ok(_) => {}
+                    Err(error) => println!("{}", repl_uncaught(&rt, &error)),
+                }
+            }
+        } else {
             let mut completer = |b: &str, c: usize| repl_complete(&mut rt, b, c);
             reader.read_line(prompt, &mut completer)
         };
@@ -1966,6 +2712,9 @@ fn run_repl(
         reader.add_history(&stmt);
         n += 1;
     }
+    if repl_registered {
+        rusty_js_runtime::agent_scheduler::AgentScheduler::global().deregister(repl_agent);
+    }
     ExitCode::SUCCESS
 }
 
@@ -1990,17 +2739,427 @@ const BOOL_FLAGS: &[&str] = &[
     "--interactive",
     "--enable-source-maps",
     "--experimental-test-module-mocks",
+    "--experimental-require-module",
+    "--experimental-quic",
+    "--experimental-eventsource",
+    "--experimental-websocket",
+    "--no-experimental-websocket",
+    "--experimental-stream-iter",
+    "--experimental-vfs",
+    "--no-experimental-vfs",
+    "--experimental-dtls",
+    "--no-experimental-dtls",
+    "--js-source-phase-imports",
+    "--experimental-vm-modules",
+    "--experimental-shadow-realm",
+    "--harmony-import-attributes",
+    "--harmony-struct",
     "--pending-deprecation",
     "--no-warnings",
+    "--enable-fips",
+    "--force-fips",
+
+    "--frozen-intrinsics",
+
+    "--jitless",
+    "--expose-gc",
+    "--expose_gc",
+    "--expose_externalize_string",
+
+    "--no-concurrent-array-buffer-sweeping",
+
+    "--noconcurrent_recompilation",
+
+    "--debug-arraybuffer-allocations",
+
+    "--stress-compaction",
+
+    "--predictable-gc-schedule",
+    "--zero-fill-buffers",
+    "--enable-sharedarraybuffer-per-context",
+    "--expose-internals",
+    "--async-context-frame",
+    "--no-async-context-frame",
+    "--no-network-family-autoselection",
+
+    "--preserve-symlinks",
+    "--no-node-snapshot",
+    "--no-use-system-ca",
+
+    "--abort-on-uncaught-exception",
+
+    "--trace-uncaught",
+    "--allow-natives-syntax",
     "--completion-bash",
+    "--v8-options",
 ];
 const VALUE_FLAGS: &[&str] = &["-e", "--eval", "-p", "--print", "-c", "--check"];
 
+fn is_value_flag(arg: &str) -> bool {
+    VALUE_FLAGS.contains(&arg) || arg.starts_with("--eval=")
+}
+
 fn recognized_bool_flag(arg: &str) -> bool {
     BOOL_FLAGS.contains(&arg)
+
+        || arg == "--inspect"
+        || arg.starts_with("--inspect=")
+
+        || matches!(
+            arg,
+            "--experimental-network-inspection" | "--experimental-storage-inspection"
+        )
+
+        || matches!(arg, "--loader" | "--experimental-loader")
+        || arg.starts_with("--loader=")
+        || arg.starts_with("--experimental-loader=")
+        || matches!(arg, "--tls-max-v1.2" | "--tls-max-v1.3")
+        || arg.starts_with("--tls-cipher-list=")
+        || arg.starts_with("--tls-keylog=")
+        || matches!(
+            arg,
+            "--tls-min-v1.0" | "--tls-min-v1.1" | "--tls-min-v1.2" | "--tls-min-v1.3"
+        )
         || arg.starts_with("--stack_size=")
         || arg.starts_with("--stack-size=")
+
+        || arg.starts_with("--external-memory-max-reasonable-size=")
+        || arg.starts_with("--external_memory_max_reasonable_size=")
+
+        || arg.starts_with("--max-old-space-size=")
+
+        || arg.starts_with("--gc-interval=")
         || arg.starts_with("--unhandled-rejections=")
+        || arg.starts_with("--network-family-autoselection-attempt-timeout=")
+        || arg.starts_with("--max-http-header-size=")
+        || arg.starts_with("--experimental-config-file=")
+        || arg.starts_with("--config-file=")
+        || arg.starts_with("--secure-heap=")
+        || arg.starts_with("--secure-heap-min=")
+}
+
+fn admit_heap_percentage_flag(arg: &str) -> Result<bool, String> {
+    let Some(percentage) = validate_heap_percentage_flag(arg)? else {
+        return Ok(false);
+    };
+    std::env::set_var(
+        "CRUFT_NODE_MAX_OLD_SPACE_PERCENTAGE",
+        percentage.to_string(),
+    );
+    Ok(true)
+}
+
+fn canonical_long_option_spelling(arg: &str) -> Option<String> {
+    if BOOL_FLAGS.contains(&arg) {
+        return None;
+    }
+    cruft::canonical_long_option_spelling(arg)
+}
+
+fn retain_inert_node_exec_argv_flag(arg: &str) {
+    let mut flags = std::env::var("CRUFT_NODE_INERT_EXEC_ARGV").unwrap_or_default();
+    if flags.split('\u{001f}').any(|flag| flag == arg) {
+        return;
+    }
+    if !flags.is_empty() {
+        flags.push('\u{001f}');
+    }
+    flags.push_str(arg);
+    std::env::set_var("CRUFT_NODE_INERT_EXEC_ARGV", flags);
+}
+
+fn admit_external_memory_reasonable_size(arg: &str) -> Result<Option<u64>, String> {
+    let value = arg
+        .strip_prefix("--external-memory-max-reasonable-size=")
+        .or_else(|| arg.strip_prefix("--external_memory_max_reasonable_size="));
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("cruft: bad option: {arg}"))
+}
+
+fn print_v8_options(out: &mut dyn std::io::Write) {
+    let reasonable_size = std::env::var("CRUFT_NODE_EXTERNAL_MEMORY_MAX_REASONABLE_SIZE")
+        .unwrap_or_else(|_| "0".to_string());
+    let _ = writeln!(out, "  --external-memory-max-reasonable-size (Max external memory value (in GB) checked for a reasonable size, 0 to disable the check.)");
+    let _ = writeln!(
+        out,
+        "        type: int  default: --external-memory-max-reasonable-size={reasonable_size}"
+    );
+}
+
+fn admit_secure_heap_options(args: &[String]) -> Result<(), String> {
+    let mut total = None;
+    let mut min = None;
+    for arg in args.iter().skip(1) {
+        if let Some(value) = arg.strip_prefix("--secure-heap=") {
+            total = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| "--secure-heap must be a power of 2".to_string())?,
+            );
+        } else if let Some(value) = arg.strip_prefix("--secure-heap-min=") {
+            min = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| "--secure-heap-min must be a power of 2".to_string())?,
+            );
+        }
+    }
+    let power_of_two = |value: usize| value != 0 && value.is_power_of_two();
+    let mut errors = Vec::new();
+    if total.is_some_and(|value| !power_of_two(value)) {
+        errors.push("--secure-heap must be a power of 2");
+    }
+    if min.is_some_and(|value| !power_of_two(value)) {
+        errors.push("--secure-heap-min must be a power of 2");
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    if let Some(total) = total {
+        std::env::set_var("CRUFT_NODE_SECURE_HEAP_TOTAL", total.to_string());
+    }
+    if let Some(min) = min {
+        std::env::set_var("CRUFT_NODE_SECURE_HEAP_MIN", min.to_string());
+    }
+    Ok(())
+}
+
+fn leading_openssl_config_flag(args: &[String]) -> Option<&str> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" || arg == "-" || is_value_flag(arg) || !arg.starts_with('-') {
+            return None;
+        }
+        if let Some(path) = arg.strip_prefix("--openssl-config=") {
+            return Some(path);
+        }
+        if arg == "--openssl-config" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn validate_ambient_openssl_config() -> Result<(), String> {
+    let configured = match std::env::var_os("OPENSSL_CONF") {
+        Some(path) if path.is_empty() => return Ok(()),
+        Some(path) => Some(std::path::PathBuf::from(path)),
+        None if cfg!(target_os = "linux") => Some(std::path::PathBuf::from("/etc/ssl/openssl.cnf")),
+        None => None,
+    };
+
+    let Some(path) = configured else {
+        return Ok(());
+    };
+    match std::fs::File::open(&path) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("OPENSSL_CONF").is_none() =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "OpenSSL configuration error: cannot read {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn append_startup_permission_grant(name: &str, path: &str) {
+    let mut grants = std::env::var(name).unwrap_or_default();
+    if !grants.is_empty() {
+        grants.push(':');
+    }
+    grants.push_str(path);
+    std::env::set_var(name, grants);
+}
+
+fn reset_startup_permission_policy() {
+    for name in [
+        "CRUFT_NODE_PERMISSION_MODE",
+        "CRUFT_NODE_PERMISSION_AUDIT",
+        "CRUFT_NODE_ALLOW_FS_READ",
+        "CRUFT_NODE_ALLOW_FS_WRITE",
+        "CRUFT_NODE_ALLOW_CHILD_PROCESS",
+        "CRUFT_NODE_ALLOW_WORKER",
+        "CRUFT_NODE_ALLOW_ADDONS",
+        "CRUFT_NODE_ALLOW_INSPECTOR",
+        "CRUFT_NODE_ALLOW_WASI",
+        "CRUFT_NODE_ALLOW_NET",
+    ] {
+        std::env::remove_var(name);
+    }
+}
+
+fn emit_permission_escalation_warning(flag: &str) {
+
+    let code = match flag {
+        "--allow-addons" => "PERM0001",
+        "--allow-child-process" => "PERM0002",
+        "--allow-inspector" => "PERM0003",
+        "--allow-wasi" => "PERM0004",
+        "--allow-worker" => "PERM0005",
+        "--allow-openssl-store" => "PERM0006",
+        "--allow-ffi" => "PERM0007",
+        _ => "PERM0000",
+    };
+    if std::env::var("CRUFT_DISABLED_WARNINGS")
+        .ok()
+        .is_some_and(|selectors| selectors.split('\u{1f}').any(|selector| selector == code))
+    {
+        return;
+    }
+    eprintln!("[{code}] SecurityWarning: The flag {flag} must be used with extreme caution");
+}
+
+fn harvest_env_file_node_options_facts(options: &str) -> Result<(), String> {
+    let tokens: Vec<&str> = options.split_whitespace().collect();
+    if tokens.iter().any(|token| *token == "--permission") {
+        reset_startup_permission_policy();
+    }
+    let has_permission = tokens.iter().any(|token| *token == "--permission")
+        || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if let Some(size) = token.strip_prefix("--v8-pool-size=") {
+            if size.parse::<usize>().is_ok() {
+                std::env::set_var("CRUFT_NODE_V8_POOL_SIZE", size);
+            }
+        }
+        if token == "--permission" {
+            std::env::set_var("CRUFT_NODE_PERMISSION_MODE", "1");
+        } else if token == "--allow-addons" {
+            if !has_permission {
+                return Err("--permission is required".to_string());
+            }
+            std::env::set_var("CRUFT_NODE_ALLOW_ADDONS", "1");
+        } else if token == "--allow-worker" {
+            if !has_permission {
+                return Err("--permission is required".to_string());
+            }
+            std::env::set_var("CRUFT_NODE_ALLOW_WORKER", "1");
+        } else if token == "--allow-inspector" {
+            if !has_permission {
+                return Err("--permission is required".to_string());
+            }
+            std::env::set_var("CRUFT_NODE_ALLOW_INSPECTOR", "1");
+        } else if token == "--allow-net" {
+            if !has_permission {
+                return Err("--permission is required".to_string());
+            }
+            std::env::set_var("CRUFT_NODE_ALLOW_NET", "1");
+        } else if let Some(path) = token.strip_prefix("--allow-fs-read=") {
+            if !has_permission {
+                return Err("--permission is required".to_string());
+            }
+            append_startup_permission_grant("CRUFT_NODE_ALLOW_FS_READ", path);
+        } else if let Some(path) = token.strip_prefix("--allow-fs-write=") {
+            if !has_permission {
+                return Err("--permission is required".to_string());
+            }
+            append_startup_permission_grant("CRUFT_NODE_ALLOW_FS_WRITE", path);
+        } else if token == "--allow-fs-read" || token == "--allow-fs-write" {
+            if !has_permission {
+                return Err("--permission is required".to_string());
+            }
+            let Some(path) = tokens.get(index + 1) else {
+                return Err(format!("{} requires an argument", token));
+            };
+            append_startup_permission_grant(
+                if token == "--allow-fs-read" {
+                    "CRUFT_NODE_ALLOW_FS_READ"
+                } else {
+                    "CRUFT_NODE_ALLOW_FS_WRITE"
+                },
+                path,
+            );
+            index += 1;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn apply_experimental_config_file(path: &str) -> Result<(), String> {
+    let body = std::fs::read_to_string(path).map_err(|error| format!("{}: {}", path, error))?;
+    let config: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| format!("{}: invalid JSON: {}", path, error))?;
+    let Some(root) = config.as_object() else {
+        return Err(format!("{}: configuration must be an object", path));
+    };
+
+    if let Some(permission) = root
+        .get("permission")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (property, carrier) in [
+            ("allow-child-process", "CRUFT_NODE_ALLOW_CHILD_PROCESS"),
+            ("allow-worker", "CRUFT_NODE_ALLOW_WORKER"),
+            ("allow-addons", "CRUFT_NODE_ALLOW_ADDONS"),
+            ("allow-inspector", "CRUFT_NODE_ALLOW_INSPECTOR"),
+            ("allow-wasi", "CRUFT_NODE_ALLOW_WASI"),
+            ("allow-net", "CRUFT_NODE_ALLOW_NET"),
+        ] {
+            if permission
+                .get(property)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                std::env::set_var(carrier, "1");
+            }
+        }
+        for (property, carrier) in [
+            ("allow-fs-read", "CRUFT_NODE_ALLOW_FS_READ"),
+            ("allow-fs-write", "CRUFT_NODE_ALLOW_FS_WRITE"),
+        ] {
+            if let Some(grants) = permission
+                .get(property)
+                .and_then(serde_json::Value::as_array)
+            {
+                for grant in grants {
+                    if let Some(grant) = grant.as_str() {
+                        append_startup_permission_grant(carrier, grant);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(node_options) = root
+        .get("nodeOptions")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(size) = node_options
+            .get("max-http-header-size")
+            .and_then(serde_json::Value::as_u64)
+        {
+            std::env::set_var("CRUFT_HTTP_MAX_HEADER_SIZE", size.to_string());
+        }
+        if node_options
+            .get("strip-types")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            std::env::set_var("CRUFT_NODE_STRIP_TYPES", "1");
+        }
+    }
+    if let Some(test) = root.get("test").and_then(serde_json::Value::as_object) {
+        if let Some(isolation) = test
+            .get("test-isolation")
+            .and_then(serde_json::Value::as_str)
+        {
+            std::env::set_var("CRUFT_NODE_TEST_ISOLATION", isolation);
+        }
+    }
+    Ok(())
 }
 
 fn first_unknown_flag(args: &[String]) -> Option<String> {
@@ -2011,7 +3170,7 @@ fn first_unknown_flag(args: &[String]) -> Option<String> {
             return None;
         }
         if a.starts_with('-') && a.len() > 1 {
-            if VALUE_FLAGS.contains(&a) {
+            if is_value_flag(a) {
                 return None;
             }
             if recognized_bool_flag(a) {
@@ -2025,12 +3184,220 @@ fn first_unknown_flag(args: &[String]) -> Option<String> {
     None
 }
 
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn admit_watch_mode(args: &[String]) -> Option<Vec<String>> {
+    const WATCH_JS: &str = include_str!("watch_mode.js");
+
+    let mut end = 1;
+    while end < args.len() {
+        let a = args[end].as_str();
+        if a == "--" || !a.starts_with('-') || a == "-" {
+            break;
+        }
+        if matches!(a, "--watch-path" | "--watch-kill-signal") || is_value_flag(a) {
+            end += 1;
+        }
+        end += 1;
+    }
+    let end = end.min(args.len());
+    if args[1..end]
+        .iter()
+        .any(|a| a == "--test" || a.starts_with("--test="))
+    {
+        return None;
+    }
+    let mut watch = false;
+    let mut preserve = false;
+    let mut signal = "SIGTERM".to_string();
+    let mut paths: Vec<String> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < end {
+        let a = args[i].as_str();
+        if a == "--watch" {
+            watch = true;
+        } else if a == "--watch-preserve-output" {
+            preserve = true;
+        } else if a == "--watch-path" {
+            watch = true;
+            if let Some(p) = args.get(i + 1) {
+                paths.push(p.clone());
+                i += 1;
+            }
+        } else if let Some(p) = a.strip_prefix("--watch-path=") {
+            watch = true;
+            paths.push(p.to_string());
+        } else if a == "--watch-kill-signal" {
+            if let Some(s) = args.get(i + 1) {
+                signal = s.clone();
+                i += 1;
+            }
+        } else if let Some(s) = a.strip_prefix("--watch-kill-signal=") {
+            signal = s.to_string();
+        } else {
+            rest.push(args[i].clone());
+        }
+        i += 1;
+    }
+    if !watch {
+        return None;
+    }
+    rest.extend(args[end..].iter().cloned());
+
+    if rest.first().map(String::as_str) == Some("run") {
+        rest.remove(0);
+    }
+
+    if paths.is_empty() {
+        if let Some(entry) = rest.iter().find(|a| !a.starts_with('-')) {
+            paths.push(entry.clone());
+        }
+    }
+    let list = |v: &[String]| {
+        format!(
+            "[{}]",
+            v.iter()
+                .map(|s| json_string(s))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let config = format!(
+        "{{\"args\":{},\"paths\":{},\"signal\":{},\"preserveOutput\":{}}}",
+        list(&rest),
+        list(&paths),
+        json_string(&signal),
+        preserve
+    );
+    std::env::set_var("__CRUFT_WATCH_CONFIG", config);
+    Some(vec![
+        args[0].clone(),
+        "-e".to_string(),
+        WATCH_JS.to_string(),
+    ])
+}
+
+fn leading_watch_kill_signal(args: &[String]) -> Option<&str> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" || arg == "-" || is_value_flag(arg) {
+            return None;
+        }
+        if arg == "--watch-kill-signal" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if let Some(value) = arg.strip_prefix("--watch-kill-signal=") {
+            return Some(value);
+        }
+        if !arg.starts_with('-') || arg.len() == 1 {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_known_watch_kill_signal(signal: &str) -> bool {
+    matches!(
+        signal,
+        "SIGHUP"
+            | "SIGINT"
+            | "SIGQUIT"
+            | "SIGILL"
+            | "SIGTRAP"
+            | "SIGABRT"
+            | "SIGIOT"
+            | "SIGFPE"
+            | "SIGKILL"
+            | "SIGBUS"
+            | "SIGSEGV"
+            | "SIGSYS"
+            | "SIGPIPE"
+            | "SIGALRM"
+            | "SIGTERM"
+            | "SIGURG"
+            | "SIGSTOP"
+            | "SIGTSTP"
+            | "SIGCONT"
+            | "SIGCHLD"
+            | "SIGSTKFLT"
+            | "SIGTTIN"
+            | "SIGTTOU"
+            | "SIGIO"
+            | "SIGPOLL"
+            | "SIGPWR"
+            | "SIGXCPU"
+            | "SIGXFSZ"
+            | "SIGVTALRM"
+            | "SIGPROF"
+            | "SIGWINCH"
+            | "SIGUSR1"
+            | "SIGUSR2"
+            | "SIGBREAK"
+    )
+}
+
+fn trace_uncaught_enabled() -> bool {
+    std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--trace-uncaught")
+}
+
+fn trace_uncaught_location(url: &str) -> String {
+
+    let source = if url == "[eval]" || url.ends_with("/[eval]") {
+        "[eval]"
+    } else {
+        url
+    };
+    format!("Thrown at:\n    at {source}:1:1")
+}
+
+fn leading_security_revert_unknown(args: &[String]) -> Option<&str> {
+    let mut i = 1;
+    while i < args.len() {
+        let option = args[i].as_str();
+        if option == "-" || option == "--" {
+            return None;
+        }
+        if !option.starts_with('-') || option.len() <= 1 {
+            return None;
+        }
+        if let Some(cve) = option.strip_prefix("--security-revert=") {
+            return Some(cve);
+        }
+        if is_value_flag(option) || !recognized_bool_flag(option) {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn leading_options_end(args: &[String]) -> usize {
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
         if a.starts_with('-') && a.len() > 1 && a != "--" {
-            if VALUE_FLAGS.contains(&a) {
+            if is_value_flag(a) {
                 return i;
             }
             i += 1;
@@ -2443,6 +3810,147 @@ fn path_with_local_bin(package_dir: &std::path::Path) -> std::ffi::OsString {
     }
 }
 
+fn path_with_run_local_bins(
+    invocation_dir: &std::path::Path,
+    package_dir: &std::path::Path,
+) -> std::ffi::OsString {
+    let mut bins = Vec::new();
+    let mut dir = invocation_dir.to_path_buf();
+    loop {
+        bins.push(dir.join("node_modules").join(".bin"));
+        if dir == package_dir || !dir.pop() {
+            break;
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        if !path.is_empty() {
+            bins.extend(std::env::split_paths(&path));
+        }
+    }
+    std::env::join_paths(bins).unwrap_or_else(|_| path_with_local_bin(package_dir))
+}
+
+fn run_node_style_package_script(
+    script_name: &str,
+    package_json: &std::path::Path,
+    forwarded: &[String],
+    invocation_dir: &std::path::Path,
+) -> ExitCode {
+    let text = match std::fs::read_to_string(package_json) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!(
+                "Can't read package.json {}: {error}",
+                package_json.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!(
+                "Can't parse package.json {}: {error}",
+                package_json.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let Some(scripts) = json.get("scripts").and_then(|value| value.as_object()) else {
+        eprintln!("Can't find \"scripts\" field in {}", package_json.display());
+        return ExitCode::from(1);
+    };
+    let Some(script) = scripts.get(script_name).and_then(|value| value.as_str()) else {
+        let available = scripts
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "Can't find script \"{script_name}\" in {}. Available scripts: {available}",
+            package_json.display()
+        );
+        return ExitCode::from(1);
+    };
+    let package_dir = package_json
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+
+    let command_source = if forwarded.is_empty() {
+        script.to_string()
+    } else {
+        format!("{script} \"$@\"")
+    };
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(command_source)
+        .arg(script_name)
+        .args(forwarded)
+        .current_dir(package_dir)
+        .env(
+            "PATH",
+            path_with_run_local_bins(invocation_dir, package_dir),
+        )
+        .env("npm_lifecycle_event", script_name)
+        .env("npm_lifecycle_script", script)
+        .env("npm_package_json", package_json)
+        .env("npm_config_node_gyp", "")
+        .env("NODE_RUN_SCRIPT_NAME", script_name)
+        .env("NODE_RUN_PACKAGE_JSON_PATH", package_json);
+    match command.status() {
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Err(error) => {
+            eprintln!(
+                "Can't run script \"{script_name}\" from {}: {error}",
+                package_json.display()
+            );
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn list_node_style_package_scripts() -> ExitCode {
+    let Some(package_json) = find_package_json_from_cwd() else {
+        let cwd = std::env::current_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| ".".to_string());
+        eprintln!("Can't find package.json from {cwd}");
+        return ExitCode::from(1);
+    };
+    let text = match std::fs::read_to_string(&package_json) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!(
+                "Can't read package.json {}: {error}",
+                package_json.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!(
+                "Can't parse package.json {}: {error}",
+                package_json.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let Some(scripts) = json.get("scripts").and_then(|value| value.as_object()) else {
+        eprintln!("Can't find \"scripts\" field in {}", package_json.display());
+        return ExitCode::from(1);
+    };
+    eprintln!("Available scripts are:");
+    for (name, script) in scripts {
+        if let Some(script) = script.as_str() {
+            eprintln!("  {name}: {script}");
+        }
+    }
+    ExitCode::from(9)
+}
+
 fn resolve_package_script_command(package_dir: &std::path::Path, cmd: &str) -> std::path::PathBuf {
     let cmd_path = std::path::Path::new(cmd);
     if cmd_path.components().count() > 1 {
@@ -2505,7 +4013,108 @@ fn should_wrap_direct_cjs_entry(path: &str, source: &str, goal_is_module: bool) 
     if path.ends_with(".js") && !std::env::var_os("CRUFT_FORCE_SCRIPT").is_some() {
         return true;
     }
-    path.ends_with(".cjs") || has_node_hashbang(source)
+
+    path.ends_with(".cjs")
+        || std::path::Path::new(path).extension().is_none()
+        || has_node_hashbang(source)
+}
+
+const DIRECT_CJS_ENTRY_PREFIX_LINES: u32 = 36;
+
+fn direct_cjs_entry_prefix_lines(source: &str) -> u32 {
+    const BODY_MOUTH: &str = "(function(exports, require, module, __filename, __dirname) {\n";
+    let wrapped = wrap_direct_cjs_entry(source, "/cruft-entry-prefix-probe.js");
+    let generated = match wrapped.find(BODY_MOUTH) {
+        Some(at) => wrapped[..at + BODY_MOUTH.len()].matches('\n').count() as u32,
+        None => DIRECT_CJS_ENTRY_PREFIX_LINES,
+    };
+    let strict = u32::from(source_has_exact_use_strict_directive(
+        source_without_hashbang(source),
+    ));
+    let hashbang = u32::from(source.starts_with("#!"));
+    (generated + strict).saturating_sub(hashbang)
+}
+
+fn source_has_exact_use_strict_directive(source: &str) -> bool {
+    fn skip_trivia(bytes: &[u8], mut i: usize) -> (usize, bool) {
+        let mut saw_line_terminator = false;
+        loop {
+            while let Some(byte) = bytes.get(i) {
+                match byte {
+                    b' ' | b'\t' | 0x0b | 0x0c => i += 1,
+                    b'\n' => {
+                        saw_line_terminator = true;
+                        i += 1;
+                    }
+                    b'\r' => {
+                        saw_line_terminator = true;
+                        i += 1;
+                        if bytes.get(i) == Some(&b'\n') {
+                            i += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if bytes.get(i..i + 2) == Some(b"//") {
+                i += 2;
+                while !matches!(bytes.get(i), None | Some(b'\n' | b'\r')) {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes.get(i..i + 2) == Some(b"/*") {
+                i += 2;
+                while i + 1 < bytes.len() && bytes[i..i + 2] != *b"*/" {
+                    saw_line_terminator |= matches!(bytes[i], b'\n' | b'\r');
+                    i += 1;
+                }
+                if i + 1 < bytes.len() {
+                    i += 2;
+                }
+                continue;
+            }
+            return (i, saw_line_terminator);
+        }
+    }
+
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    loop {
+        i = skip_trivia(bytes, i).0;
+        let Some(quote @ (b'\'' | b'\"')) = bytes.get(i).copied() else {
+            return false;
+        };
+        let start = i + 1;
+        i += 1;
+        let mut escaped = false;
+        while let Some(byte) = bytes.get(i).copied() {
+            match byte {
+                b'\\' => {
+                    escaped = true;
+                    i += 2;
+                }
+                byte if byte == quote => break,
+                b'\n' | b'\r' => return false,
+                _ => i += 1,
+            }
+        }
+        if i >= bytes.len() {
+            return false;
+        }
+        let end = i;
+        i += 1;
+        if !escaped && &bytes[start..end] == b"use strict" {
+            return true;
+        }
+        let (next, saw_line_terminator) = skip_trivia(bytes, i);
+        match bytes.get(next).copied() {
+            Some(b';') => i = next + 1,
+            Some(_) if saw_line_terminator => i = next,
+            None => return false,
+            _ => return false,
+        }
+    }
 }
 
 fn wrap_direct_cjs_entry(source: &str, abs_path: &str) -> String {
@@ -2514,6 +4123,12 @@ fn wrap_direct_cjs_entry(source: &str, abs_path: &str) -> String {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let body = source_without_hashbang(source);
+
+    let strict_prefix = if source_has_exact_use_strict_directive(body) {
+        "'use strict';\n"
+    } else {
+        ""
+    };
     format!(
         "(function() {{\n\
          const __cruft_entry_Module = require(\"module\");\n\
@@ -2523,11 +4138,29 @@ fn wrap_direct_cjs_entry(source: &str, abs_path: &str) -> String {
          module.path = {:?};\n\
          module.loaded = false;\n\
          module.children = [];\n\
-         module.paths = [];\n\
-         const __cruft_entry_require = __cruft_entry_Module.createRequire({:?});\n\
+         module.paths = __cruft_entry_Module._nodeModulePaths(module.path);\n\
+         const __cruft_entry_raw_require = __cruft_entry_Module.createRequire({:?});\n\
+         const __cruft_entry_require = function(id, options) {{\n\
+           const __cruft_dc = __cruft_entry_raw_require(\"diagnostics_channel\");\n\
+           const __cruft_trace = __cruft_dc.tracingChannel(\"module.require\");\n\
+           const __cruft_event = {{ parentFilename: {:?}, id }};\n\
+           const __cruft_active = __cruft_trace.hasSubscribers;\n\
+           if (__cruft_active) __cruft_trace.start.publish(__cruft_event);\n\
+           try {{\n\
+             const __cruft_result = __cruft_entry_raw_require(id, options);\n\
+             if (__cruft_active) {{ __cruft_event.result = __cruft_result; __cruft_trace.end.publish(__cruft_event); }}\n\
+             return __cruft_result;\n\
+           }} catch (__cruft_error) {{\n\
+             if (__cruft_active) {{ __cruft_event.error = __cruft_error; __cruft_trace.error.publish(__cruft_event); __cruft_trace.end.publish(__cruft_event); }}\n\
+             throw __cruft_error;\n\
+           }}\n\
+         }};\n\
          module.require = __cruft_entry_require;\n\
-         require.main = module;\n\
-         __cruft_entry_require.main = module;\n\
+         Object.defineProperty(require, \"main\", {{ value: module, writable: true, configurable: true }});\n\
+         __cruft_entry_require.resolve = __cruft_entry_raw_require.resolve;\n\
+         __cruft_entry_require.cache = __cruft_entry_raw_require.cache;\n\
+         __cruft_entry_require.extensions = __cruft_entry_raw_require.extensions;\n\
+         Object.defineProperty(__cruft_entry_require, \"main\", {{ value: module, writable: true, configurable: true }});\n\
          try {{ process.mainModule = module; }} catch (e) {{}}\n\
          const exports = module.exports;\n\
          const __filename = {:?};\n\
@@ -2541,9 +4174,110 @@ fn wrap_direct_cjs_entry(source: &str, abs_path: &str) -> String {
         dirname,
         format!("file://{}", abs_path),
         abs_path,
+        abs_path,
         dirname,
-        body
+        format!("{strict_prefix}{body}")
     )
+}
+
+fn wrap_cjs_preload(source: &str, abs_path: &str) -> String {
+    let dirname = std::path::Path::new(abs_path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let body = source_without_hashbang(source);
+    let strict_prefix = if source_has_exact_use_strict_directive(body) {
+        "'use strict';\n"
+    } else {
+        ""
+    };
+    format!(
+        "(function() {{\n\
+         const __cruft_preload_Module = require(\"module\");\n\
+         const module = new __cruft_preload_Module({:?});\n\
+         module.id = {:?};\n\
+         module.filename = {:?};\n\
+         module.path = {:?};\n\
+         module.loaded = false;\n\
+         module.children = [];\n\
+         module.paths = [];\n\
+         const __cruft_preload_require = __cruft_preload_Module.createRequire({:?});\n\
+         module.require = __cruft_preload_require;\n\
+         const exports = module.exports;\n\
+         const __filename = {:?};\n\
+         const __dirname = {:?};\n\
+         (function(exports, require, module, __filename, __dirname) {{\n{}\n\
+         }}).call(module.exports, exports, __cruft_preload_require, module, __filename, __dirname);\n\
+         module.loaded = true;\n\
+         }})();",
+        abs_path,
+        abs_path,
+        abs_path,
+        dirname,
+        format!("file://{}", abs_path),
+        abs_path,
+        dirname,
+        format!("{strict_prefix}{body}")
+    )
+}
+
+#[cfg(test)]
+mod direct_cjs_entry_tests {
+    use super::{
+        direct_cjs_entry_prefix_lines, source_has_exact_use_strict_directive, wrap_cjs_preload,
+        wrap_direct_cjs_entry, DIRECT_CJS_ENTRY_PREFIX_LINES,
+    };
+
+    #[test]
+    fn preserves_an_exact_directive_at_the_generated_commonjs_mouth() {
+        let wrapped = wrap_direct_cjs_entry(
+            "// Flags: --frozen-intrinsics --jitless\n'use strict';\nglobalThis.x = 1;",
+            "/tmp/strict-entry.js",
+        );
+
+        assert!(wrapped.contains("(function(exports, require, module, __filename, __dirname) {\n'use strict';\n// Flags:"));
+    }
+
+    #[test]
+    fn recognizes_only_unescaped_directive_prologue_strings() {
+        assert!(source_has_exact_use_strict_directive(
+            "/* prelude */\n'use strict'; run();"
+        ));
+        assert!(source_has_exact_use_strict_directive(
+            "'not strict'\n\"use strict\"\nrun();"
+        ));
+        assert!(!source_has_exact_use_strict_directive(
+            "'use\\u0020strict'; run();"
+        ));
+        assert!(!source_has_exact_use_strict_directive(
+            "run(); 'use strict';"
+        ));
+    }
+
+    #[test]
+    fn diagnostic_prefix_counts_the_repeated_strict_directive() {
+        let plain = direct_cjs_entry_prefix_lines("run();");
+        assert_eq!(
+            direct_cjs_entry_prefix_lines("'use strict';\nrun();"),
+            plain + 1
+        );
+        assert_eq!(
+            direct_cjs_entry_prefix_lines("#!/usr/bin/env node\nrun();"),
+            plain - 1
+        );
+
+        let wrapped = wrap_direct_cjs_entry("run();", "/x.js");
+        let user_line = wrapped.lines().position(|line| line == "run();").unwrap() as u32;
+        assert_eq!(user_line, plain);
+    }
+
+    #[test]
+    fn preload_has_commonjs_locals_without_claiming_program_main() {
+        let wrapped = wrap_cjs_preload("console.log(__filename, __dirname);", "/tmp/preload.js");
+        assert!(wrapped.contains("const __filename = \"/tmp/preload.js\";"));
+        assert!(wrapped.contains("createRequire(\"file:///tmp/preload.js\")"));
+        assert!(!wrapped.contains("require.main = module"));
+    }
 }
 
 const TEST_FILE_EXTS: &[&str] = &["js", "cjs", "mjs", "ts", "cts", "mts"];
@@ -2555,6 +4289,12 @@ fn is_test_file(path: &std::path::Path) -> bool {
     };
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if !TEST_FILE_EXTS.contains(&ext) {
+        return false;
+    }
+
+    if matches!(ext, "ts" | "cts" | "mts")
+        && std::env::args().any(|a| a == "--no-experimental-strip-types" || a == "--no-strip-types")
+    {
         return false;
     }
     let stem = &name[..name.len() - ext.len() - 1];
@@ -2605,7 +4345,22 @@ fn discover_test_files(targets: &[String]) -> Vec<std::path::PathBuf> {
     } else {
         for t in targets {
             let p = std::path::PathBuf::from(t);
-            if p.is_dir() {
+            if t.contains('*') {
+
+                let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let pattern = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        let candidate = entry.path();
+                        let name = entry.file_name();
+                        if candidate.is_file()
+                            && wildcard_test_target_matches(pattern, &name.to_string_lossy())
+                        {
+                            files.push(candidate);
+                        }
+                    }
+                }
+            } else if p.is_dir() {
                 walk_for_tests(&p, &mut files);
             } else if p.is_file() {
                 files.push(p);
@@ -2621,15 +4376,68 @@ fn discover_test_files(targets: &[String]) -> Vec<std::path::PathBuf> {
     abs
 }
 
+fn wildcard_test_target_matches(pattern: &str, name: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == name;
+    }
+    let mut remainder = name;
+    for (index, part) in pattern.split('*').enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if index == 0 && !pattern.starts_with('*') {
+            if !remainder.starts_with(part) {
+                return false;
+            }
+            remainder = &remainder[part.len()..];
+        } else if let Some(index) = remainder.find(part) {
+            remainder = &remainder[index + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    pattern.ends_with('*') || remainder.is_empty()
+}
+
+fn node_test_file_envs(file: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(source) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    source
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("// Env:"))
+        .map(|values| {
+            values
+                .split_whitespace()
+                .filter_map(|value| {
+                    let (key, value) = value.split_once('=')?;
+                    (!key.is_empty()).then(|| (key.to_string(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 struct TestModeConfig {
     reporter: String,
     reporter_destination: Option<String>,
     name_pattern: Option<String>,
     tag_filter: Option<String>,
+
+    tag_filters: Vec<String>,
+
+    skip_patterns: Vec<String>,
+
+    empty_tag_filter: bool,
     update_snapshots: bool,
     timeout: Option<String>,
     concurrency: Option<String>,
     isolation: Option<String>,
+    randomize: bool,
+    random_seed: Option<u32>,
+    invalid_random_seed: Option<String>,
+    watch: bool,
+    rerun_failures: bool,
     targets: Vec<String>,
 }
 
@@ -2639,10 +4447,18 @@ fn parse_test_mode(args: &[String]) -> Option<TestModeConfig> {
     let mut reporter_destination = None;
     let mut name_pattern = None;
     let mut tag_filter = None;
+    let mut tag_filters: Vec<String> = Vec::new();
+    let mut skip_patterns: Vec<String> = Vec::new();
+    let mut empty_tag_filter = false;
     let mut update_snapshots = false;
     let mut timeout = None;
     let mut concurrency = None;
     let mut isolation = None;
+    let mut randomize = false;
+    let mut random_seed = None;
+    let mut invalid_random_seed = None;
+    let mut watch = false;
+    let mut rerun_failures = false;
     let mut targets = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -2678,11 +4494,27 @@ fn parse_test_mode(args: &[String]) -> Option<TestModeConfig> {
             }
         } else if let Some(rest) = a.strip_prefix("--experimental-test-tag-filter=") {
             saw_test = true;
+            if rest.is_empty() {
+                empty_tag_filter = true;
+            }
             tag_filter = Some(rest.to_string());
+            tag_filters.push(rest.to_string());
         } else if a == "--experimental-test-tag-filter" {
             saw_test = true;
             if let Some(v) = args.get(i + 1) {
                 tag_filter = Some(v.clone());
+                tag_filters.push(v.clone());
+                i += 1;
+            } else {
+                empty_tag_filter = true;
+            }
+        } else if let Some(rest) = a.strip_prefix("--test-skip-pattern=") {
+            saw_test = true;
+            skip_patterns.push(rest.to_string());
+        } else if a == "--test-skip-pattern" {
+            saw_test = true;
+            if let Some(v) = args.get(i + 1) {
+                skip_patterns.push(v.clone());
                 i += 1;
             }
         } else if a == "--test-update-snapshots" {
@@ -2715,6 +4547,39 @@ fn parse_test_mode(args: &[String]) -> Option<TestModeConfig> {
                 isolation = Some(v.clone());
                 i += 1;
             }
+        } else if a == "--test-randomize" {
+            saw_test = true;
+            randomize = true;
+        } else if a == "--no-test-randomize" {
+            saw_test = true;
+            randomize = false;
+        } else if let Some(rest) = a.strip_prefix("--test-random-seed=") {
+            saw_test = true;
+            match rest.parse::<u32>() {
+                Ok(seed) => random_seed = Some(seed),
+                Err(_) => invalid_random_seed = Some(rest.to_string()),
+            }
+
+            randomize = true;
+        } else if a == "--test-random-seed" {
+            saw_test = true;
+            if let Some(v) = args.get(i + 1) {
+                match v.parse::<u32>() {
+                    Ok(seed) => random_seed = Some(seed),
+                    Err(_) => invalid_random_seed = Some(v.clone()),
+                }
+                randomize = true;
+                i += 1;
+            }
+        } else if a == "--watch" {
+            saw_test = true;
+            watch = true;
+        } else if a == "--test-rerun-failures" {
+            saw_test = true;
+            rerun_failures = true;
+            if args.get(i + 1).is_some() {
+                i += 1;
+            }
         } else if a == "--" {
             i += 1;
             while i < args.len() {
@@ -2722,9 +4587,29 @@ fn parse_test_mode(args: &[String]) -> Option<TestModeConfig> {
                 i += 1;
             }
             break;
+        } else if a == "--test-global-setup" {
+
+            saw_test = true;
+            i += 1;
         } else if a.starts_with("--test") {
             saw_test = true;
 
+        } else if matches!(
+            a,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "-C"
+                | "--conditions"
+                | "--env-file"
+                | "--env-file-if-exists"
+                | "--input-type"
+                | "--title"
+                | "--disable-warning"
+        ) {
+
+            i += 1;
         } else if a.starts_with('-') && a.len() > 1 {
 
         } else {
@@ -2738,15 +4623,192 @@ fn parse_test_mode(args: &[String]) -> Option<TestModeConfig> {
             reporter_destination,
             name_pattern,
             tag_filter,
+            tag_filters,
+            skip_patterns,
+            empty_tag_filter,
             update_snapshots,
             timeout,
             concurrency,
             isolation,
+            randomize,
+            random_seed,
+            invalid_random_seed,
+            watch,
+            rerun_failures,
             targets,
         })
     } else {
         None
     }
+}
+
+fn js_string_array(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn shuffle_test_files(files: &mut [std::path::PathBuf], seed: u32) {
+    let mut state = seed;
+    let mut next = move || -> f64 {
+        state = state.wrapping_add(0x6D2B_79F5);
+        let mut value = (state ^ (state >> 15)).wrapping_mul(1 | state);
+        value ^= value.wrapping_add((value ^ (value >> 7)).wrapping_mul(61 | value));
+        ((value ^ (value >> 14)) as f64) / 4294967296.0
+    };
+    for i in (1..files.len()).rev() {
+        let j = (next() * (i as f64 + 1.0)) as usize;
+        files.swap(i, j.min(i));
+    }
+}
+
+fn test_reporter_list() -> (Vec<String>, Vec<String>) {
+    let args: Vec<String> = std::env::args().collect();
+    let (mut reporters, mut destinations) = (Vec::new(), Vec::new());
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(v) = a.strip_prefix("--test-reporter=") {
+            reporters.push(v.to_string());
+        } else if a == "--test-reporter" {
+            if let Some(v) = args.get(i + 1) {
+                reporters.push(v.clone());
+            }
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--test-reporter-destination=") {
+            destinations.push(v.to_string());
+        } else if a == "--test-reporter-destination" {
+            if let Some(v) = args.get(i + 1) {
+                destinations.push(v.clone());
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    (reporters, destinations)
+}
+
+fn test_reporter_destination_mismatch() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let (mut reporters, mut destinations) = (Vec::new(), 0usize);
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(v) = a.strip_prefix("--test-reporter=") {
+            reporters.push(v.to_string());
+        } else if a == "--test-reporter" {
+            if let Some(v) = args.get(i + 1) {
+                reporters.push(v.clone());
+            }
+            i += 1;
+        } else if a.starts_with("--test-reporter-destination=") {
+            destinations += 1;
+        } else if a == "--test-reporter-destination" {
+            destinations += 1;
+            i += 1;
+        }
+        i += 1;
+    }
+    if destinations == reporters.len() || (destinations == 0 && reporters.len() <= 1) {
+        return None;
+    }
+    let received = if reporters.is_empty() {
+        "[]".to_string()
+    } else {
+        format!(
+            "[ {} ]",
+            reporters
+                .iter()
+                .map(|r| format!("'{r}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Some(format!(
+        "TypeError [ERR_INVALID_ARG_VALUE]: The argument '--test-reporter' must match the number of specified '--test-reporter-destination'. Received {received}"
+    ))
+}
+
+fn unresolvable_test_reporter(reporter: &str) -> Option<String> {
+    if matches!(reporter, "spec" | "tap" | "dot" | "junit" | "lcov") || reporter.is_empty() {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let pathish =
+        reporter.starts_with('.') || reporter.starts_with('/') || reporter.starts_with("file:");
+    let found = if pathish {
+        cwd.join(reporter.trim_start_matches("file://")).exists()
+    } else {
+        let package = if reporter.starts_with('@') {
+            reporter
+                .splitn(3, '/')
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("/")
+        } else {
+            reporter.split('/').next().unwrap_or(reporter).to_string()
+        };
+        cwd.ancestors()
+            .any(|dir| dir.join("node_modules").join(&package).exists())
+    };
+    if found {
+        return None;
+    }
+    let what = if pathish { "module" } else { "package" };
+    Some(format!(
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find {what} '{reporter}' imported from {}/",
+        cwd.display()
+    ))
+}
+
+fn test_preload_args() -> Vec<(&'static str, String)> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let kind = match a {
+            "-r" | "--require" => Some("require"),
+            "--import" => Some("import"),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            if let Some(v) = args.get(i + 1) {
+                out.push((k, v.clone()));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--require=") {
+            out.push(("require", v.to_string()));
+        } else if let Some(v) = a.strip_prefix("--import=") {
+            out.push(("import", v.to_string()));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn cfg_isolation_is_none() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter().enumerate().any(|(i, a)| {
+        a == "--test-isolation=none"
+            || (a == "--test-isolation" && args.get(i + 1).map(|v| v == "none").unwrap_or(false))
+    })
+}
+
+fn test_global_setup_arg() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(v) = args[i].strip_prefix("--test-global-setup=") {
+            return Some(v.to_string());
+        }
+        if args[i] == "--test-global-setup" {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
 }
 
 fn synthesize_test_driver(
@@ -2755,12 +4817,30 @@ fn synthesize_test_driver(
     reporter_destination: Option<&str>,
     name_pattern: Option<&str>,
     tag_filter: Option<&str>,
+    tag_filters: &[String],
+    skip_patterns: &[String],
     update_snapshots: bool,
+    randomize: bool,
+    random_seed: Option<u32>,
+    early_error: Option<&str>,
+    targets: &[String],
 ) -> String {
+    if let Some(error) = early_error {
+        return format!(
+            "if (globalThis.process && process.stderr && typeof process.stderr.write === 'function') process.stderr.write({error:?} + '\\n'); else if (globalThis.console) console.error({error:?}); if (globalThis.process) process.exitCode = 1;\n"
+        );
+    }
     let mut urls = String::new();
+    let mut file_envs = String::new();
     for f in files {
         let url = format!("file://{}", f.to_string_lossy());
         urls.push_str(&format!("{:?},\n", url));
+        let entries = node_test_file_envs(f)
+            .into_iter()
+            .map(|(key, value)| format!("[{:?}, {:?}]", key, value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        file_envs.push_str(&format!("[{entries}],\n"));
     }
     let pattern_line = match name_pattern {
         Some(p) => format!("globalThis.__cruft_test_name_pattern = {p:?};\n"),
@@ -2772,28 +4852,118 @@ fn synthesize_test_driver(
         }
         _ => String::new(),
     };
+
+    let mut named_files = Vec::new();
+    let mut named_as = Vec::new();
+    for t in targets {
+        let p = std::path::Path::new(t.as_str());
+        if p.is_file() {
+            if let Ok(c) = std::fs::canonicalize(p) {
+                named_files.push(c.to_string_lossy().into_owned());
+                named_as.push(t.clone());
+            }
+        }
+    }
+    let filter_lines = format!(
+        "globalThis.__cruft_test_tag_filters = {};\nglobalThis.__cruft_test_skip_patterns = {};\nglobalThis.__cruft_test_target_files = {};\nglobalThis.__cruft_test_target_names = {};\nglobalThis.__cruft_test_force_exit = {};\nglobalThis.__cruft_test_global_setup = {};\nglobalThis.__cruft_test_preloads = {};\nglobalThis.__cruft_test_preload_after = {};\nglobalThis.__cruft_test_cli_reporters = {};\nglobalThis.__cruft_test_cli_reporter_destinations = {};\nglobalThis.__cruft_test_rerun_file = {};\n",
+        js_string_array(tag_filters),
+        js_string_array(skip_patterns),
+        js_string_array(&named_files),
+        js_string_array(&named_as),
+
+        std::env::args().any(|a| a == "--test-force-exit"),
+
+        match test_global_setup_arg() {
+            Some(path) => format!("{:?}", std::fs::canonicalize(&path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path)),
+            None => "undefined".to_string(),
+        },
+
+        {
+            let items: Vec<String> = test_preload_args()
+                .into_iter()
+                .map(|(k, v)| format!("[{k:?}, {v:?}]"))
+                .collect();
+            format!("[{}]", items.join(", "))
+        },
+
+        {
+            let runner = std::env::args().any(|a| a == "--test");
+            let none = cfg_isolation_is_none();
+            format!("{{ require: {}, import: {} }}", runner && none, runner)
+        },
+
+        js_string_array(&test_reporter_list().0),
+        js_string_array(&test_reporter_list().1),
+
+        {
+            let args: Vec<String> = std::env::args().collect();
+            match args.iter().position(|a| a == "--test-rerun-failures").and_then(|i| args.get(i + 1)) {
+                Some(v) => format!("{v:?}"),
+                None => "undefined".to_string(),
+            }
+        },
+    );
     let reporter_destination_line = match reporter_destination {
         Some(destination) => {
             format!("globalThis.__cruft_test_reporter_destination = {destination:?};\n")
         }
         None => String::from("globalThis.__cruft_test_reporter_destination = undefined;\n"),
     };
+    let randomization_lines = if randomize {
+        let seed = random_seed.unwrap_or_else(|| {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.subsec_nanos())
+                .unwrap_or(0)
+        });
+        format!(
+            "globalThis.__cruft_test_randomize = true;\nglobalThis.__cruft_test_random_seed = {seed};\n"
+        )
+    } else {
+        "globalThis.__cruft_test_randomize = false;\nglobalThis.__cruft_test_random_seed = undefined;\n".to_string()
+    };
     format!(
         "globalThis.__cruft_test_cli_mode = true;\n\
          globalThis.__cruft_test_reporter = {reporter:?};\n\
          {reporter_destination_line}\
          globalThis.__cruft_test_update_snapshots = {update_snapshots};\n\
+         {randomization_lines}\
          {pattern_line}\
+         {filter_lines}\
          {tag_warning_line}\
          const __cruft_files = [\n{urls}];\n\
+         const __cruft_file_envs = [\n{file_envs}];\n\
+         if (globalThis.__cruft_test_tag_filters.length) {{ require('node:test'); globalThis.__cruft_test_prepare_cli(); }}\n\
          const __cruft_drive = async () => {{\n\
-         \x20 for (const f of __cruft_files) {{\n\
+         \x20 const __cruft_test_env_restore = [];\n\
+         \x20 const __cruft_top = !(globalThis.process && process.env && process.env.NODE_TEST_CONTEXT === 'child-v8');\n\
+         \x20 const __cruft_global_setup = globalThis.__cruft_test_global_setup && !(globalThis.process && process.env && process.env.NODE_TEST_CONTEXT === 'child-v8');\n\
+         \x20 const __cruft_run_preloads = async (after) => {{ if (!__cruft_top) return; for (const [kind, spec] of globalThis.__cruft_test_preloads) {{ if (globalThis.__cruft_test_preload_after[kind] !== after) continue; const local = spec.startsWith('.') || spec.startsWith('/'); const target = local ? require('node:path').resolve(spec) : spec; if (kind === 'require') require(target); else await import(spec.startsWith('file:') ? spec : local ? require('node:url').pathToFileURL(target).href : spec); }} }};\n\
+         \x20 // The driver runs the files in-process, one at a time: a single worker slot.\n\
+         \x20 if (__cruft_top && globalThis.process && process.env.NODE_TEST_WORKER_ID === undefined) process.env.NODE_TEST_WORKER_ID = '1';\n\
+         \x20 if (globalThis.__cruft_test_cli_reporters.length > 1 || !['spec', 'tap', 'dot', 'lcov'].includes(String(globalThis.__cruft_test_reporter))) {{ require('node:test'); await globalThis.__cruft_test_prepare_reporter(); }}\n\
+         \x20 await __cruft_run_preloads(false);\n\
+         \x20 if (__cruft_global_setup) {{ require('node:test'); await globalThis.__cruft_test_global_setup_begin(globalThis.__cruft_test_global_setup); }}\n\
+         \x20 await __cruft_run_preloads(true);\n\
+         \x20 for (let __cruft_file_index = 0; __cruft_file_index < __cruft_files.length; __cruft_file_index += 1) {{\n\
+         \x20   const f = __cruft_files[__cruft_file_index];\n\
+         \x20   for (const [key, value] of __cruft_file_envs[__cruft_file_index]) {{ if (!__cruft_test_env_restore.some(([saved]) => saved === key)) __cruft_test_env_restore.push([key, process.env[key]]); process.env[key] = value; }}\n\
          \x20   globalThis.__cruft_current_test_file = f.startsWith('file://') ? f.slice('file://'.length) : f;\n\
+         \x20   if (typeof globalThis.__cruft_test_custom_file_begin === 'function') globalThis.__cruft_test_custom_file_begin(globalThis.__cruft_current_test_file);\n\
          \x20   globalThis.__filename = globalThis.__cruft_current_test_file;\n\
          \x20   globalThis.__dirname = globalThis.__filename.slice(0, globalThis.__filename.lastIndexOf('/'));\n\
-         \x20   try {{ await import(f); }} catch (e) {{\n\
+         \x20   const __cruft_top_runner = !(globalThis.process && process.env && process.env.NODE_TEST_CONTEXT === 'child-v8');\n\
+         \x20   const __cruft_before = typeof globalThis.__cruft_test_root_child_count === 'function' ? globalThis.__cruft_test_root_child_count() : 0;\n\
+         \x20   try {{ if (f.endsWith('.mjs')) await import(f); else require(globalThis.__cruft_current_test_file); \n\
+         \x20     // Node: a file that registers no tests is itself reported as a test.\n\
+         \x20     // node:test is loaded here only when there is a file-level test to report, and never in a runner child (its parent owns that result).\n\
+         \x20     if (__cruft_top_runner && (typeof globalThis.__cruft_test_root_child_count === 'function' ? globalThis.__cruft_test_root_child_count() : 0) === __cruft_before) {{ require('node:test'); globalThis.__cruft_test_report_file_without_tests(globalThis.__cruft_current_test_file); }}\n\
+         \x20   }} catch (e) {{\n\
          \x20     if (globalThis.process) process.exitCode = 1;\n\
-         \x20     if (globalThis.console) console.error('cruft --test: failed to load ' + f + '\\n' + (e && e.stack ? e.stack : e));\n\
+         \x20     if (__cruft_top_runner) require('node:test');\n\
+         \x20     if (__cruft_top_runner && typeof globalThis.__cruft_test_report_load_failure === 'function') globalThis.__cruft_test_report_load_failure(globalThis.__cruft_current_test_file, e);\n\
+         \x20     else if (globalThis.console) console.error('cruft --test: failed to load ' + f + '\\n' + (e && e.stack ? e.stack : e));\n\
          \x20   }} finally {{ delete globalThis.__cruft_current_test_file; delete globalThis.__filename; delete globalThis.__dirname; }}\n\
          \x20 }}\n\
          \x20 const runAll = globalThis.__cruft_test_run_all;\n\
@@ -2803,6 +4973,9 @@ fn synthesize_test_driver(
          \x20 }} else if (globalThis.console) {{\n\
          \x20   console.log('cruft --test: no test files found');\n\
          \x20 }}\n\
+         \x20 for (const [key, value] of __cruft_test_env_restore) {{ if (value === undefined) delete process.env[key]; else process.env[key] = value; }}\n\
+         \x20 if (typeof globalThis.__cruft_test_reporter_finish === 'function') await globalThis.__cruft_test_reporter_finish();\n\
+         \x20 if (__cruft_global_setup) await globalThis.__cruft_test_global_setup_end();\n\
          }};\n\
          __cruft_drive();\n"
     )
@@ -2810,18 +4983,91 @@ fn synthesize_test_driver(
 
 fn maybe_enter_test_mode(args: &mut Vec<String>) -> Option<std::path::PathBuf> {
     let cfg = parse_test_mode(args)?;
-    let files = discover_test_files(&cfg.targets);
+    std::env::set_var(
+        "CRUFT_NODE_TEST_ISOLATION",
+        cfg.isolation.as_deref().unwrap_or("process"),
+    );
+
+    let entry_targets: Vec<String> = if std::env::args().any(|a| a == "--test") {
+        cfg.targets.clone()
+    } else {
+        cfg.targets
+            .iter()
+            .filter(|t| t.as_str() != "run")
+            .take(1)
+            .cloned()
+            .collect()
+    };
+    let mut files = discover_test_files(&entry_targets);
+
+    let random_seed = if cfg.randomize {
+        let seed = cfg.random_seed.unwrap_or_else(|| {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.subsec_nanos())
+                .unwrap_or(0)
+        });
+        shuffle_test_files(&mut files, seed);
+        Some(seed)
+    } else {
+        cfg.random_seed
+    };
     emit_test_runner_debug_config(&cfg);
+    let early_error = if let Some(mismatch) = test_reporter_destination_mismatch() {
+        Some(mismatch)
+    } else if let Some(missing) = unresolvable_test_reporter(&cfg.reporter) {
+        Some(missing)
+    } else if cfg.watch && (cfg.random_seed.is_some() || cfg.invalid_random_seed.is_some()) {
+        Some("The property 'options.randomSeed' is not supported with watch mode.".to_string())
+    } else if cfg.watch && cfg.randomize {
+        Some("The property 'options.randomize' is not supported with watch mode.".to_string())
+    } else if cfg.rerun_failures && (cfg.random_seed.is_some() || cfg.invalid_random_seed.is_some())
+    {
+        Some(
+            "The property 'options.randomSeed' is not supported with rerun failures mode."
+                .to_string(),
+        )
+    } else if cfg.rerun_failures && cfg.randomize {
+        Some(
+            "The property 'options.randomize' is not supported with rerun failures mode."
+                .to_string(),
+        )
+    } else if let Some(missing) = std::env::args()
+        .any(|a| a == "--test")
+        .then(|| {
+            cfg.targets
+                .iter()
+                .filter(|t| t.as_str() != "run")
+                .find(|t| !t.contains('*') && !std::path::Path::new(t.as_str()).exists())
+        })
+        .flatten()
+    {
+
+        Some(format!("Could not find '{missing}'"))
+    } else if cfg.empty_tag_filter {
+        Some("--experimental-test-tag-filter requires an argument".to_string())
+    } else if let Some(value) = cfg.invalid_random_seed.as_deref() {
+        Some(format!("The value of \"--test-random-seed\" is out of range. It must be >= 0 && <= 4294967295. Received {value}"))
+    } else {
+        None
+    };
     let driver_src = synthesize_test_driver(
         &files,
         &cfg.reporter,
         cfg.reporter_destination.as_deref(),
         cfg.name_pattern.as_deref(),
         cfg.tag_filter.as_deref(),
+        &cfg.tag_filters,
+        &cfg.skip_patterns,
         cfg.update_snapshots,
+        cfg.randomize,
+        random_seed,
+        early_error.as_deref(),
+        &cfg.targets,
     );
     let driver_path = std::env::temp_dir().join(format!(
-        "cruft-test-driver-{}-{}.mjs",
+        "cruft-test-driver-{}-{}.cjs",
         std::process::id(),
         files.len()
     ));
@@ -5905,7 +8151,371 @@ fn run_exec_subcommand(args: &[String], inherited_audit_log: Option<String>) -> 
     )
 }
 
+#[derive(Clone, Copy)]
+struct NodeTestProcess {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    rss_kb: u64,
+}
+
+fn node_test_process_tree(root_pid: u32) -> Option<Vec<NodeTestProcess>> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pgid=,pid=,ppid=,rss="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let all = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some(NodeTestProcess {
+                pgid: fields.next()?.parse().ok()?,
+                pid: fields.next()?.parse().ok()?,
+                ppid: fields.next()?.parse().ok()?,
+                rss_kb: fields.next()?.parse().ok()?,
+            })
+        })
+        .collect::<Vec<_>>();
+    let root_group = all.iter().find(|process| process.pid == root_pid)?.pgid;
+    let mut included = std::collections::HashSet::new();
+    for process in &all {
+        if process.pgid == root_group {
+            included.insert(process.pid);
+        }
+    }
+    included.insert(root_pid);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for process in &all {
+            if !included.contains(&process.pid) && included.contains(&process.ppid) {
+                included.insert(process.pid);
+                changed = true;
+            }
+        }
+    }
+    Some(
+        all.into_iter()
+            .filter(|process| included.contains(&process.pid))
+            .collect(),
+    )
+}
+
+fn node_test_kill_tree(root_pid: u32) {
+    #[cfg(unix)]
+    {
+        if let Some(tree) = node_test_process_tree(root_pid) {
+
+            for process in tree.into_iter().filter(|process| process.pid != root_pid) {
+                unsafe { libc::kill(process.pid as libc::pid_t, libc::SIGKILL) };
+            }
+        }
+        unsafe { libc::kill(-(root_pid as libc::pid_t), libc::SIGKILL) };
+    }
+}
+
+fn node_test_host_pressure() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut total_kb = None;
+        let mut available_kb = None;
+        let mut swap_total_kb = None;
+        let mut swap_free_kb = None;
+        for line in meminfo.lines() {
+            let mut fields = line.split_whitespace();
+            let key = fields.next()?;
+            let value = fields.next()?.parse::<u64>().ok()?;
+            match key {
+                "MemTotal:" => total_kb = Some(value),
+                "MemAvailable:" => available_kb = Some(value),
+                "SwapTotal:" => swap_total_kb = Some(value),
+                "SwapFree:" => swap_free_kb = Some(value),
+                _ => {}
+            }
+        }
+        let total_kb = total_kb?;
+        let available_kb = available_kb?;
+        if available_kb.saturating_mul(100) < total_kb.saturating_mul(10) {
+            return Some(format!(
+                "host free memory {}% below 10% floor",
+                available_kb.saturating_mul(100) / total_kb
+            ));
+        }
+        let swap_used_kb = swap_total_kb?.saturating_sub(swap_free_kb?);
+        if swap_used_kb > 2 * 1024 * 1024 {
+            return Some(format!(
+                "host swap {} MiB above 2048 MiB ceiling",
+                swap_used_kb / 1024
+            ));
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn node_test_capture<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    max_output_bytes: usize,
+    exceeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let available = max_output_bytes.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..read.min(available)]);
+                    if read > available {
+                        exceeded.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        bytes
+    })
+}
+
+fn run_node_test_manifest(rest: &[String]) -> ExitCode {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_RSS_KB: u64 = 2 * 1024 * 1024;
+    const MAX_DESCENDANTS: usize = 4;
+
+    let mut manifest = None;
+    let mut out = None;
+    let mut temp_root = None;
+    let mut test_root = None;
+    let mut timeout_seconds = 60u64;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--manifest" => manifest = it.next().cloned(),
+            "--out" => out = it.next().cloned(),
+            "--temp-root" => temp_root = it.next().cloned(),
+            "--test-root" => test_root = it.next().cloned(),
+            "--timeout-seconds" => match it.next().and_then(|value| value.parse::<u64>().ok()) {
+                Some(value @ 1..=60) => timeout_seconds = value,
+                _ => {
+                    eprintln!("cruft node-test manifest: --timeout-seconds must be between 1 and 60 (the frozen maximum)");
+                    return ExitCode::from(64);
+                }
+            },
+            "--help" | "-h" => {
+                println!("Usage: cruft node-test manifest --manifest <admission.json> --test-root <node-checkout> --out <results.jsonl> --temp-root <dir> [--timeout-seconds 1..60]");
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+    }
+    let (Some(manifest), Some(out), Some(temp_root), Some(test_root)) =
+        (manifest, out, temp_root, test_root)
+    else {
+        eprintln!("cruft node-test manifest: --manifest, --test-root, --out, and --temp-root are required");
+        return ExitCode::from(64);
+    };
+    let source = match std::fs::read_to_string(&manifest) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cruft node-test manifest: cannot read {manifest}: {e}");
+            return ExitCode::from(66);
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_str(&source) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("cruft node-test manifest: invalid JSON: {e}");
+            return ExitCode::from(65);
+        }
+    };
+    let admissions = json
+        .get("admissions")
+        .and_then(|v| v.as_array())
+        .map(|rows| rows.to_vec())
+        .unwrap_or_default();
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cruft node-test manifest: cannot resolve self: {e}");
+            return ExitCode::from(70);
+        }
+    };
+    let root = std::path::PathBuf::from(temp_root);
+    if let Err(e) = std::fs::create_dir_all(&root) {
+        eprintln!("cruft node-test manifest: cannot create temp root: {e}");
+        return ExitCode::from(73);
+    }
+    let mut file = match std::fs::File::create(out) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("cruft node-test manifest: cannot create output: {e}");
+            return ExitCode::from(73);
+        }
+    };
+    for (index, admission) in admissions.iter().enumerate() {
+        let Some(path) = admission.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let scratch = root.join(format!("row-{index}"));
+        let _ = std::fs::create_dir_all(&scratch);
+        let started = Instant::now();
+        let entry = if path.starts_with("./") || path.starts_with("/") {
+            path.to_string()
+        } else {
+            format!("./{path}")
+        };
+        eprintln!(
+            "cruft node-test manifest: spawn exe={} argv={:?} cwd={} scratch={}",
+            exe.display(),
+            entry,
+            test_root,
+            scratch.display()
+        );
+        let mut command = Command::new(&exe);
+        command
+            .arg(&entry)
+            .current_dir(&test_root)
+            .env("CRUFT_NODE_TEST_MANIFEST", "1")
+            .env("NODE_TEST_DIR", &scratch)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cruft node-test manifest: cannot spawn {path}: {e}");
+                continue;
+            }
+        };
+        eprintln!("cruft node-test manifest: spawned pid={}", child.id());
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let output_exceeded = Arc::new(AtomicBool::new(false));
+        let stdout_reader = stdout_pipe
+            .take()
+            .map(|pipe| node_test_capture(pipe, MAX_OUTPUT_BYTES, Arc::clone(&output_exceeded)));
+        let stderr_reader = stderr_pipe
+            .take()
+            .map(|pipe| node_test_capture(pipe, MAX_OUTPUT_BYTES, Arc::clone(&output_exceeded)));
+        let deadline = started + Duration::from_secs(timeout_seconds);
+        let mut timed_out = false;
+        let mut rss_exceeded = false;
+        let mut process_exceeded = false;
+        let mut host_pressure = None;
+        let mut output_limited = false;
+        let mut next_guard_poll = started;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => {
+                    node_test_kill_tree(child.id());
+                    break Some(s);
+                }
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
+            } else if output_exceeded.load(Ordering::Relaxed) {
+                output_limited = true;
+            } else if now >= next_guard_poll {
+                next_guard_poll = now + Duration::from_millis(250);
+                host_pressure = node_test_host_pressure();
+                if host_pressure.is_none() {
+                    if let Some(tree) = node_test_process_tree(child.id()) {
+                        let rss_kb = tree.iter().map(|process| process.rss_kb).sum::<u64>();
+                        let descendants = tree
+                            .iter()
+                            .filter(|process| process.pid != child.id())
+                            .count();
+                        if rss_kb > MAX_RSS_KB {
+                            rss_exceeded = true;
+                        }
+                        if descendants > MAX_DESCENDANTS {
+                            process_exceeded = true;
+                        }
+                    }
+                }
+            }
+            if timed_out
+                || output_limited
+                || rss_exceeded
+                || process_exceeded
+                || host_pressure.is_some()
+            {
+                node_test_kill_tree(child.id());
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stdout = stdout_reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let passed = status.map(|s| s.success()).unwrap_or(false);
+        let stdout = String::from_utf8_lossy(&stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
+        let guard_error = if timed_out {
+            Some(format!(
+                "process timeout exceeded after {timeout_seconds} seconds"
+            ))
+        } else if output_limited {
+            Some("stdout or stderr exceeded 4 MiB".to_string())
+        } else if rss_exceeded {
+            Some("process tree RSS exceeded 2048 MiB".to_string())
+        } else if process_exceeded {
+            Some("process tree exceeded 4 descendants".to_string())
+        } else {
+            host_pressure
+        };
+        let row = serde_json::json!({"path":path,"status":if timed_out {"cruft_timeout"} else if output_limited {"cruft_output_limit"} else if rss_exceeded {"cruft_memory"} else if process_exceeded {"cruft_processes"} else if guard_error.is_some() {"runner_host_pressure"} else if passed {"cruft_pass"} else {"cruft_fail"},"duration_ms":started.elapsed().as_millis() as u64,"stdout":stdout,"stderr":stderr,"output_limited":output_limited,"guards":{"timeout_seconds":timeout_seconds,"max_rss_mib":2048,"max_descendants":4,"max_output_mib":4,"host_min_free_percent":10,"host_max_swap_used_mib":2048},"error":guard_error.as_deref().unwrap_or("")});
+        let _ = writeln!(file, "{}", row);
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
+
+    std::env::remove_var("NODE_UNIQUE_ID");
+    cruft::node_stubs::capture_cluster_worker_bootstrap();
+
+    if std::env::var_os("NODE_V8_COVERAGE").is_some_and(|path| !path.is_empty()) {
+        eprintln!("Warning: The inspector is disabled, coverage could not be collected");
+    }
+    if std::env::var("NODE_DEBUG").is_ok_and(|debug| {
+        debug
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("http"))
+    }) {
+        eprintln!(
+            "Setting the NODE_DEBUG environment variable to 'http' can expose sensitive data (such as passwords, tokens and authentication headers) in the resulting log."
+        );
+    }
 
     let _alloc_guard = if std::env::var("CRUFT_ALLOC_TRACK").is_ok() {
         alloctrack::enable();
@@ -8530,7 +11140,186 @@ fn json_string_literal(s: &str) -> String {
 }
 
 fn real_main() -> ExitCode {
-    let raw_args: Vec<String> = std::env::args().collect();
+    cruft::node_stubs::node_timing_mark_process_start();
+    let mut raw_args: Vec<String> = std::env::args().collect();
+    configure_warning_redirect_before_snapshot_dispatch(&raw_args[1..]);
+    configure_host_capabilities_before_snapshot_dispatch(&raw_args[1..]);
+    let mut restored_snapshot_runtime = None;
+    let mut restored_snapshot_dispatched_main = false;
+    const STARTUP_SNAPSHOT_RUNTIME_FINGERPRINT: u64 = 0x4352_5546_5453_4e50;
+    match parse_startup_snapshot_cli(&raw_args[1..]) {
+        Err(error) => {
+            eprintln!(
+                "{}: {error}",
+                raw_args.first().map(String::as_str).unwrap_or("cruft")
+            );
+            return ExitCode::from(9);
+        }
+        Ok(Some(mode)) => {
+            let build_plan = match resolve_startup_snapshot_build_plan(&mode) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    eprintln!("startup snapshot configuration failed: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+
+            let blob_path = mode.blob_path.unwrap_or_else(|| "snapshot.blob".to_owned());
+            if let Some(plan) = build_plan {
+                let code_cache_mode = plan.code_cache_mode;
+                let entry = plan.builder;
+
+                if entry == EMBEDDED_SNAPSHOT_MAIN_ENTRY {
+                    eprintln!("Node.js was built without embedded snapshot");
+                    return ExitCode::from(9);
+                }
+                if entry == GENERATE_DEFAULT_SNAPSHOT_SOURCE_ENTRY {
+                    return match generate_default_startup_snapshot_source(
+                        raw_args,
+                        "snapshot.cc",
+                        STARTUP_SNAPSHOT_RUNTIME_FINGERPRINT,
+                    ) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(StartupSnapshotBuildScriptError::Script(error)) => {
+                            eprintln!("{error}");
+                            ExitCode::from(9)
+                        }
+                        Err(error) => {
+                            eprintln!("startup snapshot source generation failed: {error:?}");
+                            ExitCode::from(1)
+                        }
+                    };
+                }
+                let source = match std::fs::read_to_string(&entry) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        eprintln!("{entry}: {error}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let builder_path = std::fs::canonicalize(&entry)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or(entry.clone());
+                let mut builder_argv = raw_args.clone();
+                strip_startup_snapshot_transport_args(&mut builder_argv);
+                strip_startup_snapshot_build_args(&mut builder_argv);
+                return match build_startup_snapshot_script_with_code_cache_mode(
+                    &source,
+                    &format!("file://{builder_path}"),
+                    builder_argv,
+                    blob_path,
+                    STARTUP_SNAPSHOT_RUNTIME_FINGERPRINT,
+                    code_cache_mode,
+                ) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(StartupSnapshotBuildScriptError::Script(error)) => {
+                        eprintln!("{error}");
+                        ExitCode::from(1)
+                    }
+                    Err(error) => {
+                        eprintln!("startup snapshot build failed: {error:?}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
+            let mut restore_argv = raw_args.clone();
+            strip_startup_snapshot_transport_args(&mut restore_argv);
+            if !std::path::Path::new(&blob_path).is_file() {
+                eprintln!("Cannot open {blob_path}");
+                return ExitCode::from(14);
+            }
+            match restore_startup_snapshot_script(
+                blob_path,
+                restore_argv,
+                STARTUP_SNAPSHOT_RUNTIME_FINGERPRINT,
+            ) {
+                Ok((runtime, _builder_url, dispatched_main)) => {
+                    restored_snapshot_runtime = Some(runtime);
+                    restored_snapshot_dispatched_main = dispatched_main;
+                }
+                Err(error) => {
+                    eprintln!("{}", render_startup_snapshot_restore_error(&error));
+                    return ExitCode::from(match error {
+                        cruft::startup_snapshot::StartupSnapshotRestoreScriptError::File(_) => 14,
+                        _ => 1,
+                    });
+                }
+            }
+            strip_startup_snapshot_transport_args(&mut raw_args);
+        }
+        Ok(None) => {}
+    }
+    let restored_runtime = restored_snapshot_runtime.is_some();
+
+    if raw_args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--expose-internals")
+    {
+        std::env::set_var("CRUFT_NODE_EXPOSE_INTERNALS", "1");
+    }
+    if let Err(error) = admit_secure_heap_options(&raw_args) {
+        eprintln!("{error}");
+        return ExitCode::from(9);
+    }
+    let node_run_cli = raw_args.get(1).map(String::as_str) == Some("--run");
+    let has_bundled_ca = raw_args.iter().skip(1).any(|arg| arg == "--use-bundled-ca");
+    let has_openssl_ca = raw_args.iter().skip(1).any(|arg| arg == "--use-openssl-ca");
+    let has_system_ca = raw_args.iter().skip(1).any(|arg| arg == "--use-system-ca");
+    let argv0 = raw_args.first().map(String::as_str).unwrap_or("cruft");
+
+    if let Some(cve) = leading_security_revert_unknown(&raw_args) {
+        eprintln!("{argv0}: Error: Attempt to revert an unknown CVE [{cve}]");
+        return ExitCode::from(12);
+    }
+    if has_openssl_ca && has_bundled_ca {
+        eprintln!("{argv0}: either --use-openssl-ca or --use-bundled-ca can be used, not both");
+        return ExitCode::from(9);
+    }
+    if has_openssl_ca && has_system_ca {
+        eprintln!("{argv0}: either --use-openssl-ca or --use-system-ca can be used, not both");
+        return ExitCode::from(9);
+    }
+    if has_bundled_ca {
+
+        std::env::set_var("CRUFT_NODE_USE_BUNDLED_CA", "1");
+    }
+    if has_system_ca {
+
+        std::env::set_var("CRUFT_NODE_USE_SYSTEM_CA", "1");
+    }
+    if raw_args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--no-use-system-ca")
+    {
+
+        std::env::set_var("CRUFT_NODE_NO_USE_SYSTEM_CA", "1");
+    }
+    if raw_args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--no-use-openssl-ca")
+    {
+
+        std::env::set_var("CRUFT_NODE_NO_USE_OPENSSL_CA", "1");
+    }
+    if raw_args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--disallow-code-generation-from-strings")
+    {
+
+        std::env::set_var("CRUFT_NODE_DISALLOW_CODE_GENERATION_FROM_STRINGS", "1");
+    }
+    if raw_args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--abort-on-uncaught-exception")
+    {
+
+        retain_inert_node_exec_argv_flag("--abort-on-uncaught-exception");
+    }
 
     if raw_args.get(1).map(|s| s.as_str()) == Some("wrap") {
         return run_wrap_subcommand(&raw_args);
@@ -8540,6 +11329,12 @@ fn real_main() -> ExitCode {
     }
     let (cap_mode, audit_log_path, diagnostic_log_path, allow_net_loopback, mut args) =
         parse_cap_flags(raw_args);
+
+    for arg in args.iter_mut().skip(1) {
+        if arg == "-pe" || arg == "-ep" {
+            *arg = "-p".to_string();
+        }
+    }
     let invoked_as_cpx = args
         .first()
         .and_then(|a| std::path::Path::new(a).file_stem())
@@ -8554,11 +11349,22 @@ fn real_main() -> ExitCode {
         && std::env::var_os("CRUFT_DEVIATIONS").is_none()
     {
         std::env::set_var("CRUFT_DEVIATIONS", "off");
+        if std::env::var_os("CRUFT_DEVIATION_LEGACY_CALLER_ARGUMENTS").is_none() {
+            std::env::set_var("CRUFT_DEVIATION_LEGACY_CALLER_ARGUMENTS", "1");
+        }
     }
     if std::env::var_os("CRUFT_NODE_CORE_TEST").is_some()
         && std::env::var_os("CRUFT_DEVIATIONS").is_none()
     {
         std::env::set_var("CRUFT_DEVIATIONS", "node");
+    }
+
+    if args.get(1).map(String::as_str) == Some("--run") {
+        args[1] = "run".to_string();
+    }
+
+    if args.len() >= 3 && args[1] == "node-test" && args[2] == "manifest" {
+        return run_node_test_manifest(&args[3..]);
     }
 
     let _test_driver_guard = if args.iter().skip(1).any(|a| a.starts_with("--test")) {
@@ -8577,8 +11383,20 @@ fn real_main() -> ExitCode {
         let mut path: Option<String> = None;
         let mut runner = std::env::var("T262_RUNNER").ok();
         let mut harness = std::env::var("T262_HARNESS_DIR").ok();
+        let mut rejection_policy = None;
         let mut it = args[3..].iter();
         while let Some(a) = it.next() {
+            match test262_rejection_option(a, &mut it) {
+                Ok(Some(policy)) => {
+                    rejection_policy = Some(policy);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("cruft test262 run: {error}");
+                    return ExitCode::from(64);
+                }
+            }
             match a.as_str() {
                 "--runner" => runner = it.next().cloned(),
                 "--harness" => harness = it.next().cloned(),
@@ -8602,30 +11420,38 @@ fn real_main() -> ExitCode {
             std::env::set_var("T262_HARNESS_DIR", h);
         }
 
-        args = vec![args[0].clone(), runner];
+        args = vec![args[0].clone()];
+        if let Some(policy) = rejection_policy {
+            eprintln!("cruft test262 run: unhandled-rejections={policy}");
+            args.push(format!("--unhandled-rejections={policy}"));
+        }
+        args.push(runner);
     }
 
     if let Ok(no) = std::env::var("NODE_OPTIONS") {
-        let toks: Vec<String> = no.split_whitespace().map(String::from).collect();
+
+        let toks: Vec<String> = no
+            .split_whitespace()
+            .map(|token| {
+                cruft::canonical_long_option_spelling(token).unwrap_or_else(|| token.to_string())
+            })
+            .collect();
         let mut insert_at = 1;
         let mut j = 0;
         while j < toks.len() {
             let t = toks[j].as_str();
 
-            let disallowed = matches!(
-                t,
-                "-e" | "--eval"
-                    | "-p"
-                    | "--print"
-                    | "-i"
-                    | "--interactive"
-                    | "-c"
-                    | "--check"
-                    | "-"
-            ) || t.starts_with("--env-file");
+            let disallowed = node_options_token_is_disallowed(t);
             if disallowed {
-                eprintln!("cruft: {} is not allowed in NODE_OPTIONS", t);
-                return ExitCode::from(64);
+                eprintln!("{}: {} is not allowed in NODE_OPTIONS", args[0], t);
+                return ExitCode::from(9);
+            }
+            if let Err(error) = admit_heap_percentage_flag(t) {
+                eprintln!("{error}");
+                return ExitCode::from(9);
+            } else if t.starts_with("--max-old-space-size-percentage=") {
+                j += 1;
+                continue;
             }
 
             if t == "-r" || t == "--require" || t == "--input-type" {
@@ -8649,6 +11475,44 @@ fn real_main() -> ExitCode {
             } else if t.starts_with("--input-type=") {
                 args.insert(insert_at, t.to_string());
                 insert_at += 1;
+            } else if let Some(path) = t.strip_prefix("--experimental-package-map=") {
+
+                let path = path.trim_matches(|ch| ch == '\"' || ch == '\'');
+                std::env::set_var("CRUFT_NODE_EXPERIMENTAL_PACKAGE_MAP", path);
+            } else if t == "--redirect-warnings" {
+                j += 1;
+                let Some(path) = toks.get(j) else {
+                    eprintln!("cruft: {} requires an argument", t);
+                    return ExitCode::from(64);
+                };
+                std::env::set_var("CRUFT_NODE_REDIRECT_WARNINGS", path);
+            } else if let Some(path) = t.strip_prefix("--redirect-warnings=") {
+                std::env::set_var("CRUFT_NODE_REDIRECT_WARNINGS", path);
+            } else if t == "--no-deprecation" {
+                std::env::set_var("CRUFT_NO_DEPRECATION", "1");
+            } else if t == "--throw-deprecation" {
+                std::env::set_var("CRUFT_THROW_DEPRECATION", "1");
+            } else if t == "--trace-deprecation" {
+                std::env::set_var("CRUFT_TRACE_DEPRECATION", "1");
+            } else if let Some(selector) = t.strip_prefix("--disable-warning=") {
+                let mut selectors = std::env::var("CRUFT_DISABLED_WARNINGS").unwrap_or_default();
+                if !selectors.is_empty() {
+                    selectors.push('\u{1f}');
+                }
+                selectors.push_str(selector);
+                std::env::set_var("CRUFT_DISABLED_WARNINGS", selectors);
+            } else if let Some(size) = t.strip_prefix("--max-http-header-size=") {
+                if size.parse::<usize>().is_ok() {
+                    std::env::set_var("CRUFT_HTTP_MAX_HEADER_SIZE", size);
+                }
+            } else if let Some(limit) = t.strip_prefix("--stack-trace-limit=") {
+                if limit.parse::<usize>().is_ok() {
+                    std::env::set_var("CRUFT_NODE_STACK_TRACE_LIMIT", limit);
+                }
+            } else if let Some(size) = t.strip_prefix("--v8-pool-size=") {
+                if size.parse::<usize>().is_ok() {
+                    std::env::set_var("CRUFT_NODE_V8_POOL_SIZE", size);
+                }
             }
 
             j += 1;
@@ -8657,13 +11521,68 @@ fn real_main() -> ExitCode {
 
     let mut require_preloads: Vec<String> = Vec::new();
 
+    let mut require_preload_permission_modes: Vec<bool> = Vec::new();
+
+    let mut esm_loaders: Vec<String> = Vec::new();
+
     let mut env_files: Vec<(String, bool)> = Vec::new();
+    let mut config_files: Vec<String> = Vec::new();
+
+    let mut cli_http_max_header_size: Option<String> = None;
 
     let mut input_type: Option<String> = None;
+    let mut syntax_check = false;
+    let mut eval_source_selected = false;
+    let mut missing_eval_operand: Option<String> = None;
+    let mut check_entry: Option<String> = None;
+
+    for selector in args
+        .iter()
+        .skip(1)
+        .filter_map(|arg| arg.strip_prefix("--disable-warning="))
+    {
+        let mut selectors = std::env::var("CRUFT_DISABLED_WARNINGS").unwrap_or_default();
+        if !selectors
+            .split('\u{1f}')
+            .any(|existing| existing == selector)
+        {
+            if !selectors.is_empty() {
+                selectors.push('\u{1f}');
+            }
+            selectors.push_str(selector);
+            std::env::set_var("CRUFT_DISABLED_WARNINGS", selectors);
+        }
+    }
     {
         let mut i = 1;
         while i < args.len() {
             let a = args[i].as_str();
+
+            if a.is_empty() {
+                args.remove(i);
+                continue;
+            }
+
+            if let Some(canonical) = canonical_long_option_spelling(a) {
+                args[i] = canonical;
+                continue;
+            }
+            if a == "--inspect" || a.starts_with("--inspect=") {
+
+                std::env::set_var("CRUFT_NODE_INSPECTOR", "1");
+                retain_inert_node_exec_argv_flag(a);
+                args.remove(i);
+                continue;
+            }
+            if matches!(
+                a,
+                "--experimental-network-inspection" | "--experimental-storage-inspection"
+            ) {
+
+                retain_inert_node_exec_argv_flag(a);
+                args.remove(i);
+                continue;
+            }
             if a == "--input-type" || a.starts_with("--input-type=") {
                 if let Some(eq) = a.find('=') {
                     input_type = Some(a[eq + 1..].to_string());
@@ -8697,6 +11616,27 @@ fn real_main() -> ExitCode {
                 }
                 continue;
             }
+            if a == "--experimental-config-file"
+                || a.starts_with("--experimental-config-file=")
+                || a == "--config-file"
+                || a.starts_with("--config-file=")
+            {
+                let path = if let Some(eq) = a.find('=') {
+                    let path = a[eq + 1..].to_string();
+                    args.remove(i);
+                    path
+                } else {
+                    if i + 1 >= args.len() {
+                        eprintln!("cruft: {} requires an argument", a);
+                        return ExitCode::from(64);
+                    }
+                    let path = args[i + 1].clone();
+                    args.drain(i..=i + 1);
+                    path
+                };
+                config_files.push(path);
+                continue;
+            }
             if a == "-r" || a == "--require" {
                 if i + 1 >= args.len() {
                     eprintln!("cruft: {} requires an argument", a);
@@ -8705,17 +11645,555 @@ fn real_main() -> ExitCode {
                 let f = args[i + 1].clone();
                 if !require_preloads.contains(&f) {
                     require_preloads.push(f);
+                    require_preload_permission_modes
+                        .push(std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some());
                 }
                 args.drain(i..=i + 1);
                 continue;
             }
+            if a == "--loader"
+                || a == "--experimental-loader"
+                || a.starts_with("--loader=")
+                || a.starts_with("--experimental-loader=")
+            {
+                let loader = if let Some((_, value)) = a.split_once('=') {
+                    if value.is_empty() {
+                        eprintln!("cruft: {} requires an argument", a);
+                        return ExitCode::from(64);
+                    }
+                    let value = value.to_string();
+                    args.remove(i);
+                    value
+                } else {
+                    if i + 1 >= args.len() {
+                        eprintln!("cruft: {} requires an argument", a);
+                        return ExitCode::from(64);
+                    }
+                    let value = args[i + 1].clone();
+                    args.drain(i..=i + 1);
+                    value
+                };
+                esm_loaders.push(loader);
+                continue;
+            }
             if a == "--pending-deprecation" {
                 std::env::set_var("NODE_PENDING_DEPRECATION", "1");
+
+                std::env::set_var("CRUFT_NODE_PENDING_DEPRECATION", "1");
                 args.remove(i);
+                continue;
+            }
+
+            if a == "--trace-events-enabled" {
+                std::env::set_var("CRUFT_NODE_TRACE_EVENTS_ENABLED", "1");
+                retain_inert_node_exec_argv_flag(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--trace-event-categories" || a.starts_with("--trace-event-categories=") {
+                let categories = if let Some((_, value)) = a.split_once('=') {
+                    let value = value.to_string();
+                    args.remove(i);
+                    value
+                } else {
+                    if i + 1 >= args.len() {
+                        eprintln!("cruft: {} requires an argument", a);
+                        return ExitCode::from(64);
+                    }
+                    let value = args[i + 1].clone();
+                    args.drain(i..=i + 1);
+                    value
+                };
+                std::env::set_var("CRUFT_NODE_TRACE_EVENT_CATEGORIES", &categories);
+                retain_inert_node_exec_argv_flag(&format!("--trace-event-categories={categories}"));
+                continue;
+            }
+            if a == "--trace-event-file-pattern" || a.starts_with("--trace-event-file-pattern=") {
+                let pattern = if let Some((_, value)) = a.split_once('=') {
+                    if value.is_empty() {
+                        eprintln!("cruft: --trace-event-file-pattern requires an argument");
+                        return ExitCode::from(64);
+                    }
+                    let value = value.to_string();
+                    args.remove(i);
+                    value
+                } else {
+                    if i + 1 >= args.len() {
+                        eprintln!("cruft: --trace-event-file-pattern requires an argument");
+                        return ExitCode::from(64);
+                    }
+                    let value = args[i + 1].clone();
+                    args.drain(i..=i + 1);
+                    value
+                };
+                std::env::set_var("CRUFT_NODE_TRACE_EVENT_FILE_PATTERN", &pattern);
+                retain_inert_node_exec_argv_flag(&format!("--trace-event-file-pattern={pattern}"));
+                continue;
+            }
+            if a == "--redirect-warnings" || a.starts_with("--redirect-warnings=") {
+                let path = if let Some(eq) = a.find('=') {
+                    let path = a[eq + 1..].to_string();
+                    args.remove(i);
+                    path
+                } else {
+                    if i + 1 >= args.len() {
+                        eprintln!("cruft: {} requires an argument", a);
+                        return ExitCode::from(64);
+                    }
+                    let path = args[i + 1].clone();
+                    args.drain(i..=i + 1);
+                    path
+                };
+                std::env::set_var("CRUFT_NODE_REDIRECT_WARNINGS", path);
+                continue;
+            }
+            if let Some(title) = a.strip_prefix("--title=") {
+
+                std::env::set_var("CRUFT_NODE_PROCESS_TITLE", title);
+                args.remove(i);
+                continue;
+            }
+            if a == "--permission" {
+
+                reset_startup_permission_policy();
+                std::env::set_var("CRUFT_NODE_PERMISSION_MODE", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--permission-audit" {
+
+                reset_startup_permission_policy();
+                std::env::set_var("CRUFT_NODE_PERMISSION_MODE", "1");
+                std::env::set_var("CRUFT_NODE_PERMISSION_AUDIT", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--allow-worker" {
+                let permission_enabled = args.iter().any(|flag| flag == "--permission")
+                    || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+                if !permission_enabled {
+                    eprintln!("{}: --permission is required", args[0]);
+                    return ExitCode::from(1);
+                }
+                std::env::set_var("CRUFT_NODE_ALLOW_WORKER", "1");
+                emit_permission_escalation_warning(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--allow-child-process" {
+                let permission_enabled = args.iter().any(|flag| flag == "--permission")
+                    || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+                if !permission_enabled {
+                    eprintln!("{}: --permission is required", args[0]);
+                    return ExitCode::from(1);
+                }
+                std::env::set_var("CRUFT_NODE_ALLOW_CHILD_PROCESS", "1");
+                emit_permission_escalation_warning(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--allow-addons" {
+                let permission_enabled = args.iter().any(|flag| flag == "--permission")
+                    || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+                if !permission_enabled {
+                    eprintln!("{}: --permission is required", args[0]);
+                    return ExitCode::from(1);
+                }
+                std::env::set_var("CRUFT_NODE_ALLOW_ADDONS", "1");
+                emit_permission_escalation_warning(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--allow-inspector" {
+                let permission_enabled = args.iter().any(|flag| flag == "--permission")
+                    || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+                if !permission_enabled {
+                    eprintln!("{}: --permission is required", args[0]);
+                    return ExitCode::from(1);
+                }
+
+                std::env::set_var("CRUFT_NODE_ALLOW_INSPECTOR", "1");
+                emit_permission_escalation_warning(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--allow-wasi" {
+                let permission_enabled = args.iter().any(|flag| flag == "--permission")
+                    || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+                if !permission_enabled {
+                    eprintln!("{}: --permission is required", args[0]);
+                    return ExitCode::from(1);
+                }
+                std::env::set_var("CRUFT_NODE_ALLOW_WASI", "1");
+                emit_permission_escalation_warning(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--allow-openssl-store" {
+                let permission_enabled = args.iter().any(|flag| flag == "--permission")
+                    || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+                if !permission_enabled {
+                    eprintln!("{}: --permission is required", args[0]);
+                    return ExitCode::from(1);
+                }
+                emit_permission_escalation_warning(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--allow-net" {
+                let permission_enabled = args.iter().any(|flag| flag == "--permission")
+                    || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+                if !permission_enabled {
+                    eprintln!("{}: --permission is required", args[0]);
+                    return ExitCode::from(1);
+                }
+                std::env::set_var("CRUFT_NODE_ALLOW_NET", "1");
+                emit_permission_escalation_warning(a);
+                args.remove(i);
+                continue;
+            }
+            if a.starts_with("--allow-fs-read=")
+                || a.starts_with("--allow-fs-write=")
+                || a == "--allow-fs-read"
+                || a == "--allow-fs-write"
+            {
+                let permission_enabled = args.iter().any(|flag| flag == "--permission")
+                    || std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_some();
+                if !permission_enabled {
+                    eprintln!("{}: --permission is required", args[0]);
+                    return ExitCode::from(1);
+                }
+                let (name, path, consumed) = if let Some(path) = a.strip_prefix("--allow-fs-write=")
+                {
+                    ("CRUFT_NODE_ALLOW_FS_WRITE", path.to_string(), 1)
+                } else if let Some(path) = a.strip_prefix("--allow-fs-read=") {
+                    ("CRUFT_NODE_ALLOW_FS_READ", path.to_string(), 1)
+                } else {
+                    let Some(path) = args.get(i + 1) else {
+                        eprintln!("cruft: {} requires an argument", a);
+                        return ExitCode::from(64);
+                    };
+                    (
+                        if a == "--allow-fs-write" {
+                            "CRUFT_NODE_ALLOW_FS_WRITE"
+                        } else {
+                            "CRUFT_NODE_ALLOW_FS_READ"
+                        },
+                        path.clone(),
+                        2,
+                    )
+                };
+                {
+                    let mut grants = std::env::var(name).unwrap_or_default();
+                    if !grants.is_empty() {
+                        grants.push(':');
+                    }
+                    grants.push_str(&path);
+                    std::env::set_var(name, grants);
+                }
+                if name == "CRUFT_NODE_ALLOW_FS_WRITE" && path.contains(',') {
+                    eprintln!(
+                        "Warning: The --allow-fs-write CLI flag has changed. Passing a comma-separated list of paths is no longer valid. Documentation can be found at https://nodejs.org/api/permissions.html#file-system-permissions"
+                    );
+                }
+                args.drain(i..i + consumed);
                 continue;
             }
             if a == "--no-warnings" {
                 std::env::set_var("CRUFT_NO_WARNINGS", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--experimental-package-map" || a.starts_with("--experimental-package-map=") {
+                let (path, consumed) =
+                    if let Some(path) = a.strip_prefix("--experimental-package-map=") {
+                        (path.to_string(), 1)
+                    } else {
+                        let Some(path) = args.get(i + 1) else {
+                            eprintln!("cruft: --experimental-package-map requires an argument");
+                            return ExitCode::from(9);
+                        };
+                        (path.clone(), 2)
+                    };
+                std::env::set_var("CRUFT_NODE_EXPERIMENTAL_PACKAGE_MAP", path);
+                args.drain(i..i + consumed);
+                continue;
+            }
+            if a == "--throw-deprecation" || a == "--trace-deprecation" {
+
+                retain_inert_node_exec_argv_flag(a);
+                std::env::set_var(
+                    if a == "--throw-deprecation" {
+                        "CRUFT_THROW_DEPRECATION"
+                    } else {
+                        "CRUFT_TRACE_DEPRECATION"
+                    },
+                    "1",
+                );
+                args.remove(i);
+                continue;
+            }
+            if a == "--no-deprecation" {
+
+                retain_inert_node_exec_argv_flag(a);
+                std::env::set_var("CRUFT_NO_DEPRECATION", "1");
+                args.remove(i);
+                continue;
+            }
+            if let Some(selector) = a.strip_prefix("--disable-warning=") {
+                let mut selectors = std::env::var("CRUFT_DISABLED_WARNINGS").unwrap_or_default();
+                if !selectors.is_empty() {
+                    selectors.push('\u{1f}');
+                }
+                selectors.push_str(selector);
+                std::env::set_var("CRUFT_DISABLED_WARNINGS", selectors);
+                args.remove(i);
+                continue;
+            }
+            if a == "--enable-fips" || a == "--force-fips" {
+                eprintln!("OpenSSL error when trying to enable FIPS: FIPS mode not supported");
+                return ExitCode::from(1);
+            }
+            if a == "--warnings" {
+
+                std::env::remove_var("CRUFT_NO_WARNINGS");
+                args.remove(i);
+                continue;
+            }
+            if a == "--enable-source-maps" {
+                std::env::set_var("CRUFT_ENABLE_SOURCE_MAPS", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--expose-gc" || a == "--expose_gc" {
+                std::env::set_var("CRUFT_NODE_EXPOSE_GC", "1");
+                std::env::set_var("CRUFT_NODE_EXPOSE_GC_FLAG", a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--expose_externalize_string" {
+                std::env::set_var("CRUFT_NODE_EXPOSE_EXTERNALIZE_STRING", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--noconcurrent_recompilation" {
+                std::env::set_var("CRUFT_NODE_NO_CONCURRENT_RECOMPILATION", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--predictable-gc-schedule" {
+
+                retain_inert_node_exec_argv_flag(a);
+                if std::env::var_os("CRUFT_GC_HEADROOM").is_none() {
+                    std::env::set_var("CRUFT_GC_HEADROOM", "5");
+                }
+                args.remove(i);
+                continue;
+            }
+            if a == "--zero-fill-buffers" {
+                std::env::set_var("CRUFT_NODE_ZERO_FILL_BUFFERS", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--experimental-quic" {
+
+                std::env::set_var("CRUFT_NODE_EXPERIMENTAL_QUIC", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--experimental-eventsource" {
+                std::env::set_var("CRUFT_NODE_EXPERIMENTAL_EVENTSOURCE", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--experimental-websocket" {
+
+                std::env::remove_var("CRUFT_NODE_NO_EXPERIMENTAL_WEBSOCKET");
+                retain_inert_node_exec_argv_flag(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--no-experimental-websocket" {
+                std::env::set_var("CRUFT_NODE_NO_EXPERIMENTAL_WEBSOCKET", "1");
+                retain_inert_node_exec_argv_flag(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--experimental-require-module" {
+
+                std::env::remove_var("CRUFT_NODE_NO_EXPERIMENTAL_REQUIRE_MODULE");
+                retain_inert_node_exec_argv_flag(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--no-experimental-require-module" {
+
+                std::env::set_var("CRUFT_NODE_NO_EXPERIMENTAL_REQUIRE_MODULE", "1");
+                retain_inert_node_exec_argv_flag(a);
+                args.remove(i);
+                continue;
+            }
+
+            if let Some(source) = a.strip_prefix("--vfs-load=") {
+                let source = source.to_string();
+                cruft::vfs::admit_experimental_vfs();
+                cruft::vfs::set_vfs_load(&source);
+                args[i] = format!(
+                    "--eval=globalThis.__cruft_vfs_require = require; require('node:vfs').__cruftRunVfsLoad({})",
+                    cruft::vfs::js_string_literal(&source)
+                );
+                continue;
+            }
+            if a == "--experimental-vfs" {
+                cruft::vfs::admit_experimental_vfs();
+                args.remove(i);
+                continue;
+            }
+
+            if a == "--experimental-dtls" {
+                cruft::dtls::admit_experimental_dtls();
+                args.remove(i);
+                continue;
+            }
+            if a == "--no-experimental-dtls" {
+                cruft::dtls::refuse_experimental_dtls();
+                args.remove(i);
+                continue;
+            }
+            if a == "--no-experimental-vfs" {
+                cruft::vfs::refuse_experimental_vfs();
+                args.remove(i);
+                continue;
+            }
+            if a == "--experimental-stream-iter" {
+                std::env::set_var("CRUFT_NODE_EXPERIMENTAL_STREAM_ITER", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--js-source-phase-imports" {
+                std::env::set_var("CRUFT_NODE_JS_SOURCE_PHASE_IMPORTS", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--experimental-vm-modules" {
+
+                std::env::set_var("CRUFT_NODE_EXPERIMENTAL_VM_MODULES", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--experimental-shadow-realm" {
+
+                std::env::set_var("CRUFT_NODE_EXPERIMENTAL_SHADOW_REALM", "1");
+                args.remove(i);
+                continue;
+            }
+            if a == "--harmony-import-attributes" {
+
+                retain_inert_node_exec_argv_flag(a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--harmony-struct" {
+                std::env::set_var("CRUFT_NODE_HARMONY_STRUCT", "1");
+                args.remove(i);
+                continue;
+            }
+            if let Some(version) = a.strip_prefix("--tls-max-v") {
+                let version = match version {
+                    "1.2" => "TLSv1.2",
+                    "1.3" => "TLSv1.3",
+
+                    _ => {
+                        eprintln!("cruft: bad option: {a}");
+                        return ExitCode::from(9);
+                    }
+                };
+                std::env::set_var("CRUFT_TLS_MAX_VERSION", version);
+                args.remove(i);
+                continue;
+            }
+            if let Some(list) = a.strip_prefix("--tls-cipher-list=") {
+
+                std::env::set_var("CRUFT_TLS_CIPHER_LIST", list);
+                args.remove(i);
+                continue;
+            }
+            if let Some(path) = a.strip_prefix("--tls-keylog=") {
+
+                std::env::set_var("CRUFT_TLS_KEYLOG", path);
+                args.remove(i);
+                continue;
+            }
+            if let Some(version) = a.strip_prefix("--tls-min-v") {
+                let version = match version {
+                    "1.0" => "TLSv1",
+                    "1.1" => "TLSv1.1",
+                    "1.2" => "TLSv1.2",
+                    "1.3" => "TLSv1.3",
+
+                    _ => {
+                        eprintln!("cruft: bad option: {a}");
+                        return ExitCode::from(9);
+                    }
+                };
+
+                if std::env::var_os("CRUFT_TLS_MIN_VERSION").is_none() {
+                    std::env::set_var("CRUFT_TLS_MIN_VERSION", version);
+                }
+                let flags = std::env::var("CRUFT_TLS_MIN_VERSION_FLAGS").unwrap_or_default();
+                if !flags.split(',').any(|flag| flag == a) {
+                    let next = if flags.is_empty() {
+                        a.to_string()
+                    } else {
+                        format!("{flags},{a}")
+                    };
+                    std::env::set_var("CRUFT_TLS_MIN_VERSION_FLAGS", next);
+                }
+                args.remove(i);
+                continue;
+            }
+            if a == "--async-context-frame" || a == "--no-async-context-frame" {
+                std::env::set_var("CRUFT_NODE_ASYNC_CONTEXT_FRAME_FLAG", a);
+                args.remove(i);
+                continue;
+            }
+            if a == "--no-network-family-autoselection" {
+                std::env::set_var("CRUFT_NETWORK_FAMILY_AUTOSELECT", "0");
+                args.remove(i);
+                continue;
+            }
+            if let Some(timeout) = a.strip_prefix("--network-family-autoselection-attempt-timeout=")
+            {
+                let Ok(timeout) = timeout.parse::<u64>() else {
+                    eprintln!(
+                        "cruft: invalid --network-family-autoselection-attempt-timeout value: {}",
+                        timeout
+                    );
+                    return ExitCode::from(64);
+                };
+                std::env::set_var(
+                    "CRUFT_NETWORK_FAMILY_AUTOSELECT_ATTEMPT_TIMEOUT",
+                    timeout.to_string(),
+                );
+                args.remove(i);
+                continue;
+            }
+            if let Some(size) = a.strip_prefix("--max-http-header-size=") {
+                let Ok(size) = size.parse::<usize>() else {
+                    eprintln!("cruft: invalid --max-http-header-size value: {}", size);
+                    return ExitCode::from(9);
+                };
+                std::env::set_var("CRUFT_HTTP_MAX_HEADER_SIZE", size.to_string());
+                cli_http_max_header_size = Some(size.to_string());
+                args.remove(i);
+                continue;
+            }
+            if let Some(limit) = a.strip_prefix("--stack-trace-limit=") {
+                let Ok(limit) = limit.parse::<usize>() else {
+                    eprintln!("cruft: invalid --stack-trace-limit value: {}", limit);
+                    return ExitCode::from(9);
+                };
+                std::env::set_var("CRUFT_NODE_STACK_TRACE_LIMIT", limit.to_string());
                 args.remove(i);
                 continue;
             }
@@ -8724,33 +12202,189 @@ fn real_main() -> ExitCode {
                     "strict" | "throw" => std::env::remove_var("CRUFT_UNHANDLED_REJECTION"),
                     "warn" => std::env::set_var("CRUFT_UNHANDLED_REJECTION", "warn"),
                     "none" | "silent" => std::env::set_var("CRUFT_UNHANDLED_REJECTION", "none"),
+
+                    "controlled" => std::env::set_var("CRUFT_UNHANDLED_REJECTION", "controlled"),
                     _ => {
-                        eprintln!("cruft: invalid --unhandled-rejections value: {}", policy);
+                        eprintln!(
+                            "cruft: invalid value for --unhandled-rejections: {}",
+                            policy
+                        );
                         return ExitCode::from(64);
                     }
                 }
+
+                std::env::set_var("CRUFT_NODE_UNHANDLED_REJECTIONS_FLAG", a);
                 args.remove(i);
                 continue;
             }
-            if a.starts_with("--stack_size=") || a.starts_with("--stack-size=") {
+            if let Some(size) = a
+                .strip_prefix("--stack_size=")
+                .or_else(|| a.strip_prefix("--stack-size="))
+            {
+                let Ok(size_kib) = size.parse::<usize>() else {
+                    eprintln!("cruft: invalid --stack_size value: {}", size);
+                    return ExitCode::from(9);
+                };
+                if size_kib == 0 {
+                    eprintln!("cruft: --stack_size must be greater than zero");
+                    return ExitCode::from(9);
+                }
                 std::env::set_var("CRUFT_NODE_STACK_SIZE_FLAG", "1");
+                std::env::set_var("CRUFT_NODE_STACK_SIZE_KB", size_kib.to_string());
+                args.remove(i);
+                continue;
+            }
+            match admit_heap_percentage_flag(a) {
+                Ok(true) => {
+                    args.remove(i);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::from(9);
+                }
+            }
+            if a.starts_with("--max-old-space-size=")
+                || a.starts_with("--gc-interval=")
+                || matches!(
+                    a,
+                    "--no-concurrent-array-buffer-sweeping"
+                        | "--debug-arraybuffer-allocations"
+                        | "--stress-compaction"
+                        | "--no-node-snapshot"
+                        | "--abort-on-uncaught-exception"
+                        | "--frozen-intrinsics"
+                        | "--jitless"
+                        | "--enable-sharedarraybuffer-per-context"
+                        | "--preserve-symlinks"
+                        | "--insecure-http-parser"
+                )
+            {
+
+                retain_inert_node_exec_argv_flag(a);
+                if a == "--enable-sharedarraybuffer-per-context" {
+
+                    std::env::set_var("CRUFT_NODE_SAB_PER_CONTEXT", "1");
+                }
                 args.remove(i);
                 continue;
             }
             if a.starts_with('-') && a.len() > 1 && a != "--" {
+                if a == "--no-max-http-header-size" {
+
+                    eprintln!(
+                        "{} is an invalid negation because it is not a boolean option",
+                        a
+                    );
+                    return ExitCode::from(9);
+                }
+                if a == "--pending-deprecation" {
+                    std::env::set_var("CRUFT_NODE_PENDING_DEPRECATION", "1");
+                    args.remove(i);
+                    continue;
+                }
+                if a == "--no-warnings" {
+                    std::env::set_var("CRUFT_NODE_NO_WARNINGS", "1");
+                    args.remove(i);
+                    continue;
+                }
+                if a == "--trace-sync-io" {
+                    std::env::set_var("CRUFT_NODE_TRACE_SYNC_IO", "1");
+                    args.remove(i);
+                    continue;
+                }
+                if a == "--trace-exit" {
+                    std::env::set_var("CRUFT_NODE_TRACE_EXIT", "1");
+                    args.remove(i);
+                    continue;
+                }
+                if a == "--no-trace-exit" {
+                    std::env::remove_var("CRUFT_NODE_TRACE_EXIT");
+                    args.remove(i);
+                    continue;
+                }
+                if a == "--no-trace-sync-io" {
+                    std::env::remove_var("CRUFT_NODE_TRACE_SYNC_IO");
+                    args.remove(i);
+                    continue;
+                }
+                if a == "--expose-internals" {
+                    std::env::set_var("CRUFT_NODE_EXPOSE_INTERNALS", "1");
+                    args.remove(i);
+                    continue;
+                }
+                if a == "--allow-natives-syntax" {
+
+                    std::env::set_var("CRUFT_NODE_ALLOW_NATIVES_SYNTAX", "1");
+                    args.remove(i);
+                    continue;
+                }
+                if a == "--disallow-code-generation-from-strings" {
+                    std::env::set_var("CRUFT_NODE_DISALLOW_CODE_GENERATION_FROM_STRINGS", "1");
+                    args.remove(i);
+                    continue;
+                }
                 if a == "-c" || a == "--check" {
 
+                    syntax_check = true;
                     i += 1;
                     continue;
                 }
-                if VALUE_FLAGS.contains(&a) {
-                    break;
+                if is_value_flag(a) {
+
+                    if a.starts_with("--eval=") {
+                        eval_source_selected = true;
+                        i += 1;
+                        continue;
+                    }
+                    let operand = args.get(i + 1);
+                    let has_operand = operand.is_some_and(|value| !value.starts_with('-'));
+                    if matches!(a, "-e" | "--eval") {
+                        eval_source_selected = true;
+                        if !has_operand {
+                            missing_eval_operand = Some(a.to_owned());
+                            break;
+                        }
+                    } else if !has_operand {
+
+                        i += 1;
+                        continue;
+                    } else {
+                        eval_source_selected = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if syntax_check && !recognized_bool_flag(a) {
+                    eprintln!("{}: bad option: {}", args[0], a);
+                    return ExitCode::from(9);
                 }
                 i += 1;
                 continue;
             }
+            if syntax_check {
+                check_entry = if a == "--" {
+                    args.get(i + 1).cloned()
+                } else {
+                    Some(a.to_owned())
+                };
+            }
             break;
         }
+    }
+
+    if let Some(flag) = &missing_eval_operand {
+        eprintln!("{}: {} requires an argument", args[0], flag);
+    }
+    if syntax_check && eval_source_selected {
+        eprintln!(
+            "{}: either --check or --eval can be used, not both",
+            args[0]
+        );
+    }
+    if missing_eval_operand.is_some() || (syntax_check && eval_source_selected) {
+        return ExitCode::from(9);
     }
 
     let input_forces_module = match input_type.as_deref() {
@@ -8767,27 +12401,34 @@ fn real_main() -> ExitCode {
         }
     };
 
+    if !env_files.is_empty() {
+        let retained = env_files
+            .iter()
+            .map(|(path, if_exists)| {
+                format!(
+                    "{}={path}",
+                    if *if_exists { "if-exists" } else { "required" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\u{001f}");
+        std::env::set_var("CRUFT_NODE_ENV_FILES", retained);
+    }
+    if !require_preloads.is_empty() {
+
+        std::env::set_var(
+            "CRUFT_NODE_REQUIRE_PRELOADS",
+            require_preloads.join("\u{001f}"),
+        );
+    }
+    let ambient_env_keys: HashSet<std::ffi::OsString> =
+        std::env::vars_os().map(|(key, _)| key).collect();
     for (path, if_exists) in &env_files {
         match std::fs::read_to_string(path) {
             Ok(body) => {
-                for line in body.lines() {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
-                    }
-                    let line = line.strip_prefix("export ").unwrap_or(line);
-                    if let Some((k, v)) = line.split_once('=') {
-                        let k = k.trim();
-                        let mut v = v.trim();
-                        if v.len() >= 2
-                            && ((v.starts_with('"') && v.ends_with('"'))
-                                || (v.starts_with('\'') && v.ends_with('\'')))
-                        {
-                            v = &v[1..v.len() - 1];
-                        }
-                        if !k.is_empty() && std::env::var_os(k).is_none() {
-                            std::env::set_var(k, v);
-                        }
+                for (key, value) in cruft::process::parse_dotenv(&body) {
+                    if !ambient_env_keys.contains(std::ffi::OsStr::new(&key)) {
+                        std::env::set_var(key, value);
                     }
                 }
             }
@@ -8796,14 +12437,185 @@ fn real_main() -> ExitCode {
             }
             Err(_) => {
                 eprintln!("cruft: {}: not found", path);
-                return ExitCode::from(66);
+                return ExitCode::from(9);
             }
         }
     }
 
+    if let Ok(options) = std::env::var("NODE_OPTIONS") {
+        if let Err(error) = harvest_env_file_node_options_facts(&options) {
+            eprintln!("{}: {}", args[0], error);
+            return ExitCode::from(1);
+        }
+    }
+    for path in &config_files {
+        if let Err(error) = apply_experimental_config_file(path) {
+            eprintln!("cruft: {error}");
+            return ExitCode::from(9);
+        }
+    }
+    if let Some(size) = cli_http_max_header_size {
+        std::env::set_var("CRUFT_HTTP_MAX_HEADER_SIZE", size);
+    }
+
+    if let Err(error) = validate_ambient_openssl_config() {
+        eprintln!("cruft: {error}");
+        return ExitCode::from(1);
+    }
+
+    if let Some(path) = leading_openssl_config_flag(&args) {
+        eprintln!(
+            "cruft: OpenSSL provider configuration `{path}` cannot initialize the configured cryptographic backend"
+        );
+        return ExitCode::from(134);
+    }
+
+    let mut disable_proto_index = 1;
+    while disable_proto_index < args.len() {
+        let Some(mode) = args[disable_proto_index].strip_prefix("--disable-proto=") else {
+            disable_proto_index += 1;
+            continue;
+        };
+        if !matches!(mode, "delete" | "throw") {
+            eprintln!("cruft: --disable-proto must be 'delete' or 'throw'");
+            return ExitCode::from(64);
+        }
+        std::env::set_var("CRUFT_DISABLE_PROTO_MODE", mode);
+        args.remove(disable_proto_index);
+    }
+
+    let mut cli_dns_result_order = None;
+    let mut dns_flag_index = 1;
+    while dns_flag_index < args.len() {
+        let Some(value) = args[dns_flag_index].strip_prefix("--dns-result-order=") else {
+            dns_flag_index += 1;
+            continue;
+        };
+        match cruft::dns::set_default_result_order_from_cli(value) {
+            Ok(()) => {
+                cli_dns_result_order = Some(value.to_string());
+                std::env::set_var("CRUFT_DNS_RESULT_ORDER", value);
+                args.remove(dns_flag_index);
+            }
+            Err(message) => {
+                eprintln!("cruft: --dns-result-order {message}");
+                return ExitCode::from(64);
+            }
+        }
+    }
+
+    let mut v8_pool_size_index = 1;
+    while v8_pool_size_index < args.len() {
+        let Some(value) = args[v8_pool_size_index].strip_prefix("--v8-pool-size=") else {
+            v8_pool_size_index += 1;
+            continue;
+        };
+        match value.parse::<usize>() {
+            Ok(_) => {
+                std::env::set_var("CRUFT_NODE_V8_POOL_SIZE", value);
+                retain_inert_node_exec_argv_flag(&args[v8_pool_size_index]);
+                args.remove(v8_pool_size_index);
+            }
+            Err(_) => {
+                eprintln!("cruft: bad option: --v8-pool-size={value}");
+                return ExitCode::from(9);
+            }
+        }
+    }
+
+    let mut external_memory_size_index = 1;
+    while external_memory_size_index < args.len() {
+        let arg = &args[external_memory_size_index];
+        match admit_external_memory_reasonable_size(arg) {
+            Ok(Some(size)) => {
+                std::env::set_var(
+                    "CRUFT_NODE_EXTERNAL_MEMORY_MAX_REASONABLE_SIZE",
+                    size.to_string(),
+                );
+                retain_inert_node_exec_argv_flag(arg);
+                args.remove(external_memory_size_index);
+            }
+            Ok(None) => external_memory_size_index += 1,
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(9);
+            }
+        }
+    }
+
+    let mut largepages_index = 1;
+    while largepages_index < args.len() {
+        let Some(value) = args[largepages_index].strip_prefix("--use-largepages=") else {
+            largepages_index += 1;
+            continue;
+        };
+        match value {
+            "on" => {
+                retain_inert_node_exec_argv_flag(&args[largepages_index]);
+                args.remove(largepages_index);
+                eprintln!("--use-largepages is no longer supported");
+            }
+            "off" | "silent" => {
+                retain_inert_node_exec_argv_flag(&args[largepages_index]);
+                args.remove(largepages_index);
+            }
+            _ => {
+                eprintln!("cruft: invalid value for --use-largepages");
+                return ExitCode::from(9);
+            }
+        }
+    }
+
+    let mut secure_heap_index = 1;
+    while secure_heap_index < args.len() {
+        let arg = &args[secure_heap_index];
+        if !arg.starts_with("--secure-heap=") && !arg.starts_with("--secure-heap-min=") {
+            secure_heap_index += 1;
+            continue;
+        }
+        args.remove(secure_heap_index);
+    }
+
+    let mut webstorage_index = 1;
+    while webstorage_index < args.len() {
+        let arg = args[webstorage_index].as_str();
+        if arg == "--" || arg == "-" || is_value_flag(arg) || !arg.starts_with('-') {
+            break;
+        }
+        if arg == "--no-webstorage" {
+            std::env::set_var("CRUFT_NODE_NO_WEBSTORAGE", "1");
+            args.remove(webstorage_index);
+            continue;
+        }
+        if arg == "--localstorage-file" {
+            let Some(path) = args.get(webstorage_index + 1).cloned() else {
+                eprintln!("cruft: --localstorage-file requires an argument");
+                return ExitCode::from(9);
+            };
+            std::env::set_var("CRUFT_NODE_LOCALSTORAGE_FILE", path);
+            args.drain(webstorage_index..=webstorage_index + 1);
+            continue;
+        }
+        if let Some(path) = arg.strip_prefix("--localstorage-file=") {
+            std::env::set_var("CRUFT_NODE_LOCALSTORAGE_FILE", path);
+            args.remove(webstorage_index);
+            continue;
+        }
+        webstorage_index += 1;
+    }
+
+    if let Some(signal) = leading_watch_kill_signal(&args) {
+        if !is_known_watch_kill_signal(signal) {
+            eprintln!("TypeError [ERR_UNKNOWN_SIGNAL]: Unknown signal: {signal}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(rewritten) = admit_watch_mode(&args) {
+        args = rewritten;
+    }
     if let Some(bad) = first_unknown_flag(&args) {
         eprintln!("cruft: bad option: {}", bad);
-        return ExitCode::from(64);
+        return ExitCode::from(9);
     }
 
     let mut opts_end = leading_options_end(&args);
@@ -8838,6 +12650,10 @@ fn real_main() -> ExitCode {
         print_version();
         return ExitCode::SUCCESS;
     }
+    if args[1..opts_end].iter().any(|a| a == "--v8-options") {
+        print_v8_options(&mut std::io::stdout());
+        return ExitCode::SUCCESS;
+    }
     let entry_idx = opts_end;
 
     use std::io::IsTerminal;
@@ -8848,6 +12664,11 @@ fn real_main() -> ExitCode {
         .any(|a| a == "-i" || a == "--interactive")
         || (args.len() < 2 && is_tty);
     if repl_mode {
+
+        if input_type.is_some() {
+            eprintln!("Cannot specify --input-type for REPL");
+            return ExitCode::from(9);
+        }
         return run_repl(cap_mode, allow_net_loopback, &args, is_tty);
     }
 
@@ -8897,16 +12718,10 @@ fn real_main() -> ExitCode {
         }
     }
 
-    if let Some(i) = args[..value_scan_end]
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, a)| matches!(a.as_str(), "-c" | "--check"))
-        .map(|(i, _)| i)
-    {
+    if syntax_check {
 
         use std::io::IsTerminal;
-        let stdin_check = match args.get(i + 1) {
+        let stdin_check = match check_entry.as_deref() {
             Some(f) if f == "-" => true,
             None if !std::io::stdin().is_terminal() => true,
             None => {
@@ -8918,7 +12733,20 @@ fn real_main() -> ExitCode {
         let file = if stdin_check {
             "[stdin]".to_string()
         } else {
-            args[i + 1].clone()
+            check_entry.expect("file selected for syntax check")
+        };
+
+        let source_file = if stdin_check {
+            file.clone()
+        } else if std::path::Path::new(&file).is_file() {
+            file.clone()
+        } else {
+            let candidate = format!("{file}.js");
+            if std::path::Path::new(&candidate).is_file() {
+                candidate
+            } else {
+                file.clone()
+            }
         };
         let raw = if stdin_check {
             use std::io::Read;
@@ -8929,7 +12757,7 @@ fn real_main() -> ExitCode {
             }
             s
         } else {
-            match std::fs::read_to_string(&file) {
+            match std::fs::read_to_string(&source_file) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("cruft: cannot read {}: {}", file, e);
@@ -8937,11 +12765,14 @@ fn real_main() -> ExitCode {
                 }
             }
         };
-        if file.ends_with(".fts") {
-            return run_fts_t0_entry(&file, &raw, true);
+        if source_file.ends_with(".fts") {
+            return run_fts_t0_entry(&source_file, &raw, true);
         }
-        let src = if file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
-            match ts_resolve::transform::ts_source_to_js_for_path(&file, &raw) {
+        let src = if source_file.ends_with(".ts")
+            || source_file.ends_with(".mts")
+            || source_file.ends_with(".cts")
+        {
+            match ts_resolve::transform::ts_source_to_js_for_path(&source_file, &raw) {
                 Ok((s, _)) => s,
                 Err(e) => {
                     eprintln!("cruft: ts strip error in {}: {}", file, e);
@@ -8951,13 +12782,13 @@ fn real_main() -> ExitCode {
         } else {
             raw
         };
-        let url = format!("file://{}", file);
+        let url = format!("file://{}", source_file);
 
         let is_module = if stdin_check {
             input_forces_module.unwrap_or(false)
         } else {
-            file.ends_with(".mjs")
-                || file.ends_with(".mts")
+            source_file.ends_with(".mjs")
+                || source_file.ends_with(".mts")
                 || matches!(
                     rusty_js_runtime::detect_module_kind(&url),
                     rusty_js_runtime::ModuleKind::ESM
@@ -8971,8 +12802,14 @@ fn real_main() -> ExitCode {
         return match parsed {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("cruft: syntax error in {}: {:?}", file, e);
-                ExitCode::from(65)
+
+                let message = if e.message.contains("after declaration") {
+                    "Unexpected identifier"
+                } else {
+                    e.message.as_str()
+                };
+                eprintln!("{file}\nSyntaxError: {message}");
+                ExitCode::from(1)
             }
         };
     }
@@ -8981,18 +12818,53 @@ fn real_main() -> ExitCode {
         .iter()
         .enumerate()
         .skip(1)
-        .find(|(_, a)| matches!(a.as_str(), "-e" | "--eval" | "-p" | "--print"))
+        .find(|(_, a)| {
+            matches!(a.as_str(), "-e" | "--eval" | "-p" | "--print") || a.starts_with("--eval=")
+        })
         .map(|(i, _)| i);
 
-    let (source, entry_url, goal_is_module) = if let Some(i) = eval_flag_pos {
+    let (source, entry_url, goal_is_module, direct_cjs_entry) = if restored_runtime
+        && (restored_snapshot_dispatched_main || entry_idx >= args.len())
+        && eval_flag_pos.is_none()
+        && !stdin_script
+    {
+
+        (
+            String::new(),
+            "[startup-snapshot-restored]".to_owned(),
+            false,
+            false,
+        )
+    } else if let Some(i) = eval_flag_pos {
         let print_value = matches!(args[i].as_str(), "-p" | "--print");
-        let mut code = match args.get(i + 1) {
-            Some(c) => c.clone(),
+
+        if print_value && input_forces_module.unwrap_or(false) {
+            eprintln!("{}: --print cannot be used with ESM input", args[0]);
+            return ExitCode::from(9);
+        }
+
+        let (code_index, inline_code) = if print_value {
+            match args.get(i + 1) {
+                Some(flag) if matches!(flag.as_str(), "-e" | "--eval") => (i + 2, None),
+                Some(flag) if flag.starts_with("--eval=") => {
+                    (i + 1, flag.strip_prefix("--eval=").map(str::to_owned))
+                }
+                _ => (i + 1, None),
+            }
+        } else if let Some(code) = args[i].strip_prefix("--eval=") {
+            (i, Some(code.to_owned()))
+        } else {
+            (i + 1, None)
+        };
+        let mut code = match inline_code.or_else(|| args.get(code_index).cloned()) {
+            Some(c) => c,
             None => {
-                eprintln!("cruft: {} requires an argument", args[i]);
-                return ExitCode::from(64);
+                let flag = args.get(code_index - 1).unwrap_or(&args[i]);
+                eprintln!("{}: {} requires an argument", args[0], flag);
+                return ExitCode::from(9);
             }
         };
+        let eval_user_source = code.clone();
 
         let t = code.trim_start();
         let decl_start = ["function", "class", "async"].iter().any(|kw| {
@@ -9007,17 +12879,38 @@ fn real_main() -> ExitCode {
             !decl_start && rusty_js_parser::parse_script(&format!("({}\n);", code)).is_ok();
         if print_value {
             code = if as_expr {
-                format!("console.log(({}\n));", code)
+
+                format!(
+                    "const __cruft_print_completion_value = ({}\n);\n\
+                     queueMicrotask(() => console.log(__cruft_print_completion_value));",
+                    code
+                )
             } else {
 
-                format!("console.log((0, eval)({:?}));", code)
+                format!(
+                    "console.log((function(require, module, exports, __filename, __dirname) {{ \
+                     return eval({:?}); \
+                     }}).call(this, require, module, exports, __filename, __dirname));",
+                    code
+                )
             };
+
+            if !input_forces_module.unwrap_or(false) {
+                code = format!("const assert = require(\"assert\");\n{}", code);
+            }
         }
 
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let forced_module = input_forces_module.unwrap_or(false);
+
+        let loader_eval_module = !print_value
+            && !esm_loaders.is_empty()
+            && matches!(
+                code.trim_start(),
+                source if source.starts_with("import ") || source.starts_with("export ")
+            );
+        let forced_module = input_forces_module.unwrap_or(false) || loader_eval_module;
         if !forced_module {
             code = format!(
                 "const __cruft_eval_Module = require(\"module\");\n\
@@ -9027,18 +12920,32 @@ fn real_main() -> ExitCode {
                  module.filename = \"[eval]\";\n\
                  module.loaded = false;\n\
                  module.children = [];\n\
-                 module.paths = [];\n\
+                 module.paths = __cruft_eval_Module._nodeModulePaths(module.path);\n\
                  module.require = require;\n\
                  const __filename = \"[eval]\";\n\
                  const __dirname = \".\";\n\
-                 const exports = module.exports;\n{}",
+                 const exports = module.exports;\n\
+                 const __cruft_eval_webcrypto = globalThis.crypto;\n\
+                 let __cruft_eval_node_crypto;\n\
+                 let __cruft_eval_node_crypto_loading = false;\n\
+                 Object.defineProperty(globalThis, \"crypto\", {{ configurable: true, enumerable: false, get() {{ if (__cruft_eval_node_crypto) return __cruft_eval_node_crypto; if (__cruft_eval_node_crypto_loading) return __cruft_eval_webcrypto; __cruft_eval_node_crypto_loading = true; try {{ return (__cruft_eval_node_crypto = require(\"crypto\")); }} finally {{ __cruft_eval_node_crypto_loading = false; }} }}, set(value) {{ Object.defineProperty(globalThis, \"crypto\", {{ value, writable: true, configurable: true, enumerable: true }}); }} }});\n{}",
                 cwd, code
             );
         }
 
-        args.drain(1..i + 2);
+        args.drain(1..code_index + 1);
 
-        (code, format!("file://{}/[eval]", cwd), forced_module)
+        let eval_url = if !forced_module && code.ends_with(eval_user_source.as_str()) {
+            let prefix = &code[..code.len() - eval_user_source.len()];
+            format!(
+                "file://{}/[eval]#cruft-cjs-prefix={}",
+                cwd,
+                prefix.matches('\n').count()
+            )
+        } else {
+            format!("file://{}/[eval]", cwd)
+        };
+        (code, eval_url, forced_module, false)
     } else if stdin_script {
 
         use std::io::Read;
@@ -9055,9 +12962,16 @@ fn real_main() -> ExitCode {
             code,
             format!("file://{}/[stdin]", cwd),
             input_forces_module.unwrap_or(false),
+            false,
         )
     } else {
 
+        let entry_idx = if entry_idx > 1 {
+            args.drain(1..entry_idx);
+            1
+        } else {
+            entry_idx
+        };
         let path = if args[entry_idx] == "run" {
             if args
                 .get(entry_idx + 1)
@@ -9072,6 +12986,10 @@ fn real_main() -> ExitCode {
                     Ok(parsed) => parsed,
                     Err(code) => return code,
                 };
+            if node_run_cli && (args.len() <= run_entry_idx || args[run_entry_idx].starts_with('-'))
+            {
+                return list_node_style_package_scripts();
+            }
             if args.len() <= run_entry_idx {
                 eprintln!("cruft run: missing file argument");
                 return ExitCode::from(64);
@@ -9080,6 +12998,17 @@ fn real_main() -> ExitCode {
 
             if !is_explicit_run_path(target) {
                 if let Some(package_json) = find_package_json_from_cwd() {
+                    if node_run_cli {
+                        let forwarded = script_arg_tail(&args, run_entry_idx + 1);
+                        let invocation_dir = std::env::current_dir()
+                            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                        return run_node_style_package_script(
+                            target,
+                            &package_json,
+                            &forwarded,
+                            &invocation_dir,
+                        );
+                    }
                     match package_script_value(&package_json, target) {
                         Ok(Some(script)) => {
                             let forwarded = script_arg_tail(&args, run_entry_idx + 1);
@@ -9128,6 +13057,12 @@ fn real_main() -> ExitCode {
                             return ExitCode::from(65);
                         }
                     }
+                } else if node_run_cli {
+                    let cwd = std::env::current_dir()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|_| ".".to_string());
+                    eprintln!("Can't find package.json from {cwd}");
+                    return ExitCode::from(1);
                 }
             }
             let auto_selection = if run_backend == RunBackend::Auto {
@@ -9169,13 +13104,59 @@ fn real_main() -> ExitCode {
             args[entry_idx].clone()
         };
 
+        let path = {
+            let candidate = std::path::Path::new(&path);
+            if candidate.extension().is_none() && !candidate.exists() {
+                let js_candidate = candidate.with_extension("js");
+                if js_candidate.is_file() {
+                    js_candidate.to_string_lossy().into_owned()
+                } else {
+                    path
+                }
+            } else {
+                path
+            }
+        };
         let path = std::fs::canonicalize(&path)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or(path);
         args[entry_idx] = path.clone();
+
+        if args.get(entry_idx + 1).map(String::as_str) == Some("--") {
+            args.remove(entry_idx + 1);
+        }
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    if restored_runtime {
+
+                        let runtime = restored_snapshot_runtime
+                            .as_mut()
+                            .expect("restored runtime remains live until entry dispatch");
+                        let code = cruft::process::current_exit_code(runtime).unwrap_or(0);
+                        cruft::process::emit_process_event(
+                            runtime,
+                            "exit",
+                            vec![Value::Number(code as f64)],
+                        );
+                        return ExitCode::from(
+                            (cruft::process::current_exit_code(runtime).unwrap_or(0) & 0xff) as u8,
+                        );
+                    }
+                    let display = if std::path::Path::new(&path).is_absolute() {
+                        path.clone()
+                    } else {
+                        std::env::current_dir()
+                            .map(|cwd| cwd.join(&path).to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| path.clone())
+                    };
+                    eprintln!(
+                        "Error: Cannot find module '{}'\n\n{{\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []\n}}",
+                        display
+                    );
+                    return ExitCode::from(1);
+                }
                 eprintln!("cruft: cannot read {}: {}", path, e);
                 if std::env::var_os("CRUFT_NODE_FORK").is_some() {
                     return ExitCode::from(1);
@@ -9206,7 +13187,7 @@ fn real_main() -> ExitCode {
         if let Some(parent) = std::path::Path::new(&abs_path).parent() {
             rusty_js_runtime::set_node_compat_entry_dir(parent.to_path_buf());
         }
-        let url = format!("file://{}", abs_path);
+        let mut url = format!("file://{}", abs_path);
 
         let goal_is_module = std::env::var_os("CRUFT_FORCE_SCRIPT").is_none()
             && (path.ends_with(".mjs")
@@ -9216,39 +13197,58 @@ fn real_main() -> ExitCode {
                     rusty_js_runtime::detect_module_kind(&url),
                     rusty_js_runtime::ModuleKind::ESM
                 ));
-        let source = if should_wrap_direct_cjs_entry(&path, &source, goal_is_module) {
+        let direct_cjs_entry = should_wrap_direct_cjs_entry(&path, &source, goal_is_module);
+        let source = if direct_cjs_entry {
+
+            url.push_str(&format!(
+                "#cruft-cjs-prefix={}",
+                direct_cjs_entry_prefix_lines(&source)
+            ));
             wrap_direct_cjs_entry(&source, &abs_path)
         } else {
             source
         };
-        (source, url, goal_is_module)
+        (source, url, goal_is_module, direct_cjs_entry)
     };
 
-    if args
-        .get(entry_idx + 1)
-        .map(|arg| arg == "--")
-        .unwrap_or(false)
-    {
-        args.remove(entry_idx + 1);
-    }
-
-    let startup_profile = std::env::var("CRUFT_STARTUP_PROFILE").is_ok();
+    let startup_profile_file = std::env::var_os("CRUFT_STARTUP_PROFILE_FILE");
+    let startup_profile =
+        std::env::var("CRUFT_STARTUP_PROFILE").is_ok() || startup_profile_file.is_some();
     let startup_t0 = std::time::Instant::now();
     let mut startup_last = startup_t0;
     let mut startup_marks: Vec<(&'static str, u128, u128)> = Vec::new();
     let mut startup_mark = |name: &'static str| {
         if startup_profile {
             let now = std::time::Instant::now();
-            startup_marks.push((
-                name,
-                now.duration_since(startup_last).as_nanos(),
-                now.duration_since(startup_t0).as_nanos(),
-            ));
+            let delta = now.duration_since(startup_last).as_nanos();
+            let total = now.duration_since(startup_t0).as_nanos();
+            startup_marks.push((name, delta, total));
+            if let Some(path) = startup_profile_file.as_ref() {
+                use std::io::Write;
+                if let Ok(mut sink) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(
+                        sink,
+                        "cruft-startup-profile: pid={} phase={} delta_ms={:.3} total_ms={:.3}",
+                        std::process::id(),
+                        name,
+                        (delta as f64) / 1.0e6,
+                        (total as f64) / 1.0e6,
+                    );
+                }
+            }
             startup_last = now;
         }
     };
 
-    let mut rt = Runtime::new();
+    let mut rt = restored_snapshot_runtime.unwrap_or_else(Runtime::new);
+    if let Some(order) = cli_dns_result_order.as_deref() {
+        let _ = cruft::dns::set_default_result_order_from_cli(order);
+    }
+    cruft::node_stubs::node_timing_mark_v8_start();
     startup_mark("runtime_new");
 
     if let Some(v) = std::env::var_os("CRUFT_MAIN_AGENT_CAN_BLOCK") {
@@ -9262,9 +13262,65 @@ fn real_main() -> ExitCode {
         );
     }
     startup_mark("cap_setup");
-    rt.install_intrinsics();
-    startup_mark("install_intrinsics");
-    install_cruft_host(&mut rt, args);
+    if !restored_runtime {
+        rt.install_intrinsics();
+        cruft::node_stubs::node_timing_mark_environment();
+        startup_mark("install_intrinsics");
+        install_cruft_host(&mut rt, args);
+    } else {
+        startup_mark("restore_runtime_reused");
+    }
+
+    cruft::node_stubs::emit_trace_environment_lifecycle();
+    if std::env::var_os("CRUFT_NODE_NO_EXPERIMENTAL_WEBSOCKET").is_some() {
+
+        if let Err(error) = rt.run_script(
+            "delete globalThis.WebSocket; delete globalThis.CloseEvent;",
+            "[no-experimental-websocket]",
+        ) {
+            eprintln!("cruft: websocket startup gate failed: {:?}", error);
+            return ExitCode::from(70);
+        }
+    }
+    if std::env::var_os("CRUFT_NODE_INERT_EXEC_ARGV").is_some_and(|flags| {
+        flags
+            .to_string_lossy()
+            .split('\u{001f}')
+            .any(|flag| flag == "--frozen-intrinsics")
+    }) {
+
+        const FREEZE_INTRINSICS: &str = r#"
+            Object.freeze(Object);
+            // Node's frozen-intrinsics policy must still permit an instance to
+            // shadow Object.prototype.toString with its own property.
+            Object.freeze(Function);
+            Object.freeze(Function.prototype);
+            Object.freeze(Array);
+            Object.freeze(Array.prototype);
+            Object.freeze(String);
+            Object.freeze(String.prototype);
+            Object.freeze(Number);
+            Object.freeze(Number.prototype);
+            Object.freeze(Boolean);
+            Object.freeze(Boolean.prototype);
+            Object.freeze(RegExp);
+            Object.freeze(RegExp.prototype);
+            Object.freeze(Error);
+            Object.freeze(Error.prototype);
+            Object.freeze(Promise);
+            Object.freeze(Promise.prototype);
+            Object.freeze(console);
+            Object.defineProperty(globalThis, 'globalThis', {
+              writable: false, configurable: false
+            });
+        "#;
+        if let Err(error) = rt.run_script(FREEZE_INTRINSICS, "[frozen-intrinsics]") {
+            eprintln!("cruft: frozen-intrinsics bootstrap failed: {:?}", error);
+            return ExitCode::from(70);
+        }
+    }
+    cruft::node_stubs::initialize_compile_cache_from_environment(&mut rt);
+    cruft::node_stubs::node_timing_mark_bootstrap_complete(&mut rt);
     startup_mark("install_cruft_host");
 
     if let Some(summary) =
@@ -9283,22 +13339,73 @@ fn real_main() -> ExitCode {
     }
     startup_mark("wire_root_caps");
 
-    for rfile in &require_preloads {
+    if direct_cjs_entry {
+        let pending_main = format!(
+
+            "Object.defineProperty(globalThis, '__cruft_run_main_internal', {{ value: function() {{ {}\n}}, writable: true, configurable: true }});",
+            source
+        );
+        if let Err(e) = rt.run_script(&pending_main, &entry_url) {
+
+            cruft::node_stubs::discard_compile_cache_entry(&rt, &entry_url);
+            eprintln!("cruft: cannot prepare CommonJS main: {:?}", e);
+            return ExitCode::from(1);
+        }
+    }
+
+    for (rfile, permission_mode_at_load) in require_preloads
+        .iter()
+        .zip(require_preload_permission_modes.iter().copied())
+    {
+        cruft::permission::set_preload_permission_mode(Some(permission_mode_at_load));
         let abs = std::fs::canonicalize(rfile)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| rfile.clone());
+        cruft::permission::set_preload_source(Some(std::path::Path::new(&abs)));
         match std::fs::read_to_string(&abs) {
             Ok(src) => {
                 let purl = format!("file://{}", abs);
-                if let Err(e) = rt.run_script(&src, &purl) {
+                let source = wrap_cjs_preload(&src, &abs);
+                let result = rt.run_script(&source, &purl);
+                cruft::permission::set_preload_permission_mode(None);
+                cruft::permission::set_preload_source(None);
+                if let Err(e) = result {
                     eprintln!("cruft: preload error in {}: {:?}", rfile, e);
-                    return ExitCode::from(70);
+
+                    return ExitCode::from(1);
                 }
             }
             Err(e) => {
+                cruft::permission::set_preload_permission_mode(None);
+                cruft::permission::set_preload_source(None);
                 eprintln!("cruft: cannot read {}: {}", rfile, e);
                 return ExitCode::from(66);
             }
+        }
+    }
+
+    for loader in &esm_loaders {
+        rt.define_global_property(
+            "__cruft_loader_internal_thread",
+            rusty_js_runtime::Value::Boolean(true),
+        );
+        if let Err(e) = rt.load_module(loader) {
+            eprintln!("cruft: loader error in {}: {:?}", loader, e);
+            return ExitCode::from(70);
+        }
+        rt.register_esm_loader(loader);
+        rt.define_global_property(
+            "__cruft_loader_internal_thread",
+            rusty_js_runtime::Value::Boolean(false),
+        );
+        if let Some(rusty_js_runtime::Value::Object(worker_threads)) =
+            rt.engine_helpers.get("__host_worker_namespace").cloned()
+        {
+            rt.object_set(
+                worker_threads,
+                "isInternalThread".into(),
+                rusty_js_runtime::Value::Boolean(false),
+            );
         }
     }
     if let Some(preload_path) = std::env::var_os("CRUFT_PRELOAD") {
@@ -9313,25 +13420,97 @@ fn real_main() -> ExitCode {
     startup_mark("preload");
 
     let url = entry_url;
+    cruft::node_stubs::register_compile_cache_entry(
+        &mut rt,
+        &url,
+        &source,
+        if goal_is_module {
+            rusty_js_runtime::ModuleKind::ESM
+        } else {
+            rusty_js_runtime::ModuleKind::CJS
+        },
+    );
 
-    let eval_result = if goal_is_module {
+    let eval_result = if direct_cjs_entry {
+        rt.run_script("require(\"module\").runMain()", "[cruft-module-run-main]")
+            .map(|_| ())
+    } else if goal_is_module {
 
-        rt.pending_parse_goal = Some(true);
+        rt.set_pending_parse_goal(Some(true));
         rt.evaluate_module(&source, &url).map(|_| ())
     } else {
         rt.run_script(&source, &url).map(|_| ())
     };
     startup_mark("eval_entry");
+
+    let entry_uncaught_recovered = match &eval_result {
+        Err(rusty_js_runtime::RuntimeError::Thrown(value))
+        | Err(rusty_js_runtime::RuntimeError::AsyncHookFatal(value))
+            if cruft::process::has_uncaught_exception_capture_callback(&mut rt) =>
+        {
+            let _ = cruft::process::emit_process_event_checked(
+                &mut rt,
+                "uncaughtExceptionMonitor",
+                vec![
+                    value.clone(),
+                    rusty_js_runtime::Value::String(std::rc::Rc::new(
+                        rusty_js_runtime::value::JsString::from("uncaughtException"),
+                    )),
+                ],
+            );
+            cruft::process::emit_uncaught_exception_capture_callback(&mut rt, value.clone())
+                .unwrap_or(false)
+        }
+        Err(rusty_js_runtime::RuntimeError::Thrown(value))
+        | Err(rusty_js_runtime::RuntimeError::AsyncHookFatal(value))
+            if cruft::process::has_process_listener(&mut rt, "uncaughtException") =>
+        {
+            let _ = cruft::process::emit_process_event_checked(
+                &mut rt,
+                "uncaughtExceptionMonitor",
+                vec![
+                    value.clone(),
+                    rusty_js_runtime::Value::String(std::rc::Rc::new(
+                        rusty_js_runtime::value::JsString::from("uncaughtException"),
+                    )),
+                ],
+            );
+            cruft::process::emit_process_event_checked(
+                &mut rt,
+                "uncaughtException",
+                vec![
+                    value.clone(),
+                    rusty_js_runtime::Value::String(std::rc::Rc::new(
+                        rusty_js_runtime::value::JsString::from("uncaughtException"),
+                    )),
+                ],
+            )
+            .is_ok()
+        }
+        Err(error) => emit_uncaught_runtime_error_if_handled(&mut rt, error),
+        _ => false,
+    };
     match eval_result {
-        Ok(()) => {}
+        Ok(()) => {
+            cruft::node_stubs::record_compile_cache_entry(&mut rt, &url, &source);
+        }
+        Err(_) if entry_uncaught_recovered => {
+            cruft::node_stubs::discard_compile_cache_entry(&rt, &url);
+        }
         Err(e) => {
+            cruft::node_stubs::discard_compile_cache_entry(&rt, &url);
             if let rusty_js_runtime::RuntimeError::Thrown(v) = &e {
                 if let Some(code) = dispatch_uncaught_exception(&mut rt, v) {
                     return code;
                 }
                 if is_node_assertion_error(&rt, v) {
                     eprintln!("{}", thrown_stack_or_format(&rt, v));
-                    return ExitCode::from(1);
+                    return fatal_exception_exit(&mut rt);
+                }
+            }
+            if let rusty_js_runtime::RuntimeError::AsyncHookFatal(v) = &e {
+                if let Some(code) = dispatch_uncaught_exception(&mut rt, v) {
+                    return code;
                 }
             }
 
@@ -9339,6 +13518,7 @@ fn real_main() -> ExitCode {
                 eprintln!("{}", async_hook_fatal_format(&rt, v));
                 return ExitCode::from(1);
             }
+            let e = materialize_uncaught_runtime_error(&mut rt, e);
             let render_eval_error = |mode: DiagnosticDisclosureMode| {
                 use rusty_js_runtime::RuntimeError as RE;
                 match &e {
@@ -9398,7 +13578,44 @@ fn real_main() -> ExitCode {
             };
 
             if std::env::var("CRUFT_WORKER").is_err() {
-                eprintln!("cruft: evaluation error: {}{}", msg, tt);
+                if let rusty_js_runtime::RuntimeError::Thrown(rusty_js_runtime::Value::Object(id)) =
+                    &e
+                {
+                    match rt.object_get(*id, "__vm_uncaught_excerpt__") {
+                        rusty_js_runtime::Value::String(excerpt) => {
+                            eprintln!("{}", excerpt.as_str());
+                        }
+                        _ => {
+                            if !matches!(
+                                rt.object_get(*id, "__vm_display_excerpt_emitted__"),
+                                rusty_js_runtime::Value::Boolean(true)
+                            ) {
+                                if let rusty_js_runtime::Value::String(excerpt) =
+                                    rt.object_get(*id, "__cruft_diagnostic_excerpt__")
+                                {
+                                    eprintln!("{}", excerpt.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!("{}{}", msg, tt);
+                if trace_uncaught_enabled() {
+                    eprintln!("{}", trace_uncaught_location(&url));
+                }
+
+                let node_version = std::env::var("CRUFT_NODE_VERSION")
+                    .ok()
+                    .map(|value| value.trim().trim_start_matches('v').to_string())
+                    .filter(|value| {
+                        let parts: Vec<&str> = value.split('.').collect();
+                        parts.len() == 3
+                            && parts.iter().all(|part| {
+                                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                    })
+                    .unwrap_or_else(|| "26.3.0".to_string());
+                eprintln!("\nNode.js v{node_version}");
             }
             if goal_is_module
                 && (msg.starts_with("TypeError: __node_resolve_error__:")
@@ -9411,7 +13628,7 @@ fn real_main() -> ExitCode {
                 return ExitCode::from(1);
             }
 
-            return ExitCode::from(1);
+            return fatal_exception_exit(&mut rt);
         }
     }
 
@@ -9426,16 +13643,80 @@ fn real_main() -> ExitCode {
     } else {
         None
     };
-    if let Err(e) = drive_main_agent(&mut rt) {
+
+    let mut carried_uncaught: Option<rusty_js_runtime::RuntimeError> = None;
+    loop {
+        let outcome = match carried_uncaught.take() {
+            Some(error) => Err(error),
+            None => drive_main_agent(&mut rt),
+        };
+        let Err(e) = outcome else {
+            break;
+        };
+
+        let uncaught = match &e {
+            rusty_js_runtime::RuntimeError::Thrown(v)
+            | rusty_js_runtime::RuntimeError::AsyncHookFatal(v) => Some(v),
+            _ => None,
+        };
+        if let Some(v) = uncaught {
+
+            if cruft::process::has_uncaught_exception_capture_callback(&mut rt) {
+                if cruft::process::emit_process_event_checked(
+                    &mut rt,
+                    "uncaughtExceptionMonitor",
+                    vec![
+                        v.clone(),
+                        rusty_js_runtime::Value::String(std::rc::Rc::new(
+                            rusty_js_runtime::value::JsString::from("uncaughtException"),
+                        )),
+                    ],
+                )
+                .is_err()
+                {
+                    return ExitCode::from(1);
+                }
+                if cruft::process::emit_uncaught_exception_capture_callback(&mut rt, v.clone())
+                    .is_err()
+                {
+                    return ExitCode::from(1);
+                }
+                if let Err(next) = rt.drain_immediate_phase_after_uncaught_exception() {
+                    carried_uncaught = Some(next);
+                }
+                continue;
+            }
+            if cruft::process::has_process_listener(&mut rt, "uncaughtException") {
+                let _ = cruft::process::emit_process_event_checked(
+                    &mut rt,
+                    "uncaughtExceptionMonitor",
+                    vec![
+                        v.clone(),
+                        rusty_js_runtime::Value::String(std::rc::Rc::new(
+                            rusty_js_runtime::value::JsString::from("uncaughtException"),
+                        )),
+                    ],
+                );
+                cruft::process::emit_process_event(
+                    &mut rt,
+                    "uncaughtException",
+                    vec![
+                        v.clone(),
+                        rusty_js_runtime::Value::String(std::rc::Rc::new(
+                            rusty_js_runtime::value::JsString::from("uncaughtException"),
+                        )),
+                    ],
+                );
+
+                if let Err(next) = rt.drain_immediate_phase_after_uncaught_exception() {
+                    carried_uncaught = Some(next);
+                }
+                continue;
+            }
+        }
         if let rusty_js_runtime::RuntimeError::AsyncHookFatal(v) = &e {
             eprintln!("{}", async_hook_fatal_format(&rt, v));
             return ExitCode::from(1);
-        }
-
-        if let rusty_js_runtime::RuntimeError::Thrown(v) = &e {
-            if let Some(code) = dispatch_uncaught_exception(&mut rt, v) {
-                return code;
-            }
         }
         if let Some(code) = dispatch_uncaught_runtime_error(&mut rt, &e) {
             return code;
@@ -9460,20 +13741,45 @@ fn real_main() -> ExitCode {
             &msg,
             &structural_msg,
         );
-        eprintln!("cruft: event-loop error: {}", msg);
+        if let rusty_js_runtime::RuntimeError::Thrown(rusty_js_runtime::Value::Object(id)) = &e {
+            if let rusty_js_runtime::Value::String(excerpt) =
+                rt.object_get(*id, "__cruft_diagnostic_excerpt__")
+            {
+                eprintln!("{}", excerpt.as_str());
+            }
+        }
+        eprintln!("{}", msg);
+        let node_version = std::env::var("CRUFT_NODE_VERSION")
+            .ok()
+            .map(|value| value.trim().trim_start_matches('v').to_string())
+            .filter(|value| {
+                let parts: Vec<&str> = value.split('.').collect();
+                parts.len() == 3
+                    && parts.iter().all(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+            .unwrap_or_else(|| "26.3.0".to_string());
+        eprintln!("\nNode.js v{node_version}");
 
-        return ExitCode::from(1);
+        return fatal_exception_exit(&mut rt);
     }
+    emit_interpreter_body_profile();
     startup_mark("run_to_completion");
     if startup_profile {
         let ms = |n: u128| (n as f64) / 1.0e6;
-        for (name, delta, total) in startup_marks {
-            eprintln!(
-                "cruft-startup-profile: phase={} delta_ms={:.3} total_ms={:.3}",
-                name,
-                ms(delta),
-                ms(total),
-            );
+        if startup_profile_file.is_none() {
+            let mut report = String::new();
+            for (name, delta, total) in startup_marks {
+                report.push_str(&format!(
+                    "cruft-startup-profile: pid={} phase={} delta_ms={:.3} total_ms={:.3}\n",
+                    std::process::id(),
+                    name,
+                    ms(delta),
+                    ms(total),
+                ));
+            }
+            eprint!("{report}");
         }
     }
     if let Some(t) = t_loop {
@@ -9695,7 +14001,9 @@ fn real_main() -> ExitCode {
                     );
                 }
             }
-            if std::env::var("CRUFT_PROFILE_OPS_BY_FRAME").is_ok() {
+            if std::env::var("CRUFT_PROFILE_OPS_BY_FRAME").is_ok()
+                || std::env::var("CRUFT_PROFILE_OPS_BY_PC").is_ok()
+            {
                 for (frame, op, count, ns) in
                     rusty_js_runtime::interp::interp_op_frame_profile_summary(20)
                 {
@@ -9721,13 +14029,18 @@ fn real_main() -> ExitCode {
                 }
             }
             if std::env::var("CRUFT_PROFILE_IHI").is_ok() {
-                for (entry, count, ns) in rusty_js_runtime::interp::interp_ihi_profile_summary(12) {
-                    let avg_ns = if count == 0 { 0 } else { ns / count };
+                for (entry, count, pop_ns, guard_ns, fast_ns, total_ns) in
+                    rusty_js_runtime::interp::interp_ihi_profile_summary(12)
+                {
+                    let avg_ns = if count == 0 { 0 } else { total_ns / count };
                     eprintln!(
-                        "cruft-profile-ihi: entry={} hits={} total={:.1}ms avg={}ns",
+                        "cruft-profile-ihi: entry={} hits={} pop={:.1}ms guard={:.1}ms fast={:.1}ms total={:.1}ms avg_total={}ns",
                         entry,
                         count,
-                        ms(ns),
+                        ms(pop_ns),
+                        ms(guard_ns),
+                        ms(fast_ns),
+                        ms(total_ns),
                         avg_ns
                     );
                 }
@@ -9816,6 +14129,44 @@ fn real_main() -> ExitCode {
                     "cruft-profile-setindex-timing: total={} total={:.1}ms avg={}ns to_property_key={:.1}ms proxy_check={:.1}ms chain_proxy={:.1}ms ta_chain={:.1}ms setter_lookup={:.1}ms accessor_lookup={:.1}ms nonwritable_lookup={:.1}ms object_set={:.1}ms other={:.1}ms",
                     total, ms(total_ns), avg_ns, ms(to_property_key_ns), ms(proxy_check_ns), ms(chain_proxy_ns), ms(ta_chain_ns), ms(setter_lookup_ns), ms(accessor_lookup_ns), ms(nonwritable_lookup_ns), ms(object_set_ns), ms(other_ns)
                 );
+            }
+            if let Some((total, disabled, mono_refused, attempts, hits, misses)) =
+                rusty_js_runtime::interp::callmethod_direct_gate_profile_summary()
+            {
+                eprintln!(
+                    "cruft-profile-callmethod-direct-gate: total={} disabled={} mono_refused={} attempts={} hits={} misses={}",
+                    total, disabled, mono_refused, attempts, hits, misses
+                );
+            }
+            if let Some(rows) =
+                rusty_js_runtime::interp::callmethod_direct_miss_reason_profile_summary()
+            {
+                for (reason, count) in rows {
+                    eprintln!(
+                        "cruft-profile-callmethod-direct-miss-reason: reason={} count={}",
+                        reason, count
+                    );
+                }
+            }
+            if let Some(rows) =
+                rusty_js_runtime::interp::callmethod_direct_arg_domain_profile_summary(16)
+            {
+                for (label, count) in rows {
+                    eprintln!(
+                        "cruft-profile-callmethod-direct-arg-domain: count={} {}",
+                        count, label
+                    );
+                }
+            }
+            if let Some(rows) =
+                rusty_js_runtime::interp::method_stable_preload_deopt_policy_profile_summary(24)
+            {
+                for (label, count) in rows {
+                    eprintln!(
+                        "cruft-profile-method-stable-preload-deopt-policy: count={} {}",
+                        count, label
+                    );
+                }
             }
             if std::env::var("CRUFT_PROFILE_CALLS").is_ok() {
                 for (name, calls, iterations, roots_ns, inner_ns, self_ns, total_ns) in
@@ -12403,7 +16754,9 @@ fn real_main() -> ExitCode {
                 );
             }
         }
-        if std::env::var("CRUFT_PROFILE_OPS_BY_FRAME").is_ok() {
+        if std::env::var("CRUFT_PROFILE_OPS_BY_FRAME").is_ok()
+            || std::env::var("CRUFT_PROFILE_OPS_BY_PC").is_ok()
+        {
             for (frame, op, count, ns) in
                 rusty_js_runtime::interp::interp_op_frame_profile_summary(20)
             {
@@ -12445,13 +16798,18 @@ fn real_main() -> ExitCode {
             }
         }
         if std::env::var("CRUFT_PROFILE_IHI").is_ok() {
-            for (entry, count, ns) in rusty_js_runtime::interp::interp_ihi_profile_summary(12) {
-                let avg_ns = if count == 0 { 0 } else { ns / count };
+            for (entry, count, pop_ns, guard_ns, fast_ns, total_ns) in
+                rusty_js_runtime::interp::interp_ihi_profile_summary(12)
+            {
+                let avg_ns = if count == 0 { 0 } else { total_ns / count };
                 eprintln!(
-                    "cruft-profile-ihi: entry={} hits={} total={:.1}ms avg={}ns",
+                    "cruft-profile-ihi: entry={} hits={} pop={:.1}ms guard={:.1}ms fast={:.1}ms total={:.1}ms avg_total={}ns",
                     entry,
                     count,
-                    ms(ns),
+                    ms(pop_ns),
+                    ms(guard_ns),
+                    ms(fast_ns),
+                    ms(total_ns),
                     avg_ns
                 );
             }
@@ -12540,6 +16898,44 @@ fn real_main() -> ExitCode {
                 "cruft-profile-setindex-timing: total={} total={:.1}ms avg={}ns to_property_key={:.1}ms proxy_check={:.1}ms chain_proxy={:.1}ms ta_chain={:.1}ms setter_lookup={:.1}ms accessor_lookup={:.1}ms nonwritable_lookup={:.1}ms object_set={:.1}ms other={:.1}ms",
                 total, ms(total_ns), avg_ns, ms(to_property_key_ns), ms(proxy_check_ns), ms(chain_proxy_ns), ms(ta_chain_ns), ms(setter_lookup_ns), ms(accessor_lookup_ns), ms(nonwritable_lookup_ns), ms(object_set_ns), ms(other_ns)
             );
+        }
+        if let Some((total, disabled, mono_refused, attempts, hits, misses)) =
+            rusty_js_runtime::interp::callmethod_direct_gate_profile_summary()
+        {
+            eprintln!(
+                "cruft-profile-callmethod-direct-gate: total={} disabled={} mono_refused={} attempts={} hits={} misses={}",
+                total, disabled, mono_refused, attempts, hits, misses
+            );
+        }
+        if let Some(rows) =
+            rusty_js_runtime::interp::callmethod_direct_miss_reason_profile_summary()
+        {
+            for (reason, count) in rows {
+                eprintln!(
+                    "cruft-profile-callmethod-direct-miss-reason: reason={} count={}",
+                    reason, count
+                );
+            }
+        }
+        if let Some(rows) =
+            rusty_js_runtime::interp::callmethod_direct_arg_domain_profile_summary(16)
+        {
+            for (label, count) in rows {
+                eprintln!(
+                    "cruft-profile-callmethod-direct-arg-domain: count={} {}",
+                    count, label
+                );
+            }
+        }
+        if let Some(rows) =
+            rusty_js_runtime::interp::method_stable_preload_deopt_policy_profile_summary(24)
+        {
+            for (label, count) in rows {
+                eprintln!(
+                    "cruft-profile-method-stable-preload-deopt-policy: count={} {}",
+                    count, label
+                );
+            }
         }
         if std::env::var("CRUFT_PROFILE_CALLS").is_ok() {
             for (name, calls, iterations, roots_ns, inner_ns, self_ns, total_ns) in
@@ -12575,7 +16971,9 @@ fn real_main() -> ExitCode {
                 );
             }
         }
-        if std::env::var("CRUFT_PROFILE_OPS_BY_FRAME").is_ok() {
+        if std::env::var("CRUFT_PROFILE_OPS_BY_FRAME").is_ok()
+            || std::env::var("CRUFT_PROFILE_OPS_BY_PC").is_ok()
+        {
             for (frame, op, count, ns) in
                 rusty_js_runtime::interp::interp_op_frame_profile_summary(20)
             {
@@ -12617,13 +17015,18 @@ fn real_main() -> ExitCode {
             }
         }
         if std::env::var("CRUFT_PROFILE_IHI").is_ok() {
-            for (entry, count, ns) in rusty_js_runtime::interp::interp_ihi_profile_summary(12) {
-                let avg_ns = if count == 0 { 0 } else { ns / count };
+            for (entry, count, pop_ns, guard_ns, fast_ns, total_ns) in
+                rusty_js_runtime::interp::interp_ihi_profile_summary(12)
+            {
+                let avg_ns = if count == 0 { 0 } else { total_ns / count };
                 eprintln!(
-                    "cruft-profile-ihi: entry={} hits={} total={:.1}ms avg={}ns",
+                    "cruft-profile-ihi: entry={} hits={} pop={:.1}ms guard={:.1}ms fast={:.1}ms total={:.1}ms avg_total={}ns",
                     entry,
                     count,
-                    ms(ns),
+                    ms(pop_ns),
+                    ms(guard_ns),
+                    ms(fast_ns),
+                    ms(total_ns),
                     avg_ns
                 );
             }
@@ -12713,6 +17116,44 @@ fn real_main() -> ExitCode {
                 total, ms(total_ns), avg_ns, ms(to_property_key_ns), ms(proxy_check_ns), ms(chain_proxy_ns), ms(ta_chain_ns), ms(setter_lookup_ns), ms(accessor_lookup_ns), ms(nonwritable_lookup_ns), ms(object_set_ns), ms(other_ns)
             );
         }
+        if let Some((total, disabled, mono_refused, attempts, hits, misses)) =
+            rusty_js_runtime::interp::callmethod_direct_gate_profile_summary()
+        {
+            eprintln!(
+                "cruft-profile-callmethod-direct-gate: total={} disabled={} mono_refused={} attempts={} hits={} misses={}",
+                total, disabled, mono_refused, attempts, hits, misses
+            );
+        }
+        if let Some(rows) =
+            rusty_js_runtime::interp::callmethod_direct_miss_reason_profile_summary()
+        {
+            for (reason, count) in rows {
+                eprintln!(
+                    "cruft-profile-callmethod-direct-miss-reason: reason={} count={}",
+                    reason, count
+                );
+            }
+        }
+        if let Some(rows) =
+            rusty_js_runtime::interp::callmethod_direct_arg_domain_profile_summary(16)
+        {
+            for (label, count) in rows {
+                eprintln!(
+                    "cruft-profile-callmethod-direct-arg-domain: count={} {}",
+                    count, label
+                );
+            }
+        }
+        if let Some(rows) =
+            rusty_js_runtime::interp::method_stable_preload_deopt_policy_profile_summary(24)
+        {
+            for (label, count) in rows {
+                eprintln!(
+                    "cruft-profile-method-stable-preload-deopt-policy: count={} {}",
+                    count, label
+                );
+            }
+        }
         if std::env::var("CRUFT_PROFILE_CALLS").is_ok() {
             for (name, calls, iterations, roots_ns, inner_ns, self_ns, total_ns) in
                 rusty_js_runtime::interp::interp_call_profile_summary(12)
@@ -12738,8 +17179,28 @@ fn real_main() -> ExitCode {
     let unhandled = rt.drain_unhandled_rejections();
     if !unhandled.is_empty() {
 
+        let mut warn_delivered = false;
+        if cruft::process::unhandled_rejections_warn(&mut rt) {
+            let mut sorted = unhandled.clone();
+            sorted.sort_by_key(|(id, _)| id.0);
+            cruft::process::deliver_warn_unhandled_rejections(&mut rt, &sorted);
+            warn_delivered = true;
+        }
+        if cruft::process::unhandled_rejections_strict(&mut rt) {
+            let mut sorted = unhandled.clone();
+            sorted.sort_by_key(|(id, _)| id.0);
+            if !cruft::process::deliver_strict_unhandled_rejections(&mut rt, &sorted) {
+                for (_id, reason) in &sorted {
+                    let error = cruft::process::unhandled_rejection_error(&mut rt, reason);
+                    eprintln!("{}", thrown_stack_or_format(&rt, &error));
+                }
+                drain_audit_log(&rt, audit_log_path.as_deref());
+                return fatal_exception_exit(&mut rt);
+            }
+        }
         let has_handler = {
-            let handled = cruft::process::has_process_listener(&mut rt, "unhandledRejection");
+            let handled = !warn_delivered
+                && cruft::process::has_process_listener(&mut rt, "unhandledRejection");
             if handled {
                 for (id, reason) in &unhandled {
 
@@ -12753,10 +17214,30 @@ fn real_main() -> ExitCode {
             handled
         };
 
+        let has_uncaught_handler = !warn_delivered
+            && !has_handler
+            && cruft::process::has_process_listener(&mut rt, "uncaughtException");
+        if has_uncaught_handler {
+            for (_id, reason) in &unhandled {
+                let error = cruft::process::unhandled_rejection_error(&mut rt, reason);
+                cruft::process::emit_process_event(
+                    &mut rt,
+                    "uncaughtException",
+                    vec![
+                        error,
+                        Value::String(std::rc::Rc::new(rusty_js_runtime::value::JsString::from(
+                            "unhandledRejection",
+                        ))),
+                    ],
+                );
+            }
+        }
+
         let policy = std::env::var("CRUFT_UNHANDLED_REJECTION").unwrap_or_default();
         let node_stack_size_projection =
             policy == "none" && std::env::var_os("CRUFT_NODE_STACK_SIZE_FLAG").is_some();
-        let (diagnose, fatal) = if has_handler {
+        let controlled_unhandled = policy == "controlled";
+        let (diagnose, fatal) = if warn_delivered || has_handler || has_uncaught_handler {
             (false, false)
         } else if node_stack_size_projection && unhandled.len() > 32 {
             eprintln!("RangeError: Maximum call stack size exceeded");
@@ -12764,11 +17245,15 @@ fn real_main() -> ExitCode {
         } else {
             match policy.as_str() {
                 "warn" => (true, false),
+
+                "controlled" => (true, true),
                 "none" | "silent" => (false, false),
                 _ => (true, true),
             }
         };
-        if diagnose {
+        if diagnose && controlled_unhandled {
+            eprintln!("cruft: controlled unhandled rejection");
+        } else if diagnose {
 
             let mut rendered: Vec<String> = Vec::with_capacity(unhandled.len());
             for (_id, reason) in &unhandled {
@@ -12812,7 +17297,11 @@ fn real_main() -> ExitCode {
         }
         if fatal {
             drain_audit_log(&rt, audit_log_path.as_deref());
-            return ExitCode::from(1);
+            if controlled_unhandled {
+                return ExitCode::from(70);
+            }
+
+            return fatal_exception_exit(&mut rt);
         }
     }
 
@@ -12820,26 +17309,111 @@ fn real_main() -> ExitCode {
 
     for _ in 0..1000 {
         let code = cruft::process::current_exit_code(&mut rt).unwrap_or(0);
-        let ran = cruft::process::emit_process_event(
-            &mut rt,
-            "beforeExit",
-            vec![Value::Number(code as f64)],
-        );
-        if !ran || !cruft::timer::has_pending(&rt) {
-            break;
-        }
-        if drive_main_agent(&mut rt).is_err() {
-            break;
+
+        let phase = (|| -> Result<bool, RuntimeError> {
+            let finalizer_ran = cruft::process::run_process_finalizers(&mut rt, "beforeExit")?;
+            if finalizer_ran && drive_main_agent_with_activity(&mut rt)? {
+                return Ok(true);
+            }
+            let ran = match cruft::process::canonical_process(&rt) {
+                Value::Object(process) => cruft::process::emit_process_event_checked_for(
+                    &mut rt,
+                    process,
+                    "beforeExit",
+                    vec![Value::Number(code as f64)],
+                )?,
+                _ => false,
+            };
+            if !ran {
+                return Ok(false);
+            }
+            drive_main_agent_with_activity(&mut rt)
+        })();
+        match phase {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(error) => {
+                if let Err(code) = recover_quiescence_error(&mut rt, error) {
+                    return code;
+                }
+
+                while let Err(error) = drive_main_agent(&mut rt) {
+                    if let Err(code) = recover_quiescence_error(&mut rt, error) {
+                        return code;
+                    }
+                }
+            }
         }
     }
 
+    cruft::node_stubs::node_timing_mark_loop_exit(&mut rt);
     let pre_code = cruft::process::current_exit_code(&mut rt).unwrap_or(0);
-    cruft::process::emit_process_event(&mut rt, "exit", vec![Value::Number(pre_code as f64)]);
+    let exit_status = finish_process_exit(&mut rt, pre_code);
     for warning in rusty_js_runtime::interp::drain_pending_node_warnings() {
         eprintln!("{}", warning);
     }
-    match cruft::process::current_exit_code(&mut rt) {
-        Some(n) => ExitCode::from((n & 0xff) as u8),
-        None => ExitCode::SUCCESS,
+    exit_status
+}
+
+fn configure_warning_redirect_before_snapshot_dispatch(args: &[String]) {
+    let indices = cruft::startup_cli::option_indices(args);
+    for index in indices {
+        if let Some(path) = args[index].strip_prefix("--redirect-warnings=") {
+            std::env::set_var("CRUFT_NODE_REDIRECT_WARNINGS", path);
+        } else if args[index] == "--redirect-warnings" {
+            if let Some(path) = args.get(index + 1) {
+                std::env::set_var("CRUFT_NODE_REDIRECT_WARNINGS", path);
+            }
+        }
+    }
+}
+
+fn configure_host_capabilities_before_snapshot_dispatch(args: &[String]) {
+    for arg in args {
+        match arg.as_str() {
+            "--expose-gc" | "--expose_gc" => {
+                std::env::set_var("CRUFT_NODE_EXPOSE_GC", "1");
+                std::env::set_var("CRUFT_NODE_EXPOSE_GC_FLAG", arg);
+            }
+            "--expose_externalize_string" => {
+                std::env::set_var("CRUFT_NODE_EXPOSE_EXTERNALIZE_STRING", "1");
+            }
+            _ if arg.starts_with("--stack-trace-limit=") => {
+                let limit = arg.trim_start_matches("--stack-trace-limit=");
+                if limit.parse::<usize>().is_ok() {
+                    std::env::set_var("CRUFT_NODE_STACK_TRACE_LIMIT", limit);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn strip_startup_snapshot_transport_args(args: &mut Vec<String>) {
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--snapshot-blob" {
+            args.remove(index);
+            if index < args.len() {
+                args.remove(index);
+            }
+        } else if args[index].starts_with("--snapshot-blob=") {
+            args.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn strip_startup_snapshot_build_args(args: &mut Vec<String>) {
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--build-snapshot" {
+            args.remove(index);
+        } else if args[index].starts_with("--build-snapshot=") {
+            args.remove(index);
+        } else {
+            index += 1;
+        }
     }
 }

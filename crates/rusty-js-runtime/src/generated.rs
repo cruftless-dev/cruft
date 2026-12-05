@@ -28,7 +28,8 @@ pub fn array_prototype_map(
 
     let mut k: usize = 0_usize;
 
-    while k.clone() < len.clone() {
+    while (k.clone() < len.clone()) {
+        rt.native_loop_safepoint()?;
 
         let pk = k.clone().to_string();
 
@@ -46,10 +47,12 @@ pub fn array_prototype_map(
                     this_arg.clone(),
                     k_value.clone(),
                 ]);
-                rt.call_function(
+                rt.call_function3(
                     callbackfn.clone().clone(),
                     this_arg.clone().clone(),
-                    vec![k_value.clone(), Value::Number(k.clone() as f64), o.clone()],
+                    k_value.clone(),
+                    Value::Number(k.clone() as f64),
+                    o.clone(),
                 )?
             };
 
@@ -63,7 +66,7 @@ pub fn array_prototype_map(
             };
         }
 
-        k = k.clone() + 1_usize;
+        k = (k.clone() + 1_usize);
     }
 
     return Ok(a.clone());
@@ -92,7 +95,7 @@ pub fn array_prototype_for_each(
 
     let mut k: usize = 0_usize;
 
-    while k.clone() < len.clone() {
+    while (k.clone() < len.clone()) {
 
         let pk = k.clone().to_string();
 
@@ -100,14 +103,16 @@ pub fn array_prototype_for_each(
 
             let k_value = rt.spec_get(&o.clone(), &pk.clone())?;
 
-            rt.call_function(
+            rt.call_function3(
                 callbackfn.clone().clone(),
                 this_arg.clone().clone(),
-                vec![k_value.clone(), Value::Number(k.clone() as f64), o.clone()],
+                k_value.clone(),
+                Value::Number(k.clone() as f64),
+                o.clone(),
             )?;
         }
 
-        k = k.clone() + 1_usize;
+        k = (k.clone() + 1_usize);
     }
 
     return Ok(Value::Undefined);
@@ -141,7 +146,7 @@ pub fn array_prototype_filter(
 
     let mut to: usize = 0_usize;
 
-    while k.clone() < len.clone() {
+    while (k.clone() < len.clone()) {
 
         let pk = k.clone().to_string();
 
@@ -157,10 +162,12 @@ pub fn array_prototype_filter(
                     this_arg.clone(),
                     k_value.clone(),
                 ]);
-                rt.call_function(
+                rt.call_function3(
                     callbackfn.clone().clone(),
                     this_arg.clone().clone(),
-                    vec![k_value.clone(), Value::Number(k.clone() as f64), o.clone()],
+                    k_value.clone(),
+                    Value::Number(k.clone() as f64),
+                    o.clone(),
                 )?
             });
 
@@ -179,11 +186,11 @@ pub fn array_prototype_filter(
                     }
                 };
 
-                to = to.clone() + 1_usize;
+                to = (to.clone() + 1_usize);
             }
         }
 
-        k = k.clone() + 1_usize;
+        k = (k.clone() + 1_usize);
     }
 
     return Ok(a.clone());
@@ -212,18 +219,20 @@ pub fn array_prototype_every(
 
     let mut k: usize = 0_usize;
 
-    while k.clone() < len.clone() {
+    while (k.clone() < len.clone()) {
 
         let pk = k.clone().to_string();
 
-        if rt.has_property_via(&o.clone(), &pk.clone()) {
+        if rt.has_property_via_throw(&o.clone(), &pk.clone())? {
 
             let k_value = rt.spec_get(&o.clone(), &pk.clone())?;
 
-            let test_result = crate::abstract_ops::to_boolean(&rt.call_function(
+            let test_result = crate::abstract_ops::to_boolean(&rt.call_function3(
                 callbackfn.clone().clone(),
                 this_arg.clone().clone(),
-                vec![k_value.clone(), Value::Number(k.clone() as f64), o.clone()],
+                k_value.clone(),
+                Value::Number(k.clone() as f64),
+                o.clone(),
             )?);
 
             if !test_result.clone() {
@@ -232,7 +241,7 @@ pub fn array_prototype_every(
             }
         }
 
-        k = k.clone() + 1_usize;
+        k = (k.clone() + 1_usize);
     }
 
     return Ok(Value::Boolean(true));
@@ -261,18 +270,20 @@ pub fn array_prototype_some(
 
     let mut k: usize = 0_usize;
 
-    while k.clone() < len.clone() {
+    while (k.clone() < len.clone()) {
 
         let pk = k.clone().to_string();
 
-        if rt.has_property_via(&o.clone(), &pk.clone()) {
+        if rt.has_property_via_throw(&o.clone(), &pk.clone())? {
 
             let k_value = rt.spec_get(&o.clone(), &pk.clone())?;
 
-            let test_result = crate::abstract_ops::to_boolean(&rt.call_function(
+            let test_result = crate::abstract_ops::to_boolean(&rt.call_function3(
                 callbackfn.clone().clone(),
                 this_arg.clone().clone(),
-                vec![k_value.clone(), Value::Number(k.clone() as f64), o.clone()],
+                k_value.clone(),
+                Value::Number(k.clone() as f64),
+                o.clone(),
             )?);
 
             if test_result.clone() {
@@ -281,7 +292,7 @@ pub fn array_prototype_some(
             }
         }
 
-        k = k.clone() + 1_usize;
+        k = (k.clone() + 1_usize);
     }
 
     return Ok(Value::Boolean(false));
@@ -310,16 +321,18 @@ pub fn array_prototype_find(
 
     let mut k: usize = 0_usize;
 
-    while k.clone() < len.clone() {
+    while (k.clone() < len.clone()) {
 
         let pk = k.clone().to_string();
 
         let k_value = rt.spec_get(&o.clone(), &pk.clone())?;
 
-        let test_result = crate::abstract_ops::to_boolean(&rt.call_function(
+        let test_result = crate::abstract_ops::to_boolean(&rt.call_function3(
             predicate.clone().clone(),
             this_arg.clone().clone(),
-            vec![k_value.clone(), Value::Number(k.clone() as f64), o.clone()],
+            k_value.clone(),
+            Value::Number(k.clone() as f64),
+            o.clone(),
         )?);
 
         if test_result.clone() {
@@ -327,7 +340,7 @@ pub fn array_prototype_find(
             return Ok(k_value.clone());
         }
 
-        k = k.clone() + 1_usize;
+        k = (k.clone() + 1_usize);
     }
 
     return Ok(Value::Undefined);
@@ -356,16 +369,18 @@ pub fn array_prototype_find_index(
 
     let mut k: usize = 0_usize;
 
-    while k.clone() < len.clone() {
+    while (k.clone() < len.clone()) {
 
         let pk = k.clone().to_string();
 
         let k_value = rt.spec_get(&o.clone(), &pk.clone())?;
 
-        let test_result = crate::abstract_ops::to_boolean(&rt.call_function(
+        let test_result = crate::abstract_ops::to_boolean(&rt.call_function3(
             predicate.clone().clone(),
             this_arg.clone().clone(),
-            vec![k_value.clone(), Value::Number(k.clone() as f64), o.clone()],
+            k_value.clone(),
+            Value::Number(k.clone() as f64),
+            o.clone(),
         )?);
 
         if test_result.clone() {
@@ -373,7 +388,7 @@ pub fn array_prototype_find_index(
             return Ok(Value::Number(k.clone() as f64));
         }
 
-        k = k.clone() + 1_usize;
+        k = (k.clone() + 1_usize);
     }
 
     return Ok(Value::Number(-1_f64));
@@ -1328,7 +1343,7 @@ pub fn object_keys(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Val
 
     let obj = rt.to_object(&target.clone())?;
 
-    return Ok(rt.enumerable_own_keys(&obj.clone())?);
+    return Ok(rt.enumerable_own_keys(&obj)?);
 }
 
 pub fn object_values(
@@ -1341,7 +1356,7 @@ pub fn object_values(
 
     let obj = rt.to_object(&target.clone())?;
 
-    return Ok(rt.enumerable_own_values(&obj.clone())?);
+    return Ok(rt.enumerable_own_values(&obj)?);
 }
 
 pub fn object_entries(
@@ -1354,7 +1369,7 @@ pub fn object_entries(
 
     let obj = rt.to_object(&target.clone())?;
 
-    return Ok(rt.enumerable_own_entries(&obj.clone())?);
+    return Ok(rt.enumerable_own_entries(&obj)?);
 }
 
 pub fn promise_resolve(
@@ -1365,7 +1380,7 @@ pub fn promise_resolve(
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.promise_resolve_via(&x.clone())?);
+    return Ok(rt.promise_resolve_via(&x)?);
 }
 
 pub fn promise_reject(
@@ -1376,7 +1391,7 @@ pub fn promise_reject(
 
     let reason = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.promise_reject_via(&reason.clone())?);
+    return Ok(rt.promise_reject_via(&reason)?);
 }
 
 pub fn promise_prototype_then(
@@ -1433,42 +1448,48 @@ pub fn promise_race(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Va
 pub fn promise_with_resolvers(
     rt: &mut Runtime,
     _this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> Result<Value, RuntimeError> {
 
     let p = rt.new_promise_value_via()?;
 
     let resolve_fn = {
         let p = p.clone();
-        let __native = crate::intrinsics::make_native_non_ctor("", 1, move |rt, args| {
-            let v = args.get(0).cloned().unwrap_or(Value::Undefined);
-            let _ = &p;
-            let _ = &v;
+        let __roots = match &p {
+            Value::Object(id) => vec![*id],
+            _ => Vec::new(),
+        };
+        let __native =
+            crate::intrinsics::make_native_non_ctor_rooted("", 1, __roots, move |rt, args| {
+                let v = args.get(0).cloned().unwrap_or(Value::Undefined);
+                let _ = &p;
+                let _ = &v;
 
-            rt.promise_settle_fulfilled_via(&p.clone(), &v.clone())?;
-            Ok(Value::Undefined)
-        });
+                rt.promise_settle_fulfilled_via(&p, &v)?;
+                Ok(Value::Undefined)
+            });
         Value::Object(rt.alloc_object(__native))
     };
 
     let reject_fn = {
         let p = p.clone();
-        let __native = crate::intrinsics::make_native_non_ctor("", 1, move |rt, args| {
-            let v = args.get(0).cloned().unwrap_or(Value::Undefined);
-            let _ = &p;
-            let _ = &v;
+        let __roots = match &p {
+            Value::Object(id) => vec![*id],
+            _ => Vec::new(),
+        };
+        let __native =
+            crate::intrinsics::make_native_non_ctor_rooted("", 1, __roots, move |rt, args| {
+                let v = args.get(0).cloned().unwrap_or(Value::Undefined);
+                let _ = &p;
+                let _ = &v;
 
-            rt.promise_settle_rejected_via(&p.clone(), &v.clone())?;
-            Ok(Value::Undefined)
-        });
+                rt.promise_settle_rejected_via(&p, &v)?;
+                Ok(Value::Undefined)
+            });
         Value::Object(rt.alloc_object(__native))
     };
 
-    return Ok(rt.promise_with_resolvers_assemble_via(
-        &p.clone(),
-        &resolve_fn.clone(),
-        &reject_fn.clone(),
-    )?);
+    return Ok(rt.promise_with_resolvers_assemble_via(&p, &resolve_fn, &reject_fn)?);
 }
 
 pub fn promise_all_resolve_element_factory(
@@ -1493,44 +1514,33 @@ pub fn promise_all_resolve_element_factory(
         let already = already.clone();
         let remaining = remaining.clone();
         let cap_resolve = cap_resolve.clone();
-        let __root_index = index.clone();
-        let __root_values = values.clone();
-        let __root_already = already.clone();
-        let __root_remaining = remaining.clone();
-        let __root_cap_resolve = cap_resolve.clone();
-        let __native = crate::intrinsics::make_native_non_ctor("", 1, move |rt, args| {
-            let x = args.get(0).cloned().unwrap_or(Value::Undefined);
-            let _ = &index;
-            let _ = &values;
-            let _ = &already;
-            let _ = &remaining;
-            let _ = &cap_resolve;
-            let _ = &x;
-
-            if !crate::abstract_ops::to_boolean(&rt.cell_check_and_set_via(&already.clone())?) {
-
-                return Ok(Value::Undefined);
+        let mut __roots = Vec::new();
+        for value in [&index, &values, &already, &remaining, &cap_resolve] {
+            if let Value::Object(id) = value {
+                __roots.push(*id);
             }
-
-            rt.cell_array_set_via(&values.clone(), &index.clone(), &x.clone())?;
-
-            rt.promise_all_maybe_complete_via(
-                &values.clone(),
-                &remaining.clone(),
-                &cap_resolve.clone(),
-            )?;
-            Ok(Value::Undefined)
-        });
-        let __id = rt.alloc_object(__native);
-        {
-            let __obj = rt.obj_mut(__id);
-            __obj.set_own_internal("__promise_element_index".into(), __root_index);
-            __obj.set_own_internal("__promise_element_values".into(), __root_values);
-            __obj.set_own_internal("__promise_element_already".into(), __root_already);
-            __obj.set_own_internal("__promise_element_remaining".into(), __root_remaining);
-            __obj.set_own_internal("__promise_element_cap_resolve".into(), __root_cap_resolve);
         }
-        Value::Object(__id)
+        let __native =
+            crate::intrinsics::make_native_non_ctor_rooted("", 1, __roots, move |rt, args| {
+                let x = args.get(0).cloned().unwrap_or(Value::Undefined);
+                let _ = &index;
+                let _ = &values;
+                let _ = &already;
+                let _ = &remaining;
+                let _ = &cap_resolve;
+                let _ = &x;
+
+                if !crate::abstract_ops::to_boolean(&rt.cell_check_and_set_via(&already)?) {
+
+                    return Ok(Value::Undefined);
+                }
+
+                rt.cell_array_set_via(&values, &index, &x)?;
+
+                rt.promise_all_maybe_complete_via(&values, &remaining, &cap_resolve)?;
+                Ok(Value::Undefined)
+            });
+        Value::Object(rt.alloc_object(__native))
     });
 }
 
@@ -1556,46 +1566,35 @@ pub fn promise_all_settled_resolve_element_factory(
         let already = already.clone();
         let remaining = remaining.clone();
         let cap_resolve = cap_resolve.clone();
-        let __root_index = index.clone();
-        let __root_values = values.clone();
-        let __root_already = already.clone();
-        let __root_remaining = remaining.clone();
-        let __root_cap_resolve = cap_resolve.clone();
-        let __native = crate::intrinsics::make_native_non_ctor("", 1, move |rt, args| {
-            let x = args.get(0).cloned().unwrap_or(Value::Undefined);
-            let _ = &index;
-            let _ = &values;
-            let _ = &already;
-            let _ = &remaining;
-            let _ = &cap_resolve;
-            let _ = &x;
-
-            if !crate::abstract_ops::to_boolean(&rt.cell_check_and_set_via(&already.clone())?) {
-
-                return Ok(Value::Undefined);
+        let mut __roots = Vec::new();
+        for value in [&index, &values, &already, &remaining, &cap_resolve] {
+            if let Value::Object(id) = value {
+                __roots.push(*id);
             }
-
-            let entry = rt.make_settled_fulfilled_entry_via(&x.clone())?;
-
-            rt.cell_array_set_via(&values.clone(), &index.clone(), &entry.clone())?;
-
-            rt.promise_all_maybe_complete_via(
-                &values.clone(),
-                &remaining.clone(),
-                &cap_resolve.clone(),
-            )?;
-            Ok(Value::Undefined)
-        });
-        let __id = rt.alloc_object(__native);
-        {
-            let __obj = rt.obj_mut(__id);
-            __obj.set_own_internal("__promise_element_index".into(), __root_index);
-            __obj.set_own_internal("__promise_element_values".into(), __root_values);
-            __obj.set_own_internal("__promise_element_already".into(), __root_already);
-            __obj.set_own_internal("__promise_element_remaining".into(), __root_remaining);
-            __obj.set_own_internal("__promise_element_cap_resolve".into(), __root_cap_resolve);
         }
-        Value::Object(__id)
+        let __native =
+            crate::intrinsics::make_native_non_ctor_rooted("", 1, __roots, move |rt, args| {
+                let x = args.get(0).cloned().unwrap_or(Value::Undefined);
+                let _ = &index;
+                let _ = &values;
+                let _ = &already;
+                let _ = &remaining;
+                let _ = &cap_resolve;
+                let _ = &x;
+
+                if !crate::abstract_ops::to_boolean(&rt.cell_check_and_set_via(&already)?) {
+
+                    return Ok(Value::Undefined);
+                }
+
+                let entry = rt.make_settled_fulfilled_entry_via(&x)?;
+
+                rt.cell_array_set_via(&values, &index, &entry)?;
+
+                rt.promise_all_maybe_complete_via(&values, &remaining, &cap_resolve)?;
+                Ok(Value::Undefined)
+            });
+        Value::Object(rt.alloc_object(__native))
     });
 }
 
@@ -1621,46 +1620,35 @@ pub fn promise_all_settled_reject_element_factory(
         let already = already.clone();
         let remaining = remaining.clone();
         let cap_resolve = cap_resolve.clone();
-        let __root_index = index.clone();
-        let __root_values = values.clone();
-        let __root_already = already.clone();
-        let __root_remaining = remaining.clone();
-        let __root_cap_resolve = cap_resolve.clone();
-        let __native = crate::intrinsics::make_native_non_ctor("", 1, move |rt, args| {
-            let x = args.get(0).cloned().unwrap_or(Value::Undefined);
-            let _ = &index;
-            let _ = &values;
-            let _ = &already;
-            let _ = &remaining;
-            let _ = &cap_resolve;
-            let _ = &x;
-
-            if !crate::abstract_ops::to_boolean(&rt.cell_check_and_set_via(&already.clone())?) {
-
-                return Ok(Value::Undefined);
+        let mut __roots = Vec::new();
+        for value in [&index, &values, &already, &remaining, &cap_resolve] {
+            if let Value::Object(id) = value {
+                __roots.push(*id);
             }
-
-            let entry = rt.make_settled_rejected_entry_via(&x.clone())?;
-
-            rt.cell_array_set_via(&values.clone(), &index.clone(), &entry.clone())?;
-
-            rt.promise_all_maybe_complete_via(
-                &values.clone(),
-                &remaining.clone(),
-                &cap_resolve.clone(),
-            )?;
-            Ok(Value::Undefined)
-        });
-        let __id = rt.alloc_object(__native);
-        {
-            let __obj = rt.obj_mut(__id);
-            __obj.set_own_internal("__promise_element_index".into(), __root_index);
-            __obj.set_own_internal("__promise_element_values".into(), __root_values);
-            __obj.set_own_internal("__promise_element_already".into(), __root_already);
-            __obj.set_own_internal("__promise_element_remaining".into(), __root_remaining);
-            __obj.set_own_internal("__promise_element_cap_resolve".into(), __root_cap_resolve);
         }
-        Value::Object(__id)
+        let __native =
+            crate::intrinsics::make_native_non_ctor_rooted("", 1, __roots, move |rt, args| {
+                let x = args.get(0).cloned().unwrap_or(Value::Undefined);
+                let _ = &index;
+                let _ = &values;
+                let _ = &already;
+                let _ = &remaining;
+                let _ = &cap_resolve;
+                let _ = &x;
+
+                if !crate::abstract_ops::to_boolean(&rt.cell_check_and_set_via(&already)?) {
+
+                    return Ok(Value::Undefined);
+                }
+
+                let entry = rt.make_settled_rejected_entry_via(&x)?;
+
+                rt.cell_array_set_via(&values, &index, &entry)?;
+
+                rt.promise_all_maybe_complete_via(&values, &remaining, &cap_resolve)?;
+                Ok(Value::Undefined)
+            });
+        Value::Object(rt.alloc_object(__native))
     });
 }
 
@@ -1686,44 +1674,33 @@ pub fn promise_any_reject_element_factory(
         let already = already.clone();
         let remaining = remaining.clone();
         let cap_reject = cap_reject.clone();
-        let __root_index = index.clone();
-        let __root_errors = errors.clone();
-        let __root_already = already.clone();
-        let __root_remaining = remaining.clone();
-        let __root_cap_reject = cap_reject.clone();
-        let __native = crate::intrinsics::make_native_non_ctor("", 1, move |rt, args| {
-            let x = args.get(0).cloned().unwrap_or(Value::Undefined);
-            let _ = &index;
-            let _ = &errors;
-            let _ = &already;
-            let _ = &remaining;
-            let _ = &cap_reject;
-            let _ = &x;
-
-            if !crate::abstract_ops::to_boolean(&rt.cell_check_and_set_via(&already.clone())?) {
-
-                return Ok(Value::Undefined);
+        let mut __roots = Vec::new();
+        for value in [&index, &errors, &already, &remaining, &cap_reject] {
+            if let Value::Object(id) = value {
+                __roots.push(*id);
             }
-
-            rt.cell_array_set_via(&errors.clone(), &index.clone(), &x.clone())?;
-
-            rt.promise_any_maybe_reject_via(
-                &errors.clone(),
-                &remaining.clone(),
-                &cap_reject.clone(),
-            )?;
-            Ok(Value::Undefined)
-        });
-        let __id = rt.alloc_object(__native);
-        {
-            let __obj = rt.obj_mut(__id);
-            __obj.set_own_internal("__promise_element_index".into(), __root_index);
-            __obj.set_own_internal("__promise_element_errors".into(), __root_errors);
-            __obj.set_own_internal("__promise_element_already".into(), __root_already);
-            __obj.set_own_internal("__promise_element_remaining".into(), __root_remaining);
-            __obj.set_own_internal("__promise_element_cap_reject".into(), __root_cap_reject);
         }
-        Value::Object(__id)
+        let __native =
+            crate::intrinsics::make_native_non_ctor_rooted("", 1, __roots, move |rt, args| {
+                let x = args.get(0).cloned().unwrap_or(Value::Undefined);
+                let _ = &index;
+                let _ = &errors;
+                let _ = &already;
+                let _ = &remaining;
+                let _ = &cap_reject;
+                let _ = &x;
+
+                if !crate::abstract_ops::to_boolean(&rt.cell_check_and_set_via(&already)?) {
+
+                    return Ok(Value::Undefined);
+                }
+
+                rt.cell_array_set_via(&errors, &index, &x)?;
+
+                rt.promise_any_maybe_reject_via(&errors, &remaining, &cap_reject)?;
+                Ok(Value::Undefined)
+            });
+        Value::Object(rt.alloc_object(__native))
     });
 }
 
@@ -1739,7 +1716,7 @@ pub fn object_define_property(
 
     let desc = args.get(2).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_define_property_via(&target.clone(), &key.clone(), &desc.clone())?);
+    return Ok(rt.object_define_property_via(&target, &key, &desc)?);
 }
 
 pub fn object_define_properties(
@@ -1752,7 +1729,7 @@ pub fn object_define_properties(
 
     let props = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_define_properties_via(&target.clone(), &props.clone())?);
+    return Ok(rt.object_define_properties_via(&target, &props)?);
 }
 
 pub fn object_get_own_property_descriptor(
@@ -1765,7 +1742,7 @@ pub fn object_get_own_property_descriptor(
 
     let key = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_get_own_property_descriptor_via(&obj.clone(), &key.clone())?);
+    return Ok(rt.object_get_own_property_descriptor_via(&obj, &key)?);
 }
 
 pub fn object_get_own_property_descriptors(
@@ -1776,7 +1753,7 @@ pub fn object_get_own_property_descriptors(
 
     let obj = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_get_own_property_descriptors_via(&obj.clone())?);
+    return Ok(rt.object_get_own_property_descriptors_via(&obj)?);
 }
 
 pub fn object_create(
@@ -1789,7 +1766,7 @@ pub fn object_create(
 
     let props = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_create_via(&proto.clone(), &props.clone())?);
+    return Ok(rt.object_create_via(&proto, &props)?);
 }
 
 pub fn object_proto_define_getter(
@@ -1804,7 +1781,7 @@ pub fn object_proto_define_getter(
 
     let fn_ = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_proto_define_getter_via(&this_.clone(), &key.clone(), &fn_.clone())?);
+    return Ok(rt.object_proto_define_getter_via(&this_, &key, &fn_)?);
 }
 
 pub fn object_proto_define_setter(
@@ -1819,7 +1796,7 @@ pub fn object_proto_define_setter(
 
     let fn_ = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_proto_define_setter_via(&this_.clone(), &key.clone(), &fn_.clone())?);
+    return Ok(rt.object_proto_define_setter_via(&this_, &key, &fn_)?);
 }
 
 pub fn object_proto_lookup_getter(
@@ -1832,7 +1809,7 @@ pub fn object_proto_lookup_getter(
 
     let key = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_proto_lookup_getter_via(&this_.clone(), &key.clone())?);
+    return Ok(rt.object_proto_lookup_getter_via(&this_, &key)?);
 }
 
 pub fn object_proto_lookup_setter(
@@ -1845,7 +1822,7 @@ pub fn object_proto_lookup_setter(
 
     let key = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_proto_lookup_setter_via(&this_.clone(), &key.clone())?);
+    return Ok(rt.object_proto_lookup_setter_via(&this_, &key)?);
 }
 
 pub fn array_set_length(
@@ -1858,7 +1835,7 @@ pub fn array_set_length(
 
     let desc = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    if rt.has_property_via(&desc.clone(), "configurable") {
+    if rt.has_property_via_throw(&desc.clone(), "configurable")? {
 
         if crate::abstract_ops::to_boolean(&rt.spec_get(&desc.clone(), "configurable")?) {
 
@@ -1868,7 +1845,7 @@ pub fn array_set_length(
         }
     }
 
-    if rt.has_property_via(&desc.clone(), "enumerable") {
+    if rt.has_property_via_throw(&desc.clone(), "enumerable")? {
 
         if crate::abstract_ops::to_boolean(&rt.spec_get(&desc.clone(), "enumerable")?) {
 
@@ -1878,27 +1855,27 @@ pub fn array_set_length(
         }
     }
 
-    if rt.has_property_via(&desc.clone(), "get") {
+    if rt.has_property_via_throw(&desc.clone(), "get")? {
 
         return Err(RuntimeError::TypeError(
             "Array length cannot be accessor (get)".into(),
         ));
     }
 
-    if rt.has_property_via(&desc.clone(), "set") {
+    if rt.has_property_via_throw(&desc.clone(), "set")? {
 
         return Err(RuntimeError::TypeError(
             "Array length cannot be accessor (set)".into(),
         ));
     }
 
-    let cur_writable = rt.array_length_writable_via(&target.clone())?;
+    let cur_writable = rt.array_length_writable_via(&target)?;
 
-    let old_len = rt.array_length_value_via(&target.clone())?;
+    let old_len = rt.array_length_value_via(&target)?;
 
-    if !rt.has_property_via(&desc.clone(), "value") {
+    if !rt.has_property_via_throw(&desc.clone(), "value")? {
 
-        if rt.has_property_via(&desc.clone(), "writable") {
+        if rt.has_property_via_throw(&desc.clone(), "writable")? {
 
             let new_w = rt.spec_get(&desc.clone(), "writable")?;
 
@@ -1912,7 +1889,7 @@ pub fn array_set_length(
                 }
             }
 
-            rt.array_length_set_internal_via(&target.clone(), &old_len.clone(), &new_w.clone())?;
+            rt.array_length_set_internal_via(&target, &old_len, &new_w)?;
         }
 
         return Ok(target.clone());
@@ -1920,7 +1897,7 @@ pub fn array_set_length(
 
     let raw_value = rt.spec_get(&desc.clone(), "value")?;
 
-    let new_len = rt.to_uint32_strict_via(&raw_value.clone())?;
+    let new_len = rt.to_uint32_strict_via(&raw_value)?;
 
     if !crate::abstract_ops::to_boolean(&cur_writable.clone()) {
 
@@ -1934,22 +1911,22 @@ pub fn array_set_length(
 
     let mut new_writable = cur_writable.clone();
 
-    if rt.has_property_via(&desc.clone(), "writable") {
+    if rt.has_property_via_throw(&desc.clone(), "writable")? {
 
         new_writable = rt.spec_get(&desc.clone(), "writable")?;
     }
 
-    if rt.coerce_to_number(&new_len.clone())? < rt.coerce_to_number(&old_len.clone())? {
+    if (rt.coerce_to_number(&new_len.clone())? < rt.coerce_to_number(&old_len.clone())?) {
 
         let mut idx = Value::Number(
             rt.coerce_to_number(&old_len.clone())? - rt.coerce_to_number(&Value::Number(1_f64))?,
         );
 
-        while rt.coerce_to_number(&idx.clone())? >= rt.coerce_to_number(&new_len.clone())? {
+        while (rt.coerce_to_number(&idx.clone())? >= rt.coerce_to_number(&new_len.clone())?) {
 
-            let idx_key = rt.number_to_string_key_via(&idx.clone())?;
+            let idx_key = rt.number_to_string_key_via(&idx)?;
 
-            let deleted = rt.delete_own_via(&target.clone(), &idx_key.clone())?;
+            let deleted = rt.delete_own_via(&target, &idx_key)?;
 
             if !crate::abstract_ops::to_boolean(&deleted.clone()) {
 
@@ -1958,11 +1935,7 @@ pub fn array_set_length(
                         + rt.coerce_to_number(&Value::Number(1_f64))?,
                 );
 
-                rt.array_length_set_internal_via(
-                    &target.clone(),
-                    &stuck_len.clone(),
-                    &new_writable.clone(),
-                )?;
+                rt.array_length_set_internal_via(&target, &stuck_len, &new_writable)?;
 
                 return Err(RuntimeError::TypeError(
                     "Cannot truncate Array: non-configurable element".into(),
@@ -1975,7 +1948,7 @@ pub fn array_set_length(
         }
     }
 
-    rt.array_length_set_internal_via(&target.clone(), &new_len.clone(), &new_writable.clone())?;
+    rt.array_length_set_internal_via(&target, &new_len, &new_writable)?;
 
     return Ok(target.clone());
 }
@@ -1990,86 +1963,7 @@ pub fn json_serialize_property(
 
     let key = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    let mut value = rt.json_get_property_via(&holder.clone(), &key.clone())?;
-
-    value = rt.json_apply_to_json_via(&value.clone(), &key.clone())?;
-
-    value = rt.json_apply_replacer_via(&holder.clone(), &value.clone(), &key.clone())?;
-
-    value = rt.json_unwrap_wrapper_via(&value.clone())?;
-
-    if crate::abstract_ops::is_strictly_equal(&value.clone(), &Value::Null) {
-
-        return Ok(Value::String(std::rc::Rc::new(
-            crate::value::JsString::from("null".to_string()),
-        )));
-    }
-
-    if crate::abstract_ops::is_strictly_equal(&value.clone(), &Value::Boolean(true)) {
-
-        return Ok(Value::String(std::rc::Rc::new(
-            crate::value::JsString::from("true".to_string()),
-        )));
-    }
-
-    if crate::abstract_ops::is_strictly_equal(&value.clone(), &Value::Boolean(false)) {
-
-        return Ok(Value::String(std::rc::Rc::new(
-            crate::value::JsString::from("false".to_string()),
-        )));
-    }
-
-    if crate::abstract_ops::is_strictly_equal(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            rt.type_of_value(&value.clone()).to_string(),
-        ))),
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "string".to_string(),
-        ))),
-    ) {
-
-        return Ok(rt.json_quote_string_via(&value.clone())?);
-    }
-
-    if crate::abstract_ops::is_strictly_equal(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            rt.type_of_value(&value.clone()).to_string(),
-        ))),
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "number".to_string(),
-        ))),
-    ) {
-
-        return Ok(rt.json_format_number_via(&value.clone())?);
-    }
-
-    if crate::abstract_ops::is_strictly_equal(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            rt.type_of_value(&value.clone()).to_string(),
-        ))),
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "bigint".to_string(),
-        ))),
-    ) {
-
-        return Err(RuntimeError::TypeError(
-            "Do not know how to serialize a BigInt".into(),
-        ));
-    }
-
-    if crate::abstract_ops::is_strictly_equal(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            rt.type_of_value(&value.clone()).to_string(),
-        ))),
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "object".to_string(),
-        ))),
-    ) {
-
-        return Ok(rt.json_serialize_compound_via(&value.clone())?);
-    }
-
-    return Ok(Value::Undefined);
+    return Ok(rt.json_serialize_property_via(&holder, &key)?);
 }
 
 pub fn object_assign_source_into(
@@ -2092,15 +1986,15 @@ pub fn object_assign_source_into(
         return Ok(target.clone());
     }
 
-    let from = rt.to_object_strict_via(&source.clone())?;
+    let from = rt.to_object_strict_via(&source)?;
 
-    let keys = rt.reflect_own_keys_via(&from.clone())?;
+    let keys = rt.reflect_own_keys_via(&from)?;
 
     let len: usize = rt.length_of_array_like(&keys.clone())?;
 
     let mut k: usize = 0_usize;
 
-    while k.clone() < len.clone() {
+    while (k.clone() < len.clone()) {
 
         let key = {
             let _temporary_value_roots =
@@ -2115,7 +2009,7 @@ pub fn object_assign_source_into(
                 keys.clone(),
                 key.clone(),
             ]);
-            rt.is_enumerable_own_via(&from.clone(), &key.clone())?
+            rt.is_enumerable_own_via(&from, &key)?
         };
 
         if crate::abstract_ops::is_strictly_equal(&keep.clone(), &Value::Boolean(true)) {
@@ -2127,7 +2021,7 @@ pub fn object_assign_source_into(
                     keys.clone(),
                     key.clone(),
                 ]);
-                rt.get_via(&from.clone(), &key.clone())?
+                rt.get_via(&from, &key)?
             };
 
             {
@@ -2138,12 +2032,11 @@ pub fn object_assign_source_into(
                     key.clone(),
                     propValue.clone(),
                 ]);
-                rt.set_or_throw_via(&target.clone(), &key.clone(), &propValue.clone())?;
-                Value::Undefined
+                rt.set_or_throw_via(&target, &key, &propValue)?
             };
         }
 
-        k = k.clone() + 1_usize;
+        k = (k.clone() + 1_usize);
     }
 
     return Ok(target.clone());
@@ -2180,31 +2073,21 @@ pub fn to_primitive(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Va
         ));
     }
 
-    let mut method1 = Value::String(std::rc::Rc::new(crate::value::JsString::from(
-        "valueOf".to_string(),
-    )));
+    let mut method1 = Value::String(std::rc::Rc::new(crate::value::JsString::from("valueOf")));
 
-    let mut method2 = Value::String(std::rc::Rc::new(crate::value::JsString::from(
-        "toString".to_string(),
-    )));
+    let mut method2 = Value::String(std::rc::Rc::new(crate::value::JsString::from("toString")));
 
     if crate::abstract_ops::is_strictly_equal(
         &hint.clone(),
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "string".to_string(),
-        ))),
+        &Value::String(std::rc::Rc::new(crate::value::JsString::from("string"))),
     ) {
 
-        method1 = Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "toString".to_string(),
-        )));
+        method1 = Value::String(std::rc::Rc::new(crate::value::JsString::from("toString")));
 
-        method2 = Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "valueOf".to_string(),
-        )));
+        method2 = Value::String(std::rc::Rc::new(crate::value::JsString::from("valueOf")));
     }
 
-    let m1 = rt.get_via(&value.clone(), &method1.clone())?;
+    let m1 = rt.get_via(&value, &method1)?;
 
     if rt.is_callable(&m1.clone()) {
 
@@ -2216,7 +2099,7 @@ pub fn to_primitive(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Va
         }
     }
 
-    let m2 = rt.get_via(&value.clone(), &method2.clone())?;
+    let m2 = rt.get_via(&value, &method2)?;
 
     if rt.is_callable(&m2.clone()) {
 
@@ -2243,7 +2126,7 @@ pub fn object_get_prototype_of(
 
     let obj = rt.to_object(&target.clone())?;
 
-    return Ok(rt.get_prototype_of_via(&obj.clone())?);
+    return Ok(rt.get_prototype_of_via(&obj)?);
 }
 
 pub fn object_set_prototype_of(
@@ -2258,7 +2141,7 @@ pub fn object_set_prototype_of(
 
     let o = rt.to_object(&target.clone())?;
 
-    return Ok(rt.set_prototype_of_via(&o.clone(), &proto.clone())?);
+    return Ok(rt.set_prototype_of_via(&o, &proto)?);
 }
 
 pub fn object_is_extensible(
@@ -2269,7 +2152,7 @@ pub fn object_is_extensible(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.is_extensible_via(&target.clone())?);
+    return Ok(rt.is_extensible_via(&target)?);
 }
 
 pub fn object_is_frozen(
@@ -2280,7 +2163,7 @@ pub fn object_is_frozen(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.is_frozen_via(&target.clone())?);
+    return Ok(rt.is_frozen_via(&target)?);
 }
 
 pub fn object_is_sealed(
@@ -2291,7 +2174,7 @@ pub fn object_is_sealed(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.is_sealed_via(&target.clone())?);
+    return Ok(rt.is_sealed_via(&target)?);
 }
 
 pub fn object_freeze(
@@ -2302,14 +2185,14 @@ pub fn object_freeze(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_freeze_via(&target.clone())?);
+    return Ok(rt.object_freeze_via(&target)?);
 }
 
 pub fn object_seal(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_seal_via(&target.clone())?);
+    return Ok(rt.object_seal_via(&target)?);
 }
 
 pub fn object_prevent_extensions(
@@ -2320,7 +2203,7 @@ pub fn object_prevent_extensions(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_prevent_extensions_via(&target.clone())?);
+    return Ok(rt.object_prevent_extensions_via(&target)?);
 }
 
 pub fn object_has_own(
@@ -2333,7 +2216,7 @@ pub fn object_has_own(
 
     let key = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_has_own_via(&target.clone(), &key.clone())?);
+    return Ok(rt.object_has_own_via(&target, &key)?);
 }
 
 pub fn object_is(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
@@ -2342,7 +2225,7 @@ pub fn object_is(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value
 
     let value2 = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_is_via(&value1.clone(), &value2.clone())?);
+    return Ok(rt.object_is_via(&value1, &value2)?);
 }
 
 pub fn number_is_finite(
@@ -2353,7 +2236,7 @@ pub fn number_is_finite(
 
     let number = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.number_is_finite_via(&number.clone())?);
+    return Ok(rt.number_is_finite_via(&number)?);
 }
 
 pub fn number_is_integer(
@@ -2364,7 +2247,7 @@ pub fn number_is_integer(
 
     let number = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.number_is_integer_via(&number.clone())?);
+    return Ok(rt.number_is_integer_via(&number)?);
 }
 
 pub fn number_is_nan(
@@ -2375,7 +2258,7 @@ pub fn number_is_nan(
 
     let number = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.number_is_nan_via(&number.clone())?);
+    return Ok(rt.number_is_nan_via(&number)?);
 }
 
 pub fn number_is_safe_integer(
@@ -2386,7 +2269,7 @@ pub fn number_is_safe_integer(
 
     let number = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.number_is_safe_integer_via(&number.clone())?);
+    return Ok(rt.number_is_safe_integer_via(&number)?);
 }
 
 pub fn global_is_nan(
@@ -2397,7 +2280,7 @@ pub fn global_is_nan(
 
     let number = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.global_is_nan_via(&number.clone())?);
+    return Ok(rt.global_is_nan_via(&number)?);
 }
 
 pub fn global_is_finite(
@@ -2408,319 +2291,189 @@ pub fn global_is_finite(
 
     let number = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.global_is_finite_via(&number.clone())?);
+    return Ok(rt.global_is_finite_via(&number)?);
 }
 
 pub fn math_abs(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "abs".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("abs", &x)?);
 }
 
 pub fn math_floor(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "floor".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("floor", &x)?);
 }
 
 pub fn math_ceil(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "ceil".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("ceil", &x)?);
 }
 
 pub fn math_round(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "round".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("round", &x)?);
 }
 
 pub fn math_trunc(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "trunc".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("trunc", &x)?);
 }
 
 pub fn math_sqrt(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "sqrt".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("sqrt", &x)?);
 }
 
 pub fn math_cbrt(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "cbrt".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("cbrt", &x)?);
 }
 
 pub fn math_sign(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "sign".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("sign", &x)?);
 }
 
 pub fn math_exp(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "exp".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("exp", &x)?);
 }
 
 pub fn math_expm1(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "expm1".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("expm1", &x)?);
 }
 
 pub fn math_log(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "log".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("log", &x)?);
 }
 
 pub fn math_log1p(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "log1p".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("log1p", &x)?);
 }
 
 pub fn math_log2(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "log2".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("log2", &x)?);
 }
 
 pub fn math_log10(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "log10".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("log10", &x)?);
 }
 
 pub fn math_sin(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "sin".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("sin", &x)?);
 }
 
 pub fn math_cos(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "cos".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("cos", &x)?);
 }
 
 pub fn math_tan(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "tan".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("tan", &x)?);
 }
 
 pub fn math_asin(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "asin".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("asin", &x)?);
 }
 
 pub fn math_acos(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "acos".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("acos", &x)?);
 }
 
 pub fn math_atan(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "atan".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("atan", &x)?);
 }
 
 pub fn math_sinh(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "sinh".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("sinh", &x)?);
 }
 
 pub fn math_cosh(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "cosh".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("cosh", &x)?);
 }
 
 pub fn math_tanh(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "tanh".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("tanh", &x)?);
 }
 
 pub fn math_asinh(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "asinh".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("asinh", &x)?);
 }
 
 pub fn math_acosh(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "acosh".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("acosh", &x)?);
 }
 
 pub fn math_atanh(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
 
     let x = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.math_unary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "atanh".to_string(),
-        ))),
-        &x.clone(),
-    )?);
+    return Ok(rt.math_unary_op_named("atanh", &x)?);
 }
 
 pub fn reflect_has(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
@@ -2729,7 +2482,7 @@ pub fn reflect_has(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Val
 
     let key = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.reflect_has_via(&target.clone(), &key.clone())?);
+    return Ok(rt.reflect_has_via(&target, &key)?);
 }
 
 pub fn reflect_get(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
@@ -2740,7 +2493,7 @@ pub fn reflect_get(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Val
 
     let receiver = args.get(2).cloned().unwrap_or(target.clone());
 
-    return Ok(rt.reflect_get_via_receiver(&target.clone(), &key.clone(), &receiver.clone())?);
+    return Ok(rt.reflect_get_via_receiver(&target, &key, &receiver)?);
 }
 
 pub fn reflect_set(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
@@ -2753,12 +2506,7 @@ pub fn reflect_set(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Val
 
     let receiver = args.get(3).cloned().unwrap_or(target.clone());
 
-    return Ok(rt.reflect_set_via_receiver(
-        &target.clone(),
-        &key.clone(),
-        &value.clone(),
-        &receiver.clone(),
-    )?);
+    return Ok(rt.reflect_set_via_receiver(&target, &key, &value, &receiver)?);
 }
 
 pub fn reflect_delete_property(
@@ -2771,7 +2519,7 @@ pub fn reflect_delete_property(
 
     let key = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.reflect_delete_property_via(&target.clone(), &key.clone())?);
+    return Ok(rt.reflect_delete_property_via(&target, &key)?);
 }
 
 pub fn reflect_own_keys(
@@ -2782,7 +2530,7 @@ pub fn reflect_own_keys(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.reflect_own_keys_via(&target.clone())?);
+    return Ok(rt.reflect_own_keys_via(&target)?);
 }
 
 pub fn reflect_get_prototype_of(
@@ -2793,7 +2541,7 @@ pub fn reflect_get_prototype_of(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.reflect_get_prototype_of_via(&target.clone())?);
+    return Ok(rt.reflect_get_prototype_of_via(&target)?);
 }
 
 pub fn reflect_set_prototype_of(
@@ -2806,7 +2554,7 @@ pub fn reflect_set_prototype_of(
 
     let proto = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.reflect_set_prototype_of_via(&target.clone(), &proto.clone())?);
+    return Ok(rt.reflect_set_prototype_of_via(&target, &proto)?);
 }
 
 pub fn reflect_is_extensible(
@@ -2817,7 +2565,7 @@ pub fn reflect_is_extensible(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.reflect_is_extensible_via(&target.clone())?);
+    return Ok(rt.reflect_is_extensible_via(&target)?);
 }
 
 pub fn reflect_prevent_extensions(
@@ -2828,7 +2576,7 @@ pub fn reflect_prevent_extensions(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.reflect_prevent_extensions_via(&target.clone())?);
+    return Ok(rt.reflect_prevent_extensions_via(&target)?);
 }
 
 pub fn math_pow(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, RuntimeError> {
@@ -2838,11 +2586,9 @@ pub fn math_pow(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value,
     let y = args.get(1).cloned().unwrap_or(Value::Undefined);
 
     return Ok(rt.math_binary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "pow".to_string(),
-        ))),
-        &x.clone(),
-        &y.clone(),
+        &Value::String(std::rc::Rc::new(crate::value::JsString::from("pow"))),
+        &x,
+        &y,
     )?);
 }
 
@@ -2853,11 +2599,9 @@ pub fn math_atan2(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Valu
     let y = args.get(1).cloned().unwrap_or(Value::Undefined);
 
     return Ok(rt.math_binary_op_via(
-        &Value::String(std::rc::Rc::new(crate::value::JsString::from(
-            "atan2".to_string(),
-        ))),
-        &x.clone(),
-        &y.clone(),
+        &Value::String(std::rc::Rc::new(crate::value::JsString::from("atan2"))),
+        &x,
+        &y,
     )?);
 }
 
@@ -2886,7 +2630,7 @@ pub fn object_get_own_property_names(
 
     let obj = rt.to_object(&target.clone())?;
 
-    return Ok(rt.own_property_names_via(&obj.clone())?);
+    return Ok(rt.own_property_names_via(&obj)?);
 }
 
 pub fn object_get_own_property_symbols(
@@ -2899,7 +2643,7 @@ pub fn object_get_own_property_symbols(
 
     let obj = rt.to_object(&target.clone())?;
 
-    return Ok(rt.own_property_symbols_via(&obj.clone())?);
+    return Ok(rt.own_property_symbols_via(&obj)?);
 }
 
 pub fn object_assign(
@@ -2910,10 +2654,7 @@ pub fn object_assign(
 
     let target = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_assign_via(
-        &target.clone(),
-        if args.len() > 1 { &args[1..] } else { &[] },
-    )?);
+    return Ok(rt.object_assign_via(&target, if args.len() > 1 { &args[1..] } else { &[] })?);
 }
 
 pub fn object_from_entries(
@@ -2924,7 +2665,7 @@ pub fn object_from_entries(
 
     let iter = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.object_from_entries_via(&iter.clone())?);
+    return Ok(rt.object_from_entries_via(&iter)?);
 }
 
 pub fn number_prototype_to_fixed(
@@ -2935,7 +2676,7 @@ pub fn number_prototype_to_fixed(
 
     let digits = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.number_proto_to_fixed_via(&this.clone(), &digits.clone())?);
+    return Ok(rt.number_proto_to_fixed_via(&this.clone(), &digits)?);
 }
 
 pub fn number_prototype_value_of(
@@ -2955,7 +2696,7 @@ pub fn number_prototype_to_exponential(
 
     let digits = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.number_proto_to_exponential_via(&this.clone(), &digits.clone())?);
+    return Ok(rt.number_proto_to_exponential_via(&this.clone(), &digits)?);
 }
 
 pub fn number_prototype_to_precision(
@@ -2966,7 +2707,7 @@ pub fn number_prototype_to_precision(
 
     let precision = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.number_proto_to_precision_via(&this.clone(), &precision.clone())?);
+    return Ok(rt.number_proto_to_precision_via(&this.clone(), &precision)?);
 }
 
 pub fn boolean_prototype_value_of(
@@ -2995,7 +2736,7 @@ pub fn string_prototype_char_at(
 
     let pos = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_char_at_via(&this.clone(), &pos.clone())?);
+    return Ok(rt.string_proto_char_at_via(&this.clone(), &pos)?);
 }
 
 pub fn string_prototype_char_code_at(
@@ -3006,7 +2747,7 @@ pub fn string_prototype_char_code_at(
 
     let pos = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_char_code_at_via(&this.clone(), &pos.clone())?);
+    return Ok(rt.string_proto_char_code_at_via(&this.clone(), &pos)?);
 }
 
 pub fn string_prototype_concat(
@@ -3044,7 +2785,7 @@ pub fn string_prototype_to_locale_lower_case(
 
     let locales = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_to_locale_lower_case_via(&this.clone(), &locales.clone())?);
+    return Ok(rt.string_proto_to_locale_lower_case_via(&this.clone(), &locales)?);
 }
 
 pub fn string_prototype_to_locale_upper_case(
@@ -3055,7 +2796,7 @@ pub fn string_prototype_to_locale_upper_case(
 
     let locales = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_to_locale_upper_case_via(&this.clone(), &locales.clone())?);
+    return Ok(rt.string_proto_to_locale_upper_case_via(&this.clone(), &locales)?);
 }
 
 pub fn string_prototype_trim(
@@ -3111,7 +2852,7 @@ pub fn string_prototype_repeat(
 
     let count = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_repeat_via(&this.clone(), &count.clone())?);
+    return Ok(rt.string_proto_repeat_via(&this.clone(), &count)?);
 }
 
 pub fn string_prototype_pad_start(
@@ -3124,7 +2865,7 @@ pub fn string_prototype_pad_start(
 
     let pad = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_pad_start_via(&this.clone(), &target.clone(), &pad.clone())?);
+    return Ok(rt.string_proto_pad_start_via(&this.clone(), &target, &pad)?);
 }
 
 pub fn string_prototype_pad_end(
@@ -3137,7 +2878,7 @@ pub fn string_prototype_pad_end(
 
     let pad = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_pad_end_via(&this.clone(), &target.clone(), &pad.clone())?);
+    return Ok(rt.string_proto_pad_end_via(&this.clone(), &target, &pad)?);
 }
 
 pub fn string_prototype_slice(
@@ -3150,7 +2891,7 @@ pub fn string_prototype_slice(
 
     let end = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_slice_via(&this.clone(), &start.clone(), &end.clone())?);
+    return Ok(rt.string_proto_slice_via(&this.clone(), &start, &end)?);
 }
 
 pub fn string_prototype_substring(
@@ -3163,7 +2904,7 @@ pub fn string_prototype_substring(
 
     let end = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_substring_via(&this.clone(), &start.clone(), &end.clone())?);
+    return Ok(rt.string_proto_substring_via(&this.clone(), &start, &end)?);
 }
 
 pub fn string_prototype_substr(
@@ -3176,7 +2917,7 @@ pub fn string_prototype_substr(
 
     let length = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_substr_via(&this.clone(), &start.clone(), &length.clone())?);
+    return Ok(rt.string_proto_substr_via(&this.clone(), &start, &length)?);
 }
 
 pub fn string_prototype_index_of(
@@ -3189,7 +2930,7 @@ pub fn string_prototype_index_of(
 
     let position = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_index_of_via(&this.clone(), &search.clone(), &position.clone())?);
+    return Ok(rt.string_proto_index_of_via(&this.clone(), &search, &position)?);
 }
 
 pub fn string_prototype_last_index_of(
@@ -3202,11 +2943,7 @@ pub fn string_prototype_last_index_of(
 
     let position = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_last_index_of_via(
-        &this.clone(),
-        &search.clone(),
-        &position.clone(),
-    )?);
+    return Ok(rt.string_proto_last_index_of_via(&this.clone(), &search, &position)?);
 }
 
 pub fn string_prototype_includes(
@@ -3219,7 +2956,7 @@ pub fn string_prototype_includes(
 
     let position = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_includes_via(&this.clone(), &search.clone(), &position.clone())?);
+    return Ok(rt.string_proto_includes_via(&this.clone(), &search, &position)?);
 }
 
 pub fn string_prototype_starts_with(
@@ -3232,11 +2969,7 @@ pub fn string_prototype_starts_with(
 
     let position = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_starts_with_via(
-        &this.clone(),
-        &search.clone(),
-        &position.clone(),
-    )?);
+    return Ok(rt.string_proto_starts_with_via(&this.clone(), &search, &position)?);
 }
 
 pub fn string_prototype_ends_with(
@@ -3249,7 +2982,7 @@ pub fn string_prototype_ends_with(
 
     let position = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_ends_with_via(&this.clone(), &search.clone(), &position.clone())?);
+    return Ok(rt.string_proto_ends_with_via(&this.clone(), &search, &position)?);
 }
 
 pub fn string_prototype_code_point_at(
@@ -3260,7 +2993,7 @@ pub fn string_prototype_code_point_at(
 
     let pos = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_code_point_at_via(&this.clone(), &pos.clone())?);
+    return Ok(rt.string_proto_code_point_at_via(&this.clone(), &pos)?);
 }
 
 pub fn string_prototype_at(
@@ -3271,7 +3004,7 @@ pub fn string_prototype_at(
 
     let index = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_at_via(&this.clone(), &index.clone())?);
+    return Ok(rt.string_proto_at_via(&this.clone(), &index)?);
 }
 
 pub fn string_prototype_normalize(
@@ -3282,7 +3015,7 @@ pub fn string_prototype_normalize(
 
     let form = args.get(0).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_normalize_via(&this.clone(), &form.clone())?);
+    return Ok(rt.string_proto_normalize_via(&this.clone(), &form)?);
 }
 
 pub fn string_prototype_locale_compare(
@@ -3299,9 +3032,9 @@ pub fn string_prototype_locale_compare(
 
     return Ok(rt.string_proto_locale_compare_intl_via(
         &this.clone(),
-        &that.clone(),
-        &locales.clone(),
-        &options.clone(),
+        &that,
+        &locales,
+        &options,
     )?);
 }
 
@@ -3315,7 +3048,7 @@ pub fn string_prototype_split(
 
     let limit = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_split_via(&this.clone(), &separator.clone(), &limit.clone())?);
+    return Ok(rt.string_proto_split_via(&this.clone(), &separator, &limit)?);
 }
 
 pub fn string_prototype_replace(
@@ -3328,11 +3061,7 @@ pub fn string_prototype_replace(
 
     let replacement = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_replace_via(
-        &this.clone(),
-        &search.clone(),
-        &replacement.clone(),
-    )?);
+    return Ok(rt.string_proto_replace_via(&this.clone(), &search, &replacement)?);
 }
 
 pub fn string_prototype_replace_all(
@@ -3345,9 +3074,5 @@ pub fn string_prototype_replace_all(
 
     let replacement = args.get(1).cloned().unwrap_or(Value::Undefined);
 
-    return Ok(rt.string_proto_replace_all_via(
-        &this.clone(),
-        &search.clone(),
-        &replacement.clone(),
-    )?);
+    return Ok(rt.string_proto_replace_all_via(&this.clone(), &search, &replacement)?);
 }

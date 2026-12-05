@@ -8,6 +8,7 @@ members = [
     "crates/cruft",
     "crates/cruftscript-parser",
     "crates/cruftscript-type-checker",
+    "crates/dtls",
     "crates/http-codec",
     "crates/http2-codec",
     "crates/http2-conn",

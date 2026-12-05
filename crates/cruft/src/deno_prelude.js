@@ -1,11 +1,13 @@
 
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import { inspect as nodeInspect } from 'node:util';
+import * as http from 'node:http';
+import * as cp from 'node:child_process';
+
 (function () {
   'use strict';
-  const fs = require('node:fs');
   const fsp = fs.promises;
-  const os = require('node:os');
-  const nodeInspect = require('node:util').inspect;
-  const http = require('node:http');
 
   function toU8(b) {
     if (b instanceof Uint8Array && b.constructor === Uint8Array) return b;
@@ -83,7 +85,6 @@
     close() { try { this.fd.close(); } catch (_) {} }
   }
 
-  const cp = require('node:child_process');
   class Command {
     constructor(cmd, opts) { this._cmd = cmd; this._opts = opts || {}; }
     _spawnOpts() {
@@ -286,7 +287,7 @@
   };
   const _ = enc;
 
-  try { if (process.versions && !process.versions.cruft) process.versions.cruft = '0.0.9'; } catch (_) {}
+  try { if (process.versions && !process.versions.cruft) process.versions.cruft = '0.1.0'; } catch (_) {}
 
   Object.defineProperty(globalThis, 'Deno', {
     value: Deno, writable: true, enumerable: false, configurable: true,

@@ -56,25 +56,26 @@ fn segment_words(chars: &[char]) -> Vec<SegmentRecord> {
                 u16 += chars[i].len_utf16();
                 i += 1;
                 absorb_word_extenders(chars, &mut i, &mut u16, &mut text);
-                if class == SegmentClass::Word
-                    && i + 1 < chars.len()
-                    && chars[i] == '.'
-                    && chars[i - 1].is_ascii_digit()
-                    && chars[i + 1].is_ascii_digit()
-                {
-                    text.push(chars[i]);
-                    u16 += chars[i].len_utf16();
-                    i += 1;
-                }
-                if class == SegmentClass::Word
-                    && i + 1 < chars.len()
-                    && is_mid_word_connector(chars[i])
-                    && chars[i - 1].is_alphanumeric()
-                    && chars[i + 1].is_alphanumeric()
-                {
-                    text.push(chars[i]);
-                    u16 += chars[i].len_utf16();
-                    i += 1;
+
+                if class == SegmentClass::Word && i + 1 < chars.len() {
+                    let prev = chars[i - 1];
+                    let mid = chars[i];
+                    let next = chars[i + 1];
+                    let prev_alpha = prev.is_alphabetic();
+                    let next_alpha = next.is_alphabetic();
+                    let prev_num = prev.is_ascii_digit();
+                    let next_num = next.is_ascii_digit();
+                    let join = if is_word_extend_num_let(mid) {
+                        (prev_alpha || prev_num) && (next_alpha || next_num)
+                    } else {
+                        (prev_alpha && next_alpha && is_word_mid_letter(mid))
+                            || (prev_num && next_num && is_word_mid_num(mid))
+                    };
+                    if join {
+                        text.push(mid);
+                        u16 += mid.len_utf16();
+                        i += 1;
+                    }
                 }
             }
         }
@@ -230,8 +231,48 @@ fn segment_class(c: char) -> SegmentClass {
     }
 }
 
-fn is_mid_word_connector(c: char) -> bool {
-    matches!(c, '\'' | '\u{2019}' | '_')
+fn is_word_mid_letter(c: char) -> bool {
+    matches!(
+        c,
+
+        '\u{003A}' | '\u{00B7}' | '\u{0387}' | '\u{05F4}' | '\u{2027}'
+        | '\u{FE13}' | '\u{FE55}' | '\u{FF1A}'
+
+        | '\u{002E}' | '\u{2018}' | '\u{2019}' | '\u{2024}' | '\u{FE52}'
+        | '\u{FF07}' | '\u{FF0E}'
+
+        | '\u{0027}'
+    )
+}
+
+fn is_word_mid_num(c: char) -> bool {
+    matches!(
+        c,
+
+        '\u{002C}' | '\u{003B}' | '\u{037E}' | '\u{0589}' | '\u{060C}' | '\u{060D}'
+        | '\u{066C}' | '\u{2044}' | '\u{FE50}' | '\u{FE54}' | '\u{FF0C}' | '\u{FF1B}'
+
+        | '\u{002E}' | '\u{2018}' | '\u{2019}' | '\u{2024}' | '\u{FE52}'
+        | '\u{FF07}' | '\u{FF0E}'
+
+        | '\u{0027}'
+    )
+}
+
+fn is_word_extend_num_let(c: char) -> bool {
+    matches!(
+        c,
+        '\u{005F}'
+            | '\u{203F}'
+            | '\u{2040}'
+            | '\u{2054}'
+            | '\u{FE33}'
+            | '\u{FE34}'
+            | '\u{FE4D}'
+            | '\u{FE4E}'
+            | '\u{FE4F}'
+            | '\u{FF3F}'
+    )
 }
 
 fn is_prepend(c: char) -> bool {

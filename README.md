@@ -1,101 +1,97 @@
 # Cruft
 
-A JavaScript and TypeScript runtime with its own engine, built so you can run
-npm dependencies without handing each one your files, network, and environment.
+[![test262](https://img.shields.io/badge/test262-100%25-2ea44f)](https://test262.fyi)
+[![Node v26.13.1 tests](https://img.shields.io/badge/node%20v26.13.1%20tests-73.9%25%20(3%2C882%20%2F%205%2C250)-4c8bf5)](https://cruft.sh/docs)
+[![Node v26.3.0 tests](https://img.shields.io/badge/node%20v26.3.0%20tests-76.6%25%20(3%2C530%20%2F%204%2C608)-4c8bf5)](https://cruft.sh/docs)
+[![npm](https://img.shields.io/npm/v/cruftjs?color=555)](https://www.npmjs.com/package/cruftjs)
+[![license](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-555)](#license)
 
-**[cruft.sh](https://cruft.sh)** · [Documentation](https://cruft.sh/docs) · [GitHub](https://github.com/cruftless-dev/cruft)
+A JavaScript and TypeScript runtime with its own engine. Run npm code without
+handing it your files, network, and environment.
 
-> Cruft is an alpha release (0.0.9). Do not use it in production.
+**[cruft.sh](https://cruft.sh)** · [Docs](https://cruft.sh/docs)
 
-## The problem
+```sh
+npm install -g cruftjs
+cruft app.ts
+```
 
-Every JavaScript project runs code it didn't write. A fresh app pulls in
-hundreds of packages before your first line runs, and nothing in Node stops any
-one of them from reading your `.env`, opening a socket, or shelling out in a
-`postinstall` script. A dependency runs with exactly your authority. `left-pad`,
-`event-stream`, the `xz` backdoor were each this same fact on a different day.
+## Why
 
-Cruft draws a boundary Node can't: authority, scoped to a value, in-process.
-
-## Compartments
-
-A Compartment runs code in its own global scope with only the abilities you hand
-it, and stops it if it runs too long. No subprocess, no copied heap.
+Every package you install runs with your full authority. Cruft lets you give
+code only what it needs, in-process:
 
 ```js
 const c = new Compartment({
-  globals: { fetch },          // it gets fetch, and nothing else
-  timeout_ms: 50,              // and 50ms, which it cannot escape
+  globals: { fetch },   // fetch, and nothing else
+  timeout_ms: 50,       // runaway code is stopped, and can't catch it
 });
-c.evaluate(untrustedSource);   // no fs, no env, no process (none were granted)
+c.evaluate(untrustedSource);
 ```
 
-The same idea applies to your whole dependency tree. `cruft --sealed-deps`
-withholds host authority from every package unless it declares it needs it, and
-`--audit` records what each one asked for. The authority is declined before a
-malicious package can use it, rather than flagged after.
-
-## Its own engine
-
-Node and Deno wrap V8; Bun wraps JavaScriptCore. In each, the engine is a black
-box the runtime drives from outside, so the only boundaries it can draw are the
-isolate and the process.
-
-Cruft's engine is its own, written in Rust to the ECMAScript and WHATWG
-specifications: the parser, bytecode compiler, interpreter, garbage collector,
-and JIT. That is what lets a Compartment be a first-class value and lets
-authority be withheld per module. Cruft runs the full official test262
-conformance suite, tracking a small set of triaged exceptions, and continuously
-diffs its output against Node and V8 on real npm workloads.
-
-## The npm ecosystem still runs
-
-Cruft's compatibility target is the Node ecosystem:
-
-- resolves `node:*` and bare specifiers, runs both CommonJS and ES modules, and
-  honors `package.json` resolution;
-- executes `.ts`/`.mts`/`.cts` by stripping types the way Node's `--strip-types`
-  does, with no build step;
-- ships a package manager in the same binary: `cruft install`, a lockfile, and a
-  content-addressed store.
-
-The bar is that real packages and real workloads like a `vite build` run
-unmodified. Where they don't yet, the docs name the gap.
-
-## Install
+The same idea scales to your whole dependency tree:
 
 ```sh
-# npm (prebuilt binaries for linux, macOS, and Windows; x64 and arm64)
-npm install -g cruftjs
-
-# or build from source
-cargo build --release --bin cruft -p cruft   # binary at target/release/cruft
+cruft --sealed-deps app.js   # dependencies get no host authority unless they declare it
+cruft --audit app.js         # record what each package asked for
 ```
+
+## What you get
+
+- **Its own engine.** Parser, bytecode compiler, interpreter, GC and JIT, written
+  in Rust to the ECMAScript and WHATWG specs. Not a V8 or JavaScriptCore wrapper.
+- **The npm ecosystem.** `node:*` modules, CommonJS and ES modules,
+  `package.json` resolution.
+- **TypeScript with no build step.** Types are stripped the way Node's
+  `--strip-types` does.
+- **A package manager in the same binary.** `cruft install`, a lockfile, a
+  content-addressed store.
 
 ## Use
 
 ```sh
-cruft app.js              # run a file (cruft run app.js is the explicit form)
-cruft app.ts              # TypeScript runs directly, no build step
-cruft install             # install dependencies into a content-addressed store
-cruft                     # start the REPL
-cruft --sealed-deps app.js  # run with host authority withheld from dependencies
+cruft app.js                 # run a file
+cruft app.ts                 # TypeScript, directly
+cruft install                # install dependencies
+cruft                        # REPL
+cruft --sealed-deps app.js   # withhold host authority from dependencies
 ```
 
-## Limitations
+## Conformance
 
-- **The engine is Cruft's own, not a V8 fork.** It has different bugs and a
-  different performance curve, and the JIT is far younger than V8's.
-- **Some surfaces are partial.** A few APIs exist so feature-detection succeeds
-  but do not implement the whole interface. The docs mark each one.
-- **Node compatibility is broad, not a drop-in guarantee.** Where Node diverges
-  from the ECMAScript spec, Cruft follows the spec and models Node's behavior as
-  an explicit compatibility exception.
+| Suite | Result |
+| --- | --- |
+| test262 (test262.fyi harness, normal + strict) | 53,618 / 53,618 · 100% |
+| Node v26.13.1 `test/` corpus | 3,882 / 5,250 · 73.9% |
+| Node v26.3.0 `test/` corpus | 3,530 / 4,608 · 76.6% |
+
+Node numbers are raw exit-status passes from full sweeps, scored the way Bun's
+public Node test-suite tracker scores them. Some passing rows contain upstream
+skips.
+
+## Good to know
+
+- Cruft's engine is younger than V8. Expect different bugs and a different
+  performance curve: startup and HTTP are fast, and some workloads are still
+  slower than Node.
+- Node compatibility is broad, not a drop-in guarantee. Where Node departs from
+  the spec, Cruft follows the spec and models Node's behavior as an explicit
+  exception.
+- The security-policy commands (`cruft trust`, `cruft doctor`) report findings. By default these are advisory flags. Cruft
+  does not claim to block npm installs, block malicious packages, or sandbox Node child processes.
+  To enforce at install time, use `cruft trust install --enforce -- npm install`.
+  `cruft doctor --json` reports each decision with `level`, `enforced`, `action`, `next_action`, `owner`, and sandbox capability predicates.
+
+## Build from source
+
+```sh
+cargo build --release --bin cruft -p cruft   # target/release/cruft
+```
 
 ## License
 
-Licensed under either of Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or
-the MIT License ([LICENSE-MIT](LICENSE-MIT)), at your option.
+MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT),
+[LICENSE-APACHE](LICENSE-APACHE)).
 
 Cruft and CruftScript are trademarks of Frist Development, LLC. The code licenses
 grant no rights in these names, logos, or trade dress.

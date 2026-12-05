@@ -4,6 +4,6 @@ publish.workspace = true
 name = "rusty-js-smallvec"
 version = "0.1.0"
 edition = "2021"
-description = "Hand-derived inline-storage vector; zero-dependency replacement for the smallvec consumed surface used by rusty-js-shapes."
+description = "Pin-Art hand-derived inline-storage vector. Zero-dep replacement for the V010 smallvec consumed-surface in rusty-js-shapes (substrate-replacement wave Tier 1, keeper Decision 100 α)."
 
 [dependencies]

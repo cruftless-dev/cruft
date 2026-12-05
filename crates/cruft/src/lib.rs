@@ -4,14 +4,16 @@ pub mod child_process;
 pub mod console;
 pub mod crizzle;
 pub mod crypto;
-pub mod dgram;
 pub mod deno;
-pub mod reserved;
+pub mod dgram;
 pub mod dns;
 pub mod dns_proto;
+pub mod dtls;
 pub mod events;
 pub mod fetch;
 pub mod fs;
+pub mod hdr_histogram;
+pub mod host_callback;
 pub mod host_surfaces;
 pub mod hpack;
 pub mod http;
@@ -24,14 +26,19 @@ pub mod net;
 pub mod node_stubs;
 pub mod os;
 pub mod path;
+pub mod permission;
+pub mod pkcs12;
 pub mod platform;
 pub mod pm;
 pub mod press;
 pub mod process;
 pub mod querystring;
 pub mod register;
+pub mod reserved;
 pub mod spawn;
 pub mod sqlite;
+pub mod startup_cli;
+pub mod startup_snapshot;
 pub mod stdin;
 pub mod stream;
 pub mod test262_frontmatter;
@@ -40,20 +47,1375 @@ pub mod test_runner;
 pub mod timer;
 pub mod tls;
 pub mod tty;
+
+pub fn canonical_long_option_spelling(arg: &str) -> Option<String> {
+    let rest = arg.strip_prefix("--")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (name, value) = match rest.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (rest, None),
+    };
+    if !name.contains('_') {
+        return None;
+    }
+    let name = name.replace('_', "-");
+    Some(match value {
+        Some(value) => format!("--{name}={value}"),
+        None => format!("--{name}"),
+    })
+}
+
+pub(crate) const WORKER_PER_PROCESS_NODE_OPTIONS: &[&str] = &[
+    "--debug-arraybuffer-allocations",
+    "--no-debug-arraybuffer-allocations",
+    "--disable-wasm-trap-handler",
+    "--no-disable-wasm-trap-handler",
+    "--no-enable-fips",
+    "--no-force-fips",
+    "--icu-data-dir",
+    "--node-memory-debug",
+    "--node-snapshot",
+    "--no-node-snapshot",
+    "--openssl-config",
+    "--openssl-legacy-provider",
+    "--no-openssl-legacy-provider",
+    "--openssl-shared-config",
+    "--no-openssl-shared-config",
+    "--report-compact",
+    "--no-report-compact",
+    "--report-dir",
+    "--report-directory",
+    "--report-filename",
+    "--report-on-fatalerror",
+    "--no-report-on-fatalerror",
+    "--secure-heap",
+    "--secure-heap-min",
+    "--title",
+    "--tls-cipher-list",
+    "--trace-event-categories",
+    "--trace-event-file-pattern",
+    "--trace-events-enabled",
+    "--trace-sigint",
+    "--no-trace-sigint",
+    "--use-bundled-ca",
+    "--no-use-bundled-ca",
+    "--use-openssl-ca",
+    "--no-use-openssl-ca",
+    "--v8-pool-size",
+    "--zero-fill-buffers",
+    "--no-zero-fill-buffers",
+];
+
+pub fn node_options_token_is_disallowed(token: &str) -> bool {
+    matches!(
+        token,
+        "-e" | "--eval"
+            | "-p"
+            | "--print"
+            | "-pe"
+            | "-ep"
+            | "-c"
+            | "--check"
+            | "-i"
+            | "--interactive"
+            | "-h"
+            | "--help"
+            | "-v"
+            | "-V"
+            | "--version"
+            | "--v8-options"
+            | "--expose_internals"
+            | "--expose-internals"
+            | "--test"
+            | "-"
+            | "--"
+    ) || token.starts_with("--env-file")
+}
+
+pub fn validate_heap_percentage_flag(arg: &str) -> Result<Option<f64>, String> {
+    let Some(value) = arg.strip_prefix("--max-old-space-size-percentage=") else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Err("--max-old-space-size-percentage= requires an argument".into());
+    }
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0 && *value <= 100.0)
+        .map(Some)
+        .ok_or_else(|| format!("--max-old-space-size-percentage must be greater than 0 and up to 100. Got: {value}"))
+}
 pub mod url;
+pub mod urlpattern;
 pub mod util;
+pub mod v8_serdes;
+pub mod vfs;
 pub mod vm;
 pub mod wasm;
 pub mod ws;
 pub mod zlib;
 
 use rusty_js_ast::Span;
+use rusty_js_runtime::interp::startup_snapshot_image::{
+    build_startup_snapshot_source_closure_artifact, decode_startup_snapshot_graph_artifact,
+    decode_startup_snapshot_source_closure_artifact, StartupSnapshotCaptureArtifactError,
+    StartupSnapshotGraphRejection, StartupSnapshotImageDecodeError, StartupSnapshotObjectGraph,
+    StartupSnapshotRestoreArtifactError, StartupSnapshotRootValue, StartupSnapshotSourceClass,
+    StartupSnapshotSourceClassRejection, StartupSnapshotSourceClassRestoreError,
+    StartupSnapshotSourceClassScopeBinding, StartupSnapshotSourceClassScopeBindingKind,
+    StartupSnapshotSourceClosure, StartupSnapshotSourceClosureCaptureArtifactError,
+    StartupSnapshotSourceClosureRejection, StartupSnapshotSourceClosureRestoreArtifactError,
+    StartupSnapshotSourceClosureRestoreError, StartupSnapshotUnifiedRootClosureProperty,
+};
 use rusty_js_runtime::value::{
     FunctionInternals, InternalKind, NativeFn, Object, ObjectRef, PromiseStatus, PropertyKey,
 };
 use rusty_js_runtime::{job_queue, HostHook, Runtime, RuntimeError, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
+
+#[derive(Clone)]
+struct StartupSnapshotModuleProperty {
+    key: String,
+    value: Value,
+    getter: Value,
+    setter: Value,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+    accessor: bool,
+}
+
+#[derive(Clone)]
+pub struct StartupSnapshotNamedModuleBaseline {
+    module_name: String,
+    properties: Vec<StartupSnapshotModuleProperty>,
+}
+
+#[derive(Clone)]
+pub struct StartupSnapshotNamedModuleOverlay {
+    pub(crate) module_name: String,
+    pub(crate) additions_artifact: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupSnapshotNamedModuleOverlayError {
+    UnknownModule,
+    SymbolKey,
+    Accessor,
+    BaselineChanged,
+    TargetBaselineMismatch,
+    Artifact,
+    InvalidAdditions,
+}
+
+fn startup_snapshot_module_descriptors(
+    rt: &mut Runtime,
+    module: ObjectRef,
+) -> Result<Vec<StartupSnapshotModuleProperty>, StartupSnapshotNamedModuleOverlayError> {
+
+    let object = rt.obj(module);
+    let mut result = Vec::with_capacity(object.properties.len());
+    for (key, descriptor) in &object.properties {
+        let PropertyKey::String(key) = key else {
+            return Err(StartupSnapshotNamedModuleOverlayError::SymbolKey);
+        };
+        result.push(StartupSnapshotModuleProperty {
+            key: key.clone(),
+            value: descriptor.value.clone(),
+            getter: descriptor.getter.clone().unwrap_or(Value::Undefined),
+            setter: descriptor.setter.clone().unwrap_or(Value::Undefined),
+            writable: descriptor.writable,
+            enumerable: descriptor.enumerable,
+            configurable: descriptor.configurable,
+            accessor: descriptor.getter.is_some() || descriptor.setter.is_some(),
+        });
+    }
+    Ok(result)
+}
+
+fn startup_snapshot_same_module_property(
+    expected: &StartupSnapshotModuleProperty,
+    actual: &StartupSnapshotModuleProperty,
+    compare_value: bool,
+) -> bool {
+    expected.key == actual.key
+        && expected.writable == actual.writable
+        && expected.enumerable == actual.enumerable
+        && expected.configurable == actual.configurable
+        && expected.accessor == actual.accessor
+        && (!compare_value
+            || (Value::same_value(&expected.value, &actual.value)
+                && Value::same_value(&expected.getter, &actual.getter)
+                && Value::same_value(&expected.setter, &actual.setter)))
+}
+
+pub fn startup_snapshot_named_module_baseline(
+    rt: &mut Runtime,
+    module_name: &str,
+) -> Result<StartupSnapshotNamedModuleBaseline, StartupSnapshotNamedModuleOverlayError> {
+    let mut phase_start = std::time::Instant::now();
+    rt.materialize_lazy_host_module(module_name);
+    trace_startup_snapshot_named_baseline_phase(module_name, "materialize", &mut phase_start);
+    let module = root_builtin_module(rt, module_name)
+        .ok_or(StartupSnapshotNamedModuleOverlayError::UnknownModule)?;
+    let properties = startup_snapshot_module_descriptors(rt, module)?;
+    trace_startup_snapshot_named_baseline_phase(module_name, "descriptors", &mut phase_start);
+    Ok(StartupSnapshotNamedModuleBaseline {
+        module_name: module_name.to_owned(),
+        properties,
+    })
+}
+
+fn trace_startup_snapshot_named_baseline_phase(
+    module_name: &str,
+    phase: &str,
+    phase_start: &mut std::time::Instant,
+) {
+    if matches!(
+        std::env::var("CRUFT_STARTUP_SNAPSHOT_TRACE_INTERNAL").as_deref(),
+        Ok("1")
+    ) {
+        eprintln!(
+            "CRUFT_STARTUP_SNAPSHOT_TRACE phase=restore.named_baseline.{module_name}.{phase} elapsed_ns={}",
+            phase_start.elapsed().as_nanos()
+        );
+        *phase_start = std::time::Instant::now();
+    }
+}
+
+const STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES: [&str; 3] = ["fs", "zlib", "path"];
+
+const STARTUP_SNAPSHOT_LIFECYCLE_BOOTSTRAP_MODULES: [&str; 7] =
+    ["assert", "crypto", "dns", "fs", "net", "path", "zlib"];
+
+const STARTUP_SNAPSHOT_CLOSURE_BOOTSTRAP_GLOBALS: [&str; 1] = ["PerformanceObserver"];
+const STARTUP_SNAPSHOT_BOOTSTRAP_EXPORTS: [(&str, &str); 4] = [
+    ("v8", "DefaultSerializer"),
+    ("crypto", "randomUUID"),
+    ("crypto", "randomUUIDv7"),
+    ("crypto", "randomInt"),
+];
+
+const STARTUP_SNAPSHOT_INTRINSIC_EXPORTS: [&str; 10] = [
+    "Array",
+    "Date",
+    "Error",
+    "Map",
+    "Object",
+    "Promise",
+    "RegExp",
+    "Set",
+    "String",
+    "TypeError",
+];
+
+const STARTUP_SNAPSHOT_INTRINSIC_MEMBER_EXPORTS: [(&str, &str); 31] = [
+    ("Object", "assign"),
+    ("Object", "create"),
+    ("Object", "defineProperties"),
+    ("Object", "defineProperty"),
+    ("Object", "entries"),
+    ("Object", "freeze"),
+    ("Object", "fromEntries"),
+    ("Object", "getOwnPropertyDescriptor"),
+    ("Object", "getOwnPropertyDescriptors"),
+    ("Object", "getOwnPropertyNames"),
+    ("Object", "getOwnPropertySymbols"),
+    ("Object", "getPrototypeOf"),
+    ("Object", "hasOwn"),
+    ("Object", "is"),
+    ("Object", "isExtensible"),
+    ("Object", "isFrozen"),
+    ("Object", "isSealed"),
+    ("Object", "keys"),
+    ("Object", "preventExtensions"),
+    ("Object", "seal"),
+    ("Object", "setPrototypeOf"),
+    ("Object", "values"),
+    ("ObjectPrototype", "hasOwnProperty"),
+    ("ObjectPrototype", "isPrototypeOf"),
+    ("ObjectPrototype", "propertyIsEnumerable"),
+    ("ObjectPrototype", "toLocaleString"),
+    ("ObjectPrototype", "toString"),
+    ("ObjectPrototype", "valueOf"),
+    ("EventTargetPrototype", "addEventListener"),
+    ("EventTargetPrototype", "dispatchEvent"),
+    ("EventTargetPrototype", "removeEventListener"),
+];
+
+fn startup_snapshot_intrinsic_owner(rt: &Runtime, owner_name: &str) -> Option<ObjectRef> {
+    match owner_name {
+        "Object" => match rt.global_get("Object") {
+            Value::Object(value) => Some(value),
+            _ => None,
+        },
+        "ObjectPrototype" => match rt.global_get("Object") {
+            Value::Object(object) => match rt.object_get(object, "prototype") {
+                Value::Object(value) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        },
+        "EventTargetPrototype" => match rt.global_get("EventTarget") {
+            Value::Object(object) => match rt.object_get(object, "prototype") {
+                Value::Object(value) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn startup_snapshot_bootstrap_module_backing(module_name: &str) -> &str {
+    match module_name {
+        "crypto" => "__cruft_node_crypto",
+        _ => module_name,
+    }
+}
+
+fn materialize_startup_snapshot_bootstrap_module(rt: &mut Runtime, module_name: &str) {
+    rt.materialize_lazy_host_module(startup_snapshot_bootstrap_module_backing(module_name));
+}
+
+fn startup_snapshot_bootstrap_module(rt: &Runtime, module_name: &str) -> Option<ObjectRef> {
+    root_builtin_module(rt, startup_snapshot_bootstrap_module_backing(module_name))
+}
+
+fn startup_snapshot_classify_bootstrap_export(
+    rt: &Runtime,
+    captured: &Value,
+) -> Option<(String, String)> {
+    for export_name in STARTUP_SNAPSHOT_INTRINSIC_EXPORTS {
+        if matches!(rt.global_get(export_name), Value::Object(value) if matches!(captured, Value::Object(captured) if *captured == value))
+        {
+            return Some(("global".to_owned(), export_name.to_owned()));
+        }
+    }
+    for (owner_name, export_name) in STARTUP_SNAPSHOT_INTRINSIC_MEMBER_EXPORTS {
+        let Some(owner) = startup_snapshot_intrinsic_owner(rt, owner_name) else {
+            continue;
+        };
+        let Some(descriptor) = rt.obj(owner).get_own_str_borrowed(export_name) else {
+            continue;
+        };
+        if descriptor.getter.is_none()
+            && descriptor.setter.is_none()
+            && matches!(&descriptor.value, Value::Object(value) if matches!(captured, Value::Object(captured) if *captured == *value))
+        {
+            return Some((owner_name.to_owned(), export_name.to_owned()));
+        }
+    }
+    for (module_name, export_name) in STARTUP_SNAPSHOT_BOOTSTRAP_EXPORTS {
+        let Some(module) = startup_snapshot_bootstrap_module(rt, module_name) else {
+            continue;
+        };
+
+        let Some(descriptor) = rt.obj(module).get_own_str_borrowed(export_name) else {
+            continue;
+        };
+        if descriptor.getter.is_none()
+            && descriptor.setter.is_none()
+            && matches!(&descriptor.value, Value::Object(export) if matches!(captured, Value::Object(value) if *value == *export))
+        {
+            return Some((module_name.to_owned(), export_name.to_owned()));
+        }
+    }
+    None
+}
+
+fn startup_snapshot_intrinsic_member_export(
+    rt: &Runtime,
+    owner_name: &str,
+    export_name: &str,
+) -> Option<Value> {
+    if !STARTUP_SNAPSHOT_INTRINSIC_MEMBER_EXPORTS.contains(&(owner_name, export_name)) {
+        return None;
+    }
+    let owner = startup_snapshot_intrinsic_owner(rt, owner_name)?;
+    let descriptor = rt.obj(owner).get_own_str_borrowed(export_name)?;
+    (descriptor.getter.is_none() && descriptor.setter.is_none()).then(|| descriptor.value.clone())
+}
+
+fn startup_snapshot_graph_bootstrap_exports(
+    graph: &rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootValueGraph,
+) -> Vec<(&str, &str)> {
+    fn collect<'a>(
+        value: &'a StartupSnapshotRootValue,
+        exports: &mut std::collections::BTreeSet<(&'a str, &'a str)>,
+    ) {
+        if let StartupSnapshotRootValue::BootstrapExport {
+            module_name,
+            export_name,
+        } = value
+        {
+            exports.insert((module_name, export_name));
+        }
+    }
+    let mut exports = std::collections::BTreeSet::new();
+    for value in graph
+        .cells
+        .iter()
+        .chain(graph.roots.iter().map(|root| &root.value))
+    {
+        collect(value, &mut exports);
+    }
+    for object in &graph.ordinary_nodes {
+        for value in object
+            .dense_elements
+            .iter()
+            .chain(object.set_entries.iter())
+        {
+            collect(value, &mut exports);
+        }
+        for entry in &object.map_entries {
+            collect(&entry.key, &mut exports);
+            collect(&entry.value, &mut exports);
+        }
+        for property in &object.properties {
+            collect(&property.value, &mut exports);
+        }
+    }
+    for closure in &graph.closures {
+        for property in &closure.properties {
+            match property {
+                StartupSnapshotUnifiedRootClosureProperty::Data(property) => {
+                    collect(&property.value, &mut exports)
+                }
+                StartupSnapshotUnifiedRootClosureProperty::Accessor { getter, setter, .. } => {
+                    if let Some(value) = getter {
+                        collect(value, &mut exports);
+                    }
+                    if let Some(value) = setter {
+                        collect(value, &mut exports);
+                    }
+                }
+            }
+        }
+    }
+    exports.into_iter().collect()
+}
+
+fn startup_snapshot_is_bootstrap_export(
+    value: &StartupSnapshotRootValue,
+    module_name: &str,
+    export_name: &str,
+) -> bool {
+    matches!(
+        value,
+        StartupSnapshotRootValue::BootstrapExport { module_name: value_module, export_name: value_export }
+            if value_module == module_name && value_export == export_name
+    )
+}
+
+fn startup_snapshot_graph_needs_bootstrap_export(
+    graph: &rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootValueGraph,
+    module_name: &str,
+    export_name: &str,
+) -> bool {
+    if graph
+        .roots
+        .iter()
+        .any(|root| startup_snapshot_is_bootstrap_export(&root.value, module_name, export_name))
+        || graph
+            .cells
+            .iter()
+            .any(|value| startup_snapshot_is_bootstrap_export(value, module_name, export_name))
+    {
+        return true;
+    }
+    for object in &graph.ordinary_nodes {
+        if object
+            .dense_elements
+            .iter()
+            .any(|value| startup_snapshot_is_bootstrap_export(value, module_name, export_name))
+            || object
+                .set_entries
+                .iter()
+                .any(|value| startup_snapshot_is_bootstrap_export(value, module_name, export_name))
+            || object.properties.iter().any(|property| {
+                startup_snapshot_is_bootstrap_export(&property.value, module_name, export_name)
+            })
+            || object.map_entries.iter().any(|entry| {
+                startup_snapshot_is_bootstrap_export(&entry.key, module_name, export_name)
+                    || startup_snapshot_is_bootstrap_export(&entry.value, module_name, export_name)
+            })
+        {
+            return true;
+        }
+    }
+    graph.closures.iter().any(|closure| {
+        closure.properties.iter().any(|property| match property {
+            StartupSnapshotUnifiedRootClosureProperty::Data(property) => {
+                startup_snapshot_is_bootstrap_export(&property.value, module_name, export_name)
+            }
+            StartupSnapshotUnifiedRootClosureProperty::Accessor { getter, setter, .. } => {
+                getter.as_ref().is_some_and(|value| {
+                    startup_snapshot_is_bootstrap_export(value, module_name, export_name)
+                }) || setter.as_ref().is_some_and(|value| {
+                    startup_snapshot_is_bootstrap_export(value, module_name, export_name)
+                })
+            }
+        })
+    })
+}
+
+fn startup_snapshot_fresh_bootstrap_global(rt: &Runtime, property_name: &str) -> Option<Value> {
+    STARTUP_SNAPSHOT_CLOSURE_BOOTSTRAP_GLOBALS
+        .contains(&property_name)
+        .then(|| rt.global_get(property_name))
+        .filter(|value| !matches!(value, Value::Undefined))
+}
+
+pub fn startup_snapshot_capture_source_class_with_bootstrap_scope(
+    rt: &mut Runtime,
+    class: &Value,
+) -> Result<StartupSnapshotSourceClass, StartupSnapshotSourceClassRejection> {
+    for module_name in STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES {
+        rt.materialize_lazy_host_module(module_name);
+    }
+    rt.startup_snapshot_capture_source_class_with_scope(class, |_, captured| {
+        let Value::Object(captured) = captured else {
+            return None;
+        };
+        for module_name in STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES {
+            if root_builtin_module(rt, module_name) == Some(*captured) {
+                return Some(
+                    StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule {
+                        module_name: module_name.to_owned(),
+                    },
+                );
+            }
+        }
+        match rt.global_get("process") {
+            Value::Object(process) if process == *captured => {
+                Some(StartupSnapshotSourceClassScopeBindingKind::FreshProcess)
+            }
+            _ => None,
+        }
+    })
+}
+
+pub fn startup_snapshot_materialize_source_class_with_bootstrap_scope(
+    rt: &mut Runtime,
+    class: &StartupSnapshotSourceClass,
+) -> Result<Value, StartupSnapshotSourceClassRestoreError> {
+    let trace_enabled = matches!(
+        std::env::var("CRUFT_STARTUP_SNAPSHOT_TRACE").as_deref(),
+        Ok("1")
+    );
+    for binding in &class.scope_bindings {
+        if let StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { module_name } =
+            &binding.kind
+        {
+            if !STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES.contains(&module_name.as_str()) {
+                return Err(StartupSnapshotSourceClassRestoreError::MissingScopeBinding);
+            }
+            let materialize_start = std::time::Instant::now();
+            rt.materialize_lazy_host_module(module_name);
+            if trace_enabled {
+                eprintln!(
+                    "CRUFT_STARTUP_SNAPSHOT_TRACE phase=restore.source_class.module.{module_name} elapsed_ns={}",
+                    materialize_start.elapsed().as_nanos(),
+                );
+            }
+        }
+    }
+    let scope_values = class
+        .scope_bindings
+        .iter()
+        .map(|binding| {
+            let value = match &binding.kind {
+                StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule {
+                    module_name,
+                } => root_builtin_module(rt, module_name).map(Value::Object),
+                StartupSnapshotSourceClassScopeBindingKind::FreshProcess => {
+                    match rt.global_get("process") {
+                        Value::Object(process) => Some(Value::Object(process)),
+                        _ => None,
+                    }
+                }
+                StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal {
+                    property_name,
+                } => startup_snapshot_fresh_bootstrap_global(rt, property_name),
+            }
+            .ok_or(StartupSnapshotSourceClassRestoreError::MissingScopeBinding)?;
+            Ok((binding.binding_name.clone(), value))
+        })
+        .collect::<Result<HashMap<_, _>, StartupSnapshotSourceClassRestoreError>>()?;
+    rt.startup_snapshot_materialize_source_class_with_scope(class, |binding| {
+        scope_values.get(&binding.binding_name).cloned()
+    })
+}
+
+pub fn startup_snapshot_capture_source_closure_with_bootstrap_scope(
+    rt: &Runtime,
+    closure: &Value,
+) -> Result<StartupSnapshotSourceClosure, StartupSnapshotSourceClosureRejection> {
+    let process = rt
+        .global_object
+        .map(|global| rt.object_get(global, "process"))
+        .unwrap_or(Value::Undefined);
+    rt.startup_snapshot_capture_source_closure_with_scope(closure, |name, captured| match process {
+        Value::Object(process)
+            if name == "process"
+                && matches!(captured, Value::Object(value) if *value == process) =>
+        {
+            Some(StartupSnapshotSourceClassScopeBindingKind::FreshProcess)
+        }
+        _ if startup_snapshot_fresh_bootstrap_global(rt, name)
+            .is_some_and(|target| Value::same_value(&target, captured)) =>
+        {
+            Some(
+                StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal {
+                    property_name: name.to_owned(),
+                },
+            )
+        }
+        _ => None,
+    })
+}
+
+pub fn startup_snapshot_capture_unified_root_graph_with_bootstrap_scope(
+    rt: &mut Runtime,
+    roots: &[(String, Value)],
+) -> Result<rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootValueGraph,
+    rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootValueGraphCaptureError,
+>{
+
+    let runtime: &Runtime = rt;
+    runtime.startup_snapshot_capture_unified_root_graph_with_registered_weak_refs_and_bootstrap_exports(roots, |_, captured| {
+        let Value::Object(captured) = captured else {
+            return None;
+        };
+        for module_name in STARTUP_SNAPSHOT_LIFECYCLE_BOOTSTRAP_MODULES {
+            if startup_snapshot_bootstrap_module(runtime, module_name) == Some(*captured) {
+                return Some(StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule {
+                    module_name: module_name.to_owned(),
+                });
+            }
+        }
+        None
+    }, |captured| startup_snapshot_classify_bootstrap_export(runtime, captured))
+}
+
+pub fn startup_snapshot_capture_unified_root_graph_with_complete_registered_weak_refs(
+    rt: &mut Runtime,
+    roots: &[(String, Value)],
+) -> Result<rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootValueGraph,
+    rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootValueGraphCaptureError,
+>{
+
+    let runtime: &Runtime = rt;
+    runtime.startup_snapshot_capture_unified_root_graph_with_complete_registered_weak_refs_and_bootstrap_exports(roots, |_, captured| {
+        let Value::Object(captured) = captured else {
+            return None;
+        };
+        for module_name in STARTUP_SNAPSHOT_LIFECYCLE_BOOTSTRAP_MODULES {
+            if startup_snapshot_bootstrap_module(runtime, module_name) == Some(*captured) {
+                return Some(StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule {
+                    module_name: module_name.to_owned(),
+                });
+            }
+        }
+        None
+    }, |captured| startup_snapshot_classify_bootstrap_export(runtime, captured))
+}
+
+pub fn startup_snapshot_materialize_unified_root_graph_with_bootstrap_scope(
+    rt: &mut Runtime,
+    graph: &rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootValueGraph,
+) -> Result<
+    Vec<(String, Value)>,
+    rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootRestoreError,
+> {
+    let internal_weak_reference_facade_ready = rt.global_object.is_some_and(|global| {
+        matches!(
+            rt.object_get(global, "__cruft_internal_weak_reference_proto"),
+            Value::Object(_)
+        )
+    });
+    if graph
+        .weak_refs
+        .iter()
+        .any(|weak_ref| weak_ref.internal_facade)
+        && !internal_weak_reference_facade_ready
+    {
+
+        rt.run_script(
+            "require('internal/util');",
+            "cruft-internal://startup-snapshot-internal-util-bootstrap.js",
+        )
+        .map_err(|_| {
+            rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootRestoreError::RootMismatch
+        })?;
+    }
+    let scope_kinds = graph.cells.iter().filter_map(|cell| match cell {
+        rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotRootValue::Scope(kind) => Some(kind),
+        _ => None,
+    }).chain(graph.ordinary_nodes.iter().flat_map(|node| match &node.prototype {
+        rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotImagePrototype::Class(class) => {
+            class.scope_bindings.iter().map(|binding| &binding.kind).collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    })).collect::<Vec<_>>();
+    for module_name in scope_kinds.iter().filter_map(|kind| match kind {
+        StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { module_name } => {
+            Some(module_name.as_str())
+        }
+        _ => None,
+    }) {
+        if !STARTUP_SNAPSHOT_LIFECYCLE_BOOTSTRAP_MODULES.contains(&module_name) {
+            return Err(rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootRestoreError::RootMismatch);
+        }
+        materialize_startup_snapshot_bootstrap_module(rt, module_name);
+    }
+
+    if scope_kinds.iter().any(|kind| {
+        matches!(kind,
+            StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal { property_name }
+            if property_name == "PerformanceObserver"
+        )
+    }) {
+        rt.materialize_lazy_host_module("perf_hooks");
+    }
+    let bootstrap_globals = scope_kinds
+        .iter()
+        .filter_map(|kind| match kind {
+            StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal { property_name } => {
+                Some((
+                    property_name.clone(),
+                    startup_snapshot_fresh_bootstrap_global(rt, property_name),
+                ))
+            }
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
+    let bootstrap_modules = scope_kinds
+        .iter()
+        .filter_map(|kind| match kind {
+            StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { module_name } => {
+                Some((
+                    module_name.clone(),
+                    startup_snapshot_bootstrap_module(rt, module_name).map(Value::Object),
+                ))
+            }
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
+
+    let has_unbound_net_server = graph.ordinary_nodes.iter().any(|node| {
+        node.properties.iter().any(|property| {
+            property.key == "__cruft_startup_snapshot_unbound_net_server"
+                && matches!(
+                    property.value,
+                    rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotRootValue::Data(
+                        rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotDataValue::Boolean(true)
+                    )
+                )
+        })
+    });
+    let temporary_net = if has_unbound_net_server {
+        let global = rt.global_object.ok_or(
+            rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootRestoreError::RootMismatch,
+        )?;
+        let previous = rt.object_get(global, "net");
+        rt.run_script(
+            "globalThis.net = require('net');",
+            "cruft-internal://startup-snapshot-net-bootstrap.js",
+        )
+        .map_err(|_| {
+            rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotUnifiedRootRestoreError::RootMismatch
+        })?;
+        Some((global, previous))
+    } else {
+        None
+    };
+    let intrinsic_exports = startup_snapshot_graph_bootstrap_exports(graph)
+        .into_iter()
+        .filter(|(module_name, export_name)| {
+            *module_name == "global" && STARTUP_SNAPSHOT_INTRINSIC_EXPORTS.contains(export_name)
+        })
+        .filter_map(|(_, export_name)| match rt.global_get(export_name) {
+            Value::Object(value) => Some((export_name.to_owned(), Value::Object(value))),
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
+    let intrinsic_member_exports = startup_snapshot_graph_bootstrap_exports(graph)
+        .into_iter()
+        .filter_map(|(owner_name, export_name)| {
+            startup_snapshot_intrinsic_member_export(rt, owner_name, export_name)
+                .map(|value| ((owner_name.to_owned(), export_name.to_owned()), value))
+        })
+        .collect::<HashMap<_, _>>();
+    let v8_default_serializer =
+        startup_snapshot_graph_needs_bootstrap_export(graph, "v8", "DefaultSerializer")
+            .then(|| {
+                rt.materialize_lazy_host_module("v8");
+                root_builtin_module(rt, "v8")
+                    .and_then(|v8| rt.spec_get(&Value::Object(v8), "DefaultSerializer").ok())
+            })
+            .flatten();
+    let crypto_exports = ["randomUUID", "randomUUIDv7", "randomInt"]
+        .into_iter()
+        .filter(|export_name| {
+            startup_snapshot_graph_needs_bootstrap_export(graph, "crypto", export_name)
+        })
+        .filter_map(|export_name| {
+            materialize_startup_snapshot_bootstrap_module(rt, "crypto");
+            startup_snapshot_bootstrap_module(rt, "crypto")
+                .and_then(|crypto| rt.spec_get(&Value::Object(crypto), export_name).ok())
+                .map(|value| (export_name, value))
+        })
+        .collect::<HashMap<_, _>>();
+    let result = rt.startup_snapshot_materialize_unified_root_graph_with_registered_weak_refs_and_bootstrap_exports(graph, |kind| match kind {
+        StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal { property_name } =>
+            bootstrap_globals.get(property_name).cloned().flatten(),
+        StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { module_name } =>
+            bootstrap_modules.get(module_name).cloned().flatten(),
+        StartupSnapshotSourceClassScopeBindingKind::FreshProcess => None,
+    }, |module_name, export_name| {
+        if module_name == "global" {
+            return intrinsic_exports.get(export_name).cloned().filter(|value| matches!(value, Value::Object(_)));
+        }
+        if let Some(value) = intrinsic_member_exports
+            .get(&(module_name.to_owned(), export_name.to_owned()))
+            .cloned()
+        {
+            return matches!(value, Value::Object(_)).then_some(value);
+        }
+        if (module_name, export_name) == ("v8", "DefaultSerializer") {
+            return v8_default_serializer.clone().filter(|value| matches!(value, Value::Object(_)));
+        }
+        if module_name == "crypto" {
+            return crypto_exports.get(export_name).cloned().filter(|value| matches!(value, Value::Object(_)));
+        }
+        None
+    });
+    if let Some((global, previous)) = temporary_net {
+        rt.object_set(global, "net".into(), previous);
+    }
+    result
+}
+
+pub fn startup_snapshot_source_closure_capture_cell_identities_with_bootstrap_scope(
+    rt: &Runtime,
+    closure: &Value,
+) -> Result<Vec<usize>, StartupSnapshotSourceClosureRejection> {
+    let process = rt
+        .global_object
+        .map(|global| rt.object_get(global, "process"))
+        .unwrap_or(Value::Undefined);
+    rt.startup_snapshot_source_closure_capture_cell_identities_with_scope(
+        closure,
+        |_, captured| match process {
+            Value::Object(process)
+                if matches!(captured, Value::Object(value) if *value == process) =>
+            {
+                Some(StartupSnapshotSourceClassScopeBindingKind::FreshProcess)
+            }
+            _ => None,
+        },
+    )
+}
+
+pub fn startup_snapshot_capture_source_closure_artifact_with_bootstrap_scope(
+    rt: &Runtime,
+    closure: &Value,
+    runtime_fingerprint: u64,
+    max_frame_len: usize,
+    max_captures: usize,
+    max_nodes: usize,
+    max_properties: usize,
+    max_elements: usize,
+    max_string_len: usize,
+) -> Result<Vec<u8>, StartupSnapshotSourceClosureCaptureArtifactError> {
+    let blockers = rt.startup_snapshot_quiescence_blockers();
+    if !blockers.is_empty() {
+        return Err(StartupSnapshotSourceClosureCaptureArtifactError::NotQuiescent(blockers));
+    }
+    let closure = startup_snapshot_capture_source_closure_with_bootstrap_scope(rt, closure)
+        .map_err(StartupSnapshotSourceClosureCaptureArtifactError::Capture)?;
+    build_startup_snapshot_source_closure_artifact(
+        &closure,
+        runtime_fingerprint,
+        max_frame_len,
+        max_captures,
+        max_nodes,
+        max_properties,
+        max_elements,
+        max_string_len,
+    )
+    .map_err(StartupSnapshotSourceClosureCaptureArtifactError::Artifact)
+}
+
+pub fn startup_snapshot_materialize_source_closure_with_bootstrap_scope(
+    rt: &mut Runtime,
+    closure: &StartupSnapshotSourceClosure,
+) -> Result<Value, StartupSnapshotSourceClosureRestoreError> {
+    let process = rt
+        .global_object
+        .map(|global| rt.object_get(global, "process"))
+        .unwrap_or(Value::Undefined);
+    let bootstrap_globals = closure
+        .scope_bindings
+        .iter()
+        .filter_map(|binding| match &binding.kind {
+            StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal { property_name } => {
+                Some((
+                    property_name.clone(),
+                    startup_snapshot_fresh_bootstrap_global(rt, property_name),
+                ))
+            }
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
+    rt.startup_snapshot_materialize_source_closure_with_scope(closure, |binding| {
+        match &binding.kind {
+            StartupSnapshotSourceClassScopeBindingKind::FreshProcess => match &process {
+                Value::Object(process) => Some(Value::Object(*process)),
+                _ => None,
+            },
+            StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { .. } => None,
+            StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal { property_name } => {
+                bootstrap_globals.get(property_name).cloned().flatten()
+            }
+        }
+    })
+}
+
+pub fn startup_snapshot_materialize_source_closure_group_with_bootstrap_scope(
+    rt: &mut Runtime,
+    closures: &[StartupSnapshotSourceClosure],
+) -> Result<Vec<Value>, StartupSnapshotSourceClosureRestoreError> {
+    let process = rt
+        .global_object
+        .map(|global| rt.object_get(global, "process"))
+        .unwrap_or(Value::Undefined);
+    let bootstrap_globals = closures
+        .first()
+        .into_iter()
+        .flat_map(|closure| closure.scope_bindings.iter())
+        .filter_map(|binding| match &binding.kind {
+            StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal { property_name } => {
+                Some((
+                    property_name.clone(),
+                    startup_snapshot_fresh_bootstrap_global(rt, property_name),
+                ))
+            }
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
+    rt.startup_snapshot_materialize_source_closure_group_with_scope(closures, |binding| {
+        match &binding.kind {
+            StartupSnapshotSourceClassScopeBindingKind::FreshProcess => match &process {
+                Value::Object(process) => Some(Value::Object(*process)),
+                _ => None,
+            },
+            StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { .. } => None,
+            StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal { property_name } => {
+                bootstrap_globals.get(property_name).cloned().flatten()
+            }
+        }
+    })
+}
+
+pub fn startup_snapshot_restore_source_closure_artifact_with_bootstrap_scope(
+    rt: &mut Runtime,
+    artifact: &[u8],
+    runtime_fingerprint: u64,
+    max_frame_len: usize,
+    max_captures: usize,
+    max_nodes: usize,
+    max_properties: usize,
+    max_elements: usize,
+    max_string_len: usize,
+) -> Result<Value, StartupSnapshotSourceClosureRestoreArtifactError> {
+    let blockers = rt.startup_snapshot_quiescence_blockers();
+    if !blockers.is_empty() {
+        return Err(StartupSnapshotSourceClosureRestoreArtifactError::NotQuiescent(blockers));
+    }
+    let closure = decode_startup_snapshot_source_closure_artifact(
+        artifact,
+        runtime_fingerprint,
+        max_frame_len,
+        max_captures,
+        max_nodes,
+        max_properties,
+        max_elements,
+        max_string_len,
+    )
+    .map_err(StartupSnapshotSourceClosureRestoreArtifactError::Artifact)?;
+    startup_snapshot_materialize_source_closure_with_bootstrap_scope(rt, &closure)
+        .map_err(StartupSnapshotSourceClosureRestoreArtifactError::Restore)
+}
+
+pub fn startup_snapshot_capture_ordinary_graph_with_bootstrap_scope(
+    rt: &mut Runtime,
+    root: &Value,
+) -> Result<StartupSnapshotObjectGraph, StartupSnapshotGraphRejection> {
+    for module_name in STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES {
+        rt.materialize_lazy_host_module(module_name);
+    }
+    let runtime: &Runtime = rt;
+    runtime.startup_snapshot_capture_ordinary_graph_with_scope(root, |_, captured| {
+        let Value::Object(captured) = captured else {
+            return None;
+        };
+        for module_name in STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES {
+            if root_builtin_module(runtime, module_name) == Some(*captured) {
+                return Some(
+                    StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule {
+                        module_name: module_name.to_owned(),
+                    },
+                );
+            }
+        }
+        match runtime.global_get("process") {
+            Value::Object(process) if process == *captured => {
+                Some(StartupSnapshotSourceClassScopeBindingKind::FreshProcess)
+            }
+            _ => None,
+        }
+    })
+}
+
+pub fn startup_snapshot_restore_ordinary_graph_with_bootstrap_scope(
+    rt: &mut Runtime,
+    graph: &StartupSnapshotObjectGraph,
+) -> Result<Value, StartupSnapshotImageDecodeError> {
+    let bindings = graph
+        .objects
+        .iter()
+        .filter_map(|object| match &object.prototype {
+            rusty_js_runtime::interp::startup_snapshot_image::StartupSnapshotImagePrototype::Class(class) => {
+                Some(&class.scope_bindings)
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    for binding in &bindings {
+        if let StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { module_name } =
+            &binding.kind
+        {
+            if !STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES.contains(&module_name.as_str()) {
+                return Err(StartupSnapshotImageDecodeError::InvalidLayout);
+            }
+            rt.materialize_lazy_host_module(module_name);
+        }
+    }
+    let mut values = HashMap::new();
+    for binding in bindings {
+        let value = match &binding.kind {
+            StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { module_name } => {
+                root_builtin_module(rt, module_name).map(Value::Object)
+            }
+            StartupSnapshotSourceClassScopeBindingKind::FreshProcess => {
+                match rt.global_get("process") {
+                    Value::Object(process) => Some(Value::Object(process)),
+                    _ => None,
+                }
+            }
+            StartupSnapshotSourceClassScopeBindingKind::FreshBootstrapGlobal { property_name } => {
+                startup_snapshot_fresh_bootstrap_global(rt, property_name)
+            }
+        }
+        .ok_or(StartupSnapshotImageDecodeError::InvalidLayout)?;
+        match values.insert(binding.binding_name.clone(), value.clone()) {
+            Some(previous) if !Value::same_value(&previous, &value) => {
+                return Err(StartupSnapshotImageDecodeError::InvalidLayout)
+            }
+            _ => {}
+        }
+    }
+    rt.startup_snapshot_restore_ordinary_graph_with_scope(
+        graph,
+        |binding: &StartupSnapshotSourceClassScopeBinding| {
+            values.get(&binding.binding_name).cloned()
+        },
+    )
+}
+
+pub fn startup_snapshot_capture_ordinary_artifact_with_bootstrap_scope(
+    rt: &mut Runtime,
+    root: &Value,
+    runtime_fingerprint: u64,
+    max_frame_len: usize,
+    max_nodes: usize,
+    max_properties: usize,
+    max_elements: usize,
+    max_string_len: usize,
+) -> Result<Vec<u8>, StartupSnapshotCaptureArtifactError> {
+    for module_name in STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES {
+        rt.materialize_lazy_host_module(module_name);
+    }
+    let runtime: &Runtime = rt;
+    runtime.startup_snapshot_capture_ordinary_artifact_with_scope(
+        root,
+        runtime_fingerprint,
+        max_frame_len,
+        max_nodes,
+        max_properties,
+        max_elements,
+        max_string_len,
+        |_, captured| {
+            let Value::Object(captured) = captured else {
+                return None;
+            };
+            for module_name in STARTUP_SNAPSHOT_CLASS_BOOTSTRAP_MODULES {
+                if root_builtin_module(runtime, module_name) == Some(*captured) {
+                    return Some(
+                        StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule {
+                            module_name: module_name.to_owned(),
+                        },
+                    );
+                }
+            }
+            match runtime.global_get("process") {
+                Value::Object(process) if process == *captured => {
+                    Some(StartupSnapshotSourceClassScopeBindingKind::FreshProcess)
+                }
+                _ => None,
+            }
+        },
+    )
+}
+
+pub fn startup_snapshot_restore_ordinary_artifact_with_bootstrap_scope(
+    rt: &mut Runtime,
+    artifact: &[u8],
+    runtime_fingerprint: u64,
+    max_frame_len: usize,
+    max_nodes: usize,
+    max_properties: usize,
+    max_elements: usize,
+    max_string_len: usize,
+) -> Result<Value, StartupSnapshotRestoreArtifactError> {
+    let blockers = rt.startup_snapshot_quiescence_blockers();
+    if !blockers.is_empty() {
+        return Err(StartupSnapshotRestoreArtifactError::NotQuiescent(blockers));
+    }
+    let graph = decode_startup_snapshot_graph_artifact(
+        artifact,
+        runtime_fingerprint,
+        max_frame_len,
+        max_nodes,
+        max_properties,
+        max_elements,
+        max_string_len,
+    )
+    .map_err(StartupSnapshotRestoreArtifactError::Artifact)?;
+    startup_snapshot_restore_ordinary_graph_with_bootstrap_scope(rt, &graph)
+        .map_err(StartupSnapshotRestoreArtifactError::Restore)
+}
+
+pub fn startup_snapshot_capture_named_module_overlay(
+    rt: &mut Runtime,
+    baseline: &StartupSnapshotNamedModuleBaseline,
+    runtime_fingerprint: u64,
+    max_frame_len: usize,
+    max_nodes: usize,
+    max_properties: usize,
+    max_elements: usize,
+    max_string_len: usize,
+) -> Result<StartupSnapshotNamedModuleOverlay, StartupSnapshotNamedModuleOverlayError> {
+    rt.materialize_lazy_host_module(&baseline.module_name);
+    let module = root_builtin_module(rt, &baseline.module_name)
+        .ok_or(StartupSnapshotNamedModuleOverlayError::UnknownModule)?;
+    let current = startup_snapshot_module_descriptors(rt, module)?;
+    for expected in &baseline.properties {
+        let Some(actual) = current.iter().find(|property| property.key == expected.key) else {
+            return Err(StartupSnapshotNamedModuleOverlayError::BaselineChanged);
+        };
+        if !startup_snapshot_same_module_property(expected, actual, true) {
+            return Err(StartupSnapshotNamedModuleOverlayError::BaselineChanged);
+        }
+    }
+    let additions = rt.alloc_object(Object::new_dictionary());
+    let _additions_root = rt.push_temporary_value_roots(&[Value::Object(additions)]);
+    let mut addition_names = Vec::new();
+    for property in current {
+        if baseline
+            .properties
+            .iter()
+            .any(|baseline_property| baseline_property.key == property.key)
+        {
+            continue;
+        }
+        if property.accessor {
+            if matches!(
+                std::env::var("CRUFT_STARTUP_SNAPSHOT_TRACE").as_deref(),
+                Ok("1")
+            ) {
+                eprintln!(
+                    "CRUFT_STARTUP_SNAPSHOT_TRACE named_overlay module={} rejection=accessor key={}",
+                    baseline.module_name, property.key
+                );
+            }
+            return Err(StartupSnapshotNamedModuleOverlayError::Accessor);
+        }
+        addition_names.push(property.key.clone());
+        rt.define_data_property_attrs(
+            additions,
+            &property.key,
+            property.value,
+            property.writable,
+            property.enumerable,
+            property.configurable,
+        );
+    }
+    if matches!(
+        std::env::var("CRUFT_STARTUP_SNAPSHOT_TRACE").as_deref(),
+        Ok("1")
+    ) {
+        eprintln!(
+            "CRUFT_STARTUP_SNAPSHOT_TRACE named_overlay module={} additions={addition_names:?}",
+            baseline.module_name
+        );
+    }
+    let additions_artifact = rt
+        .startup_snapshot_capture_ordinary_artifact_with_registered_weak_refs(
+            &Value::Object(additions),
+            runtime_fingerprint,
+            max_frame_len,
+            max_nodes,
+            max_properties,
+            max_elements,
+            max_string_len,
+        )
+        .map_err(|error| {
+            if matches!(std::env::var("CRUFT_STARTUP_SNAPSHOT_TRACE").as_deref(), Ok("1")) {
+                eprintln!(
+                    "CRUFT_STARTUP_SNAPSHOT_TRACE named_overlay module={} rejection=artifact detail={error:?}",
+                    baseline.module_name
+                );
+            }
+            StartupSnapshotNamedModuleOverlayError::Artifact
+        })?;
+    Ok(StartupSnapshotNamedModuleOverlay {
+        module_name: baseline.module_name.clone(),
+        additions_artifact,
+    })
+}
+
+pub fn startup_snapshot_restore_named_module_overlay(
+    rt: &mut Runtime,
+    baseline: &StartupSnapshotNamedModuleBaseline,
+    overlay: &StartupSnapshotNamedModuleOverlay,
+    runtime_fingerprint: u64,
+    max_frame_len: usize,
+    max_nodes: usize,
+    max_properties: usize,
+    max_elements: usize,
+    max_string_len: usize,
+) -> Result<(), StartupSnapshotNamedModuleOverlayError> {
+    let mut phase_start = std::time::Instant::now();
+    if baseline.module_name != overlay.module_name {
+        return Err(StartupSnapshotNamedModuleOverlayError::TargetBaselineMismatch);
+    }
+    rt.materialize_lazy_host_module(&overlay.module_name);
+    trace_startup_snapshot_named_overlay_phase(
+        &overlay.module_name,
+        "materialize",
+        &mut phase_start,
+    );
+    let module = root_builtin_module(rt, &overlay.module_name)
+        .ok_or(StartupSnapshotNamedModuleOverlayError::UnknownModule)?;
+    let target = startup_snapshot_module_descriptors(rt, module)?;
+    trace_startup_snapshot_named_overlay_phase(&overlay.module_name, "baseline", &mut phase_start);
+    if target.len() != baseline.properties.len()
+        || baseline.properties.iter().any(|expected| {
+            target
+                .iter()
+                .find(|actual| actual.key == expected.key)
+                .is_none_or(|actual| {
+                    !startup_snapshot_same_module_property(expected, actual, false)
+                })
+        })
+    {
+        return Err(StartupSnapshotNamedModuleOverlayError::TargetBaselineMismatch);
+    }
+    let additions = rt
+        .startup_snapshot_restore_ordinary_artifact(
+            &overlay.additions_artifact,
+            runtime_fingerprint,
+            max_frame_len,
+            max_nodes,
+            max_properties,
+            max_elements,
+            max_string_len,
+        )
+        .map_err(|_| StartupSnapshotNamedModuleOverlayError::Artifact)?;
+    let Value::Object(additions) = additions else {
+        return Err(StartupSnapshotNamedModuleOverlayError::InvalidAdditions);
+    };
+    trace_startup_snapshot_named_overlay_phase(
+        &overlay.module_name,
+        "additions_decode",
+        &mut phase_start,
+    );
+    let _additions_root = rt.push_temporary_value_roots(&[Value::Object(additions)]);
+    for property in startup_snapshot_module_descriptors(rt, additions)? {
+        if property.accessor
+            || baseline
+                .properties
+                .iter()
+                .any(|baseline_property| baseline_property.key == property.key)
+        {
+            return Err(StartupSnapshotNamedModuleOverlayError::InvalidAdditions);
+        }
+        rt.define_data_property_attrs(
+            module,
+            &property.key,
+            property.value,
+            property.writable,
+            property.enumerable,
+            property.configurable,
+        );
+    }
+    trace_startup_snapshot_named_overlay_phase(&overlay.module_name, "apply", &mut phase_start);
+    Ok(())
+}
+
+fn trace_startup_snapshot_named_overlay_phase(
+    module_name: &str,
+    phase: &str,
+    phase_start: &mut std::time::Instant,
+) {
+    if matches!(
+        std::env::var("CRUFT_STARTUP_SNAPSHOT_TRACE_INTERNAL").as_deref(),
+        Ok("1")
+    ) {
+        eprintln!(
+            "CRUFT_STARTUP_SNAPSHOT_TRACE phase=restore.named_overlay.{module_name}.{phase} elapsed_ns={}",
+            phase_start.elapsed().as_nanos()
+        );
+        *phase_start = std::time::Instant::now();
+    }
+}
+
+pub fn install_startup_snapshot_bootstrap(rt: &mut Runtime, argv: Vec<String>) {
+    rt.install_intrinsics();
+    install_cruft_host(rt, argv);
+
+    rt.collect();
+}
+
+pub fn apply_post_refresh_host_policy(rt: &mut Runtime) {
+    if let Some(limit) = std::env::var("CRUFT_NODE_STACK_TRACE_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        if let Value::Object(error) = rt.global_get("Error") {
+            rt.object_set(error, "stackTraceLimit".into(), Value::Number(limit as f64));
+        }
+    }
+}
 
 pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
     let __host_t0 = std::env::var("CRUFT_BOOT_TRACE")
@@ -81,6 +1443,7 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
     rt.register_root_source(tls::collect_roots_for_runtime);
     rt.register_root_source(wasm::collect_roots_for_runtime);
     rt.register_root_source(spawn::collect_roots_for_runtime);
+    rt.register_root_source(ipc::collect_roots_for_runtime);
     rt.register_root_source(ws::collect_roots_for_runtime);
 
     rt.register_lazy_host_module(&["path", "__cruft_path"], |rt| {
@@ -92,10 +1455,22 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
         os::install(rt);
         os::install_canonical(rt);
     });
-    process::install(rt, argv);
+    ht!(__host_t0, process::install(rt, argv));
     ht!(__host_t0, process::install_canonical(rt));
 
     ht!(__host_t0, fs::install_poll_io(rt));
+    rt.install_host_hook(rusty_js_runtime::module::HostHook::PollReady(Box::new(
+        |rt| {
+
+            let timers_due = fs::poll_due_timers(rt)?;
+            let http_ready = http::poll_io_nonsticky(rt)?;
+            let child_progress = spawn::harvest(rt)?;
+            if !child_progress && spawn::has_open_for_runtime(rt) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(timers_due || http_ready || child_progress)
+        },
+    )));
     rt.register_lazy_host_module(&["fs", "fs_promises", "__cruft_fs"], |rt| {
         fs::install(rt);
         fs::install_canonical(rt);
@@ -107,6 +1482,22 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
             }
         }
     });
+
+    rt.install_host_hook(HostHook::CheckModuleRead(Box::new(|rt, url| {
+        if let Some(path) = url.strip_prefix("file://") {
+
+            if matches!(
+                rt.caps.mode,
+                rusty_js_runtime::caps::CapMode::Sealed
+                    | rusty_js_runtime::caps::CapMode::SealedDeps
+            ) && path.contains("/node_modules/")
+            {
+                return Ok(());
+            }
+            fs::check_fs(rt, rusty_js_runtime::caps::FsOp::Read(path.into()))?;
+        }
+        Ok(())
+    })));
     rt.register_lazy_host_module(&["dns", "dns_promises", "__cruft_dns"], |rt| {
         dns::install_canonical(rt);
         dns::install(rt);
@@ -116,8 +1507,14 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
 
     ht!(__host_t0, module_ns::install(rt));
 
-    ht!(__host_t0, http::install(rt));
-    ht!(__host_t0, http::install_canonical(rt));
+    ht!(__host_t0, http::install_bun_global(rt));
+    rt.register_lazy_host_module(
+        &["http", "_http_common", "__cruft_http", "__cruft_serve"],
+        |rt| {
+            http::install(rt);
+            http::install_canonical(rt);
+        },
+    );
     ht!(__host_t0, ws::install_canonical(rt));
     ht!(__host_t0, tls::install_http2_canonical(rt));
 
@@ -125,25 +1522,39 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
     ht!(__host_t0, fetch::install(rt));
     ht!(__host_t0, spawn::install(rt));
 
-    rt.register_lazy_host_module_hidden(&["__bun_sqlite", "__node_sqlite", "__cruft_sqlite"], |rt| sqlite::install(rt));
+    rt.register_lazy_host_module_hidden(
+        &["__bun_sqlite", "__node_sqlite", "__cruft_sqlite"],
+        |rt| sqlite::install(rt),
+    );
 
     rt.register_lazy_host_module_hidden(&["__crizzle"], |rt| crizzle::install(rt));
 
-    rt.register_lazy_host_module(&["crypto"], |rt| crypto::install(rt));
+    rt.register_lazy_host_module_hidden(&["__cruft_node_crypto"], |rt| crypto::install(rt));
 
     rt.register_lazy_host_module_hidden(&["__cruft_press"], |rt| press::install(rt));
 
     rt.register_lazy_host_module_hidden(&["__cruft_pm"], |rt| pm::install(rt));
 
-    rt.register_lazy_host_module_hidden(&["__node_assert", "__node_assert_strict"], |rt| assert::install(rt));
+    rt.register_lazy_host_module_hidden(
+        &["assert", "__node_assert", "__node_assert_strict"],
+        |rt| assert::install(rt),
+    );
 
     rt.register_lazy_host_module(&["https"], |rt| https::install(rt));
 
-    rt.register_lazy_host_module_hidden(&["stream"], |rt| {
-        stream::install(rt);
-        stream::wire_event_emitter_alias(rt);
-        stream::install_iterator_helpers(rt);
-    });
+    rt.register_lazy_host_module_hidden(
+        &[
+            "stream",
+            "stream_consumers",
+            "stream_promises",
+            "stream_web",
+        ],
+        |rt| {
+            stream::install(rt);
+            stream::wire_event_emitter_alias(rt);
+            stream::install_iterator_helpers(rt);
+        },
+    );
     ht!(__host_t0, url::install(rt));
     ht!(__host_t0, url::install_canonical(rt));
 
@@ -152,8 +1563,11 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
         querystring::install_canonical(rt);
     });
 
-    util::install(rt);
+    ht!(__host_t0, util::install(rt));
     rt.register_lazy_host_module(&["zlib"], |rt| zlib::install(rt));
+    rt.register_lazy_host_module(&["__cruft_node_vfs"], |rt| vfs::install(rt));
+
+    rt.register_lazy_host_module(&["__cruft_node_dtls"], |rt| dtls::install(rt));
 
     rt.register_lazy_host_module(
         &[
@@ -173,25 +1587,114 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
     rt.register_lazy_host_module(&["tty"], |rt| tty::install(rt));
     ht!(__host_t0, events::install(rt));
     ht!(__host_t0, events::install_canonical(rt));
-    if let rusty_js_runtime::Value::Object(process) = rt.global_get("process") {
+    let host_process = match rt.engine_helpers.get("__cruft_host_process") {
+        Some(rusty_js_runtime::Value::Object(process)) => Some(*process),
+        _ => None,
+    };
+    if let Some(process) = host_process {
         process::wire_event_emitter_prototype(rt, process);
         process::install_stdio_event_emitters(rt, process);
     }
 
     ht!(__host_t0, node_stubs::install_all_eager(rt));
 
-    ht!(__host_t0, node_stubs::install_web_worker(rt));
+    ht!(__host_t0, process::install_canonical(rt));
+    ht!(__host_t0, node_stubs::install_buffer_canonical(rt));
+
+    rt.register_lazy_host_module(&["perf_hooks"], |rt| {
+        let perf = match rt.global_get("performance") {
+            Value::Object(value) => value,
+            _ => return,
+        };
+        let po_ctor = match rt.global_get("PerformanceObserver") {
+            Value::Object(value) => value,
+            _ => return,
+        };
+        let perf_entry_proto = match rt.object_get(perf, "__perf_entry_proto") {
+            Value::Object(value) => value,
+            _ => return,
+        };
+        let perf_mark_proto = match rt.object_get(perf, "__perf_mark_proto") {
+            Value::Object(value) => value,
+            _ => return,
+        };
+        let perf_measure_proto = match rt.object_get(perf, "__perf_measure_proto") {
+            Value::Object(value) => value,
+            _ => return,
+        };
+        let perf_resource_timing_proto = match rt.object_get(perf, "__perf_resource_timing_proto") {
+            Value::Object(value) => value,
+            _ => return,
+        };
+        let event_loop_utilization = match rt.object_get(perf, "eventLoopUtilization") {
+            Value::Object(value) => value,
+            _ => return,
+        };
+        node_stubs::install_perf_hooks(
+            rt,
+            perf,
+            po_ctor,
+            perf_entry_proto,
+            perf_mark_proto,
+            perf_measure_proto,
+            perf_resource_timing_proto,
+            event_loop_utilization,
+        );
+    });
+    ht!(__host_t0, node_stubs::install_web_storage_availability(rt));
+    ht!(__host_t0, node_stubs::install_shared_array(rt));
+    if std::env::var_os("CRUFT_NODE_SAB_PER_CONTEXT").is_some() {
+
+        let global = rt.global_object.expect("global object");
+        let shared_array_buffer = rt.global_get("SharedArrayBuffer");
+        rt.set_engine_sentinel(
+            global,
+            "__cruft_internal_shared_array_buffer_ctor",
+            shared_array_buffer,
+        );
+        let _ = rt.delete_own_via(
+            &Value::Object(global),
+            &Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
+                "SharedArrayBuffer",
+            ))),
+        );
+    }
+
+    rt.register_lazy_host_function(
+        "Worker",
+        false,
+        |_rt, _args| {
+            Err(rusty_js_runtime::RuntimeError::TypeError(
+                "Worker is not ready".into(),
+            ))
+        },
+        |rt| node_stubs::install_web_worker(rt),
+    );
 
     rt.register_lazy_host_module(&["constants"], |rt| node_stubs::install_constants(rt));
 
-    rt.register_lazy_host_module(&["child_process"], |rt| node_stubs::install_child_process(rt));
+    rt.register_lazy_host_module(&["child_process"], |rt| {
+        node_stubs::install_child_process(rt)
+    });
     rt.register_lazy_host_module(&["tls", "__cruft_tls"], |rt| node_stubs::install_tls(rt));
     rt.register_lazy_host_module(&["readline", "readline_promises"], |rt| {
         node_stubs::install_readline(rt)
     });
-    rt.register_lazy_host_module(&["worker_threads", "__cruft_worker"], |rt| {
+    rt.register_lazy_host_module(&["sea"], |rt| node_stubs::install_sea(rt));
+    rt.register_private_lazy_host_module(&["worker_threads", "__cruft_worker"], |rt| {
         node_stubs::install_worker_threads(rt)
     });
+
+    rt.register_lazy_host_function(
+        "BroadcastChannel",
+        false,
+        |_rt, _args| {
+            Err(rusty_js_runtime::RuntimeError::TypeError(
+                "BroadcastChannel is not ready".into(),
+            ))
+        },
+        |rt| ipc::install_broadcast_channel(rt),
+    );
     rt.register_lazy_host_module(&["cluster"], |rt| node_stubs::install_cluster(rt));
     rt.register_lazy_host_module(&["repl"], |rt| node_stubs::install_repl(rt));
     rt.register_lazy_host_module(&["trace_events"], |rt| node_stubs::install_trace_events(rt));
@@ -203,7 +1706,15 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
     rt.register_lazy_host_module(&["inspector"], |rt| node_stubs::install_inspector(rt));
     rt.register_lazy_host_module(&["vm", "__cruft_vm"], |rt| node_stubs::install_vm(rt));
     rt.register_lazy_host_module(&["punycode"], |rt| node_stubs::install_punycode(rt));
-    rt.register_lazy_host_module(&["async_hooks"], |rt| node_stubs::install_async_hooks(rt));
+    rt.register_lazy_host_module(&["async_hooks", "__cruft_internal_async_hooks"], |rt| {
+        node_stubs::install_async_hooks(rt)
+    });
+    rt.register_lazy_host_module(&["__cruft_internal_async_context_frame"], |rt| {
+        node_stubs::install_internal_async_context_frame(rt)
+    });
+    rt.register_lazy_host_module(&["__cruft_internal_readline_utils"], |rt| {
+        node_stubs::install_internal_readline_utils(rt)
+    });
     rt.register_lazy_host_module(&["domain"], |rt| node_stubs::install_domain(rt));
     rt.register_lazy_host_module(&["__cruft_internal_event_target"], |rt| {
         node_stubs::install_internal_event_target(rt)
@@ -232,13 +1743,61 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
     ht!(__host_t0, test262_host::install(rt));
     install_builtin_module_resolver(rt);
     install_cruftscript_module_loader(rt);
+    node_stubs::install_compile_cache_module_lifecycle(rt);
 
     ht!(__host_t0, wasm::install(rt));
     ht!(__host_t0, wasm::install_wasi(rt));
-    ht!(__host_t0, deno::install(rt));
-    rt.install_global_this_refresh();
 
-    if let rusty_js_runtime::Value::Object(process) = rt.global_get("process") {
+    if deno::enabled() {
+        rt.register_lazy_host_module(&["Deno"], deno::install);
+    }
+
+    ht!(
+        __host_t0,
+        node_stubs::install_worker_thread_channel_globals(rt)
+    );
+    rt.install_global_this_refresh();
+    apply_post_refresh_host_policy(rt);
+
+    for name in [
+        "global",
+        "queueMicrotask",
+        "clearImmediate",
+        "clearInterval",
+        "clearTimeout",
+        "atob",
+        "btoa",
+        "performance",
+        "setImmediate",
+        "setInterval",
+        "setTimeout",
+        "structuredClone",
+        "fetch",
+        "crypto",
+        "navigator",
+        "sessionStorage",
+    ] {
+        rt.set_global_property_enumerable(name, true);
+    }
+
+    let host_process = match rt.engine_helpers.get("__cruft_host_process") {
+        Some(rusty_js_runtime::Value::Object(process)) => Some(*process),
+        _ => None,
+    };
+    if let Some(process) = host_process {
+        process::wire_event_emitter_prototype(rt, process);
+    }
+
+    util::sync_text_encoding_exports(rt);
+
+    let process = match rt.global_get("process") {
+        rusty_js_runtime::Value::Object(process) => Some(process),
+        _ => match rt.engine_helpers.get("__cruft_host_process") {
+            Some(rusty_js_runtime::Value::Object(process)) => Some(*process),
+            _ => None,
+        },
+    };
+    if let Some(process) = process {
         ipc::install_child_bootstrap(rt, process);
 
         stdin::install(rt, process);
@@ -249,13 +1808,6 @@ pub fn install_cruft_host(rt: &mut Runtime, argv: Vec<String>) {
             t0.elapsed().as_secs_f64() * 1000.0
         );
     }
-}
-
-#[deprecated(
-    note = "use install_cruft_host; install_bun_host is pre-Cruft host-v2 migration vocabulary"
-)]
-pub fn install_bun_host(rt: &mut Runtime, argv: Vec<String>) {
-    install_cruft_host(rt, argv)
 }
 
 fn install_cruftscript_boundary_audit_helper(rt: &mut Runtime) {
@@ -303,6 +1855,7 @@ fn install_cruftscript_boundary_audit_helper(rt: &mut Runtime) {
             name: "__cruftscript_boundary_audit".to_string(),
             length: 0,
             native,
+            call_effect: rusty_js_runtime::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),
@@ -348,6 +1901,7 @@ fn install_cruftscript_endowment_helper(rt: &mut Runtime) {
             name: "__cruftscript_endow".to_string(),
             length: 3,
             native,
+            call_effect: rusty_js_runtime::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),
@@ -394,7 +1948,10 @@ pub(crate) fn build_cruftscript_module_namespace(
                     .iter()
                     .map(|d| format!(
                         "{:?} {}..{}: {}",
-                        d.code, d.span.start, d.span.end, d.message
+                        d.code,
+                        d.span.start(),
+                        d.span.end(),
+                        d.message
                     ))
                     .collect::<Vec<_>>()
                     .join("; "),
@@ -422,7 +1979,10 @@ pub(crate) fn build_cruftscript_module_namespace(
                     .iter()
                     .map(|d| format!(
                         "{:?} {}..{}: {}",
-                        d.code, d.span.start, d.span.end, d.message
+                        d.code,
+                        d.span.start(),
+                        d.span.end(),
+                        d.message
                     ))
                     .collect::<Vec<_>>()
                     .join("; "),
@@ -438,7 +1998,11 @@ pub(crate) fn build_cruftscript_module_namespace(
             .map(|d| {
                 format!(
                     "stage=runtime-boundary code={:?} span={}..{} path={} message={}",
-                    d.code, d.span.start, d.span.end, checked.provenance.path, d.message
+                    d.code,
+                    d.span.start(),
+                    d.span.end(),
+                    checked.provenance.path,
+                    d.message
                 )
             })
             .collect::<Vec<_>>()
@@ -475,6 +2039,7 @@ pub(crate) fn build_cruftscript_module_namespace(
                 name: name.clone(),
                 length: arity as u32,
                 native,
+                call_effect: rusty_js_runtime::value::NativeCallEffectDescriptor::Opaque,
                 is_constructor: false,
                 creation_realm: 0,
                 roots: Vec::new(),
@@ -561,6 +2126,7 @@ fn cruftscript_boundary_validator(rt: &mut Runtime, name: &'static str, verdict:
             name: name.to_string(),
             length: 0,
             native,
+            call_effect: rusty_js_runtime::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),
@@ -615,6 +2181,7 @@ fn cruftscript_policy_aware_boundary_validator(
             name: "__cruftscript_boundary_policy_level".to_string(),
             length: 1,
             native,
+            call_effect: rusty_js_runtime::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),
@@ -2169,7 +3736,8 @@ fn cruftscript_eval_predicate_record_call(
     let Value::String(key) = key else {
         return Err(RuntimeError::TypeError(format!(
             "cruftscript dynamic predicate record call requires a string key at {}:{}",
-            module_url, call.span.start
+            module_url,
+            call.span.start()
         )));
     };
     let Some(candidate) = call
@@ -2184,7 +3752,7 @@ fn cruftscript_eval_predicate_record_call(
             "cruftscript dynamic predicate record call cannot resolve own predicate key `{}` at {}:{}",
             key.as_str(),
             module_url,
-            call.span.start
+            call.span.start()
         )));
     };
     let arg = cruftscript_runtime_expression_to_runtime_with_env(rt, module_url, &call.arg, env)?;
@@ -5756,6 +7324,54 @@ fn cruftscript_import_edge_non_callable_error(
     RuntimeError::TypeError(format!("{}; {}", record.message, record.tooling_line()))
 }
 
+fn emit_legacy_tls_deprecation(rt: &mut Runtime, marker: &str, message: &str) {
+    let Value::Object(global) = rt.global_get("globalThis") else {
+        return;
+    };
+    if matches!(rt.object_get(global, marker), Value::Boolean(true)) {
+        return;
+    }
+    rt.object_set(global, marker.into(), Value::Boolean(true));
+    let Value::Object(process) = crate::process::canonical_process(rt) else {
+        return;
+    };
+    let emit_warning = rt.object_get(process, "emitWarning");
+    if !rt.is_callable(&emit_warning) {
+        return;
+    }
+    let options = rt.alloc_object(Object::new_ordinary());
+    rt.object_set(
+        options,
+        "type".into(),
+        Value::String(Rc::new("DeprecationWarning".into())),
+    );
+    rt.object_set(
+        options,
+        "code".into(),
+        Value::String(Rc::new("DEP0192".into())),
+    );
+    let _ = rt.call_function(
+        emit_warning,
+        Value::Object(process),
+        vec![
+            Value::String(Rc::new(message.into())),
+            Value::Object(options),
+        ],
+    );
+}
+
+fn legacy_tls_namespace(rt: &mut Runtime, members: &[&str]) -> Option<ObjectRef> {
+    rt.materialize_lazy_host_module("tls");
+    let Value::Object(tls) = rt.global_get("tls") else {
+        return None;
+    };
+    let namespace = rt.alloc_object(Object::new_ordinary());
+    for member in members {
+        rt.object_set(namespace, (*member).into(), rt.object_get(tls, member));
+    }
+    Some(namespace)
+}
+
 pub fn install_builtin_module_resolver(rt: &mut Runtime) {
     let root_global = rt.global_object;
     rt.install_host_hook(HostHook::ResolveBuiltinModule(Box::new(move |rt, specifier| {
@@ -5779,6 +7395,16 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
             }
         }
 
+        if specifier.starts_with("internal/")
+            && std::env::var_os("CRUFT_NODE_EXPOSE_INTERNALS").is_none()
+            && !matches!(
+                rt.engine_helpers.get("__cruft_expose_internals"),
+                Some(Value::Boolean(true))
+            )
+        {
+            return Ok(None);
+        }
+
         let global_name = match specifier {
 
             "node:fs/promises" | "fs/promises" => "fs_promises",
@@ -5788,17 +7414,20 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
             "cruft:path" => "__cruft_path",
             "node:os" | "os" => "os",
             "cruft:os" => "__cruft_os",
-            "node:process" | "process" => "process",
+            "node:process" | "process" => "__cruft_node_process",
             "cruft:process" => "__cruft_process",
 
-            "node:http" | "http" => "http",
+            "node:http" | "http" | "_http_agent" => "http",
+            "_http_server" => {
+                return Ok(Some(crate::http::make_internal_http_server_module(rt)));
+            }
             "_http_common" => "_http_common",
             "cruft:http" => "__cruft_http",
             "cruft:serve" => "__cruft_serve",
             "cruft:ws" => "__cruft_ws",
             "node:crypto" | "crypto" => {
                 crate::node_stubs::install_constants_default_cipher_list(rt);
-                "crypto"
+                "__cruft_node_crypto"
             }
 
             "cruft:pm" => "__cruft_pm",
@@ -5814,10 +7443,60 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
             "node:stream/consumers" | "stream/consumers" => "stream_consumers",
             "node:stream/promises" | "stream/promises" => "stream_promises",
             "node:stream/web" | "stream/web" => "stream_web",
+            "node:stream/iter" | "stream/iter" => {
+                if std::env::var_os("CRUFT_NODE_EXPERIMENTAL_STREAM_ITER").is_none() {
+                    return Ok(None);
+                }
+
+                rt.materialize_lazy_host_module("stream");
+                return Ok(resolve_builtin_backing_global(rt, root_global, "stream_iter"));
+            }
+
+            "node:dtls" => {
+                if !crate::dtls::experimental_dtls_enabled() {
+                    return Ok(None);
+                }
+                rt.materialize_lazy_host_module("__cruft_node_dtls");
+                return Ok(resolve_builtin_backing_global(rt, root_global, "__cruft_node_dtls"));
+            }
+
+            "internal/dtls/dtls" | "internal/dtls/symbols" => {
+                if !crate::dtls::experimental_dtls_enabled() {
+                    return Ok(None);
+                }
+                rt.materialize_lazy_host_module("__cruft_node_dtls");
+                let Some(internals) = resolve_builtin_backing_global(rt, root_global, "__cruft_node_dtls_internals") else {
+                    return Ok(None);
+                };
+                let part = if specifier.ends_with("/symbols") { "symbols" } else { "dtls" };
+                return Ok(match rt.object_get(internals, part) {
+                    Value::Object(o) => Some(o),
+                    _ => None,
+                });
+            }
+            "node:vfs" => {
+                if !crate::vfs::experimental_vfs_enabled() {
+                    return Ok(None);
+                }
+                ensure_vfs_facade(rt, root_global);
+                return Ok(resolve_builtin_backing_global(rt, root_global, "__cruft_node_vfs"));
+            }
+            "node:zlib/iter" | "zlib/iter" => {
+                if std::env::var_os("CRUFT_NODE_EXPERIMENTAL_STREAM_ITER").is_none() {
+                    return Ok(None);
+                }
+                rt.materialize_lazy_host_module("zlib");
+                return Ok(resolve_builtin_backing_global(rt, root_global, "zlib_iter"));
+            }
             "node:stream" | "stream" => "stream",
             "node:url" | "url" => "url",
             "cruft:url" => "__cruft_url",
-            "node:util" | "util" => "util",
+            "node:util" | "util" => {
+
+                crate::util::sync_text_encoding_exports(rt);
+
+                "__cruft_util"
+            }
 
             "node:zlib" | "zlib" => "zlib",
             "node:tty" | "tty" => "tty",
@@ -5829,15 +7508,41 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
             "node:sqlite" => "__node_sqlite",
             "cruft:sqlite" => "__cruft_sqlite",
             "cruft:orm" => "__crizzle",
-            "node:child_process" | "child_process" | "cruft:child_process"
-            | "internal/child_process" => "child_process",
+            "node:child_process" | "child_process" | "cruft:child_process" => "child_process",
+            "internal/child_process" => {
+                rt.materialize_lazy_host_module("child_process");
+                return Ok(Some(crate::child_process::make_internal_child_process_module(rt)));
+            }
             "node:tls" | "tls" => {
                 crate::node_stubs::install_constants_default_cipher_list(rt);
                 "tls"
             }
+            "_tls_common" => {
+                emit_legacy_tls_deprecation(
+                    rt,
+                    "__cruft_dep0192_tls_common",
+                    "The _tls_common module is deprecated. Use `node:tls` instead.",
+                );
+                return Ok(legacy_tls_namespace(
+                    rt,
+                    &["SecureContext", "createSecureContext", "translatePeerCertificate"],
+                ));
+            }
+            "_tls_wrap" => {
+                emit_legacy_tls_deprecation(
+                    rt,
+                    "__cruft_dep0192_tls_wrap",
+                    "The _tls_wrap module is deprecated. Use `node:tls` instead.",
+                );
+                return Ok(legacy_tls_namespace(
+                    rt,
+                    &["Server", "TLSSocket", "connect", "createServer"],
+                ));
+            }
             "cruft:tls" => "__cruft_tls",
             "node:readline/promises" | "readline/promises" => "readline_promises",
             "node:readline" | "readline" => "readline",
+            "node:sea" => "sea",
             "node:trace_events" | "trace_events" => "trace_events",
             "node:wasi" | "wasi" => "wasi",
             "node:dgram" | "dgram" => "dgram",
@@ -5856,14 +7561,191 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
             "internal/errors" => {
                 return Ok(Some(crate::node_stubs::make_internal_errors_module(rt)));
             }
+            "internal/assert" => {
+                return Ok(Some(crate::node_stubs::make_internal_assert_module(rt)));
+            }
+            "internal/http" => {
+                return Ok(Some(crate::http::make_internal_http_module(rt)));
+            }
+            "internal/validators" => {
+                return Ok(Some(crate::node_stubs::make_internal_validators_module(rt)));
+            }
+            "internal/options" => {
+                return Ok(Some(crate::node_stubs::make_internal_options_module(rt)));
+            }
+            "internal/v8_prof_polyfill" => {
+                return Ok(Some(crate::node_stubs::make_internal_v8_prof_polyfill_module(rt)));
+            }
+            "internal/process/permission" => {
+                return Ok(Some(
+                    crate::node_stubs::make_internal_process_permission_module(rt),
+                ));
+            }
             "internal/test/binding" => {
                 return Ok(Some(crate::node_stubs::make_internal_test_binding_module(rt)));
             }
+            "internal/trace_events" => {
+                return Ok(Some(crate::node_stubs::make_internal_trace_events_module(rt)));
+            }
+            "internal/perf/observe" => {
+                return Ok(Some(crate::node_stubs::make_internal_perf_observe_module(rt)));
+            }
+            "internal/test/transfer" => {
+                return Ok(Some(crate::node_stubs::make_internal_test_transfer_module(rt)));
+            }
+            "internal/histogram" => {
+                return Ok(match rt.global_get("__cruft_internal_histogram") {
+                    Value::Object(module) => Some(module),
+                    _ => None,
+                });
+            }
+            "internal/http2/core" => {
+                return Ok(Some(crate::http2_client::make_internal_http2_core_module(rt)));
+            }
+            "internal/http2/util" => {
+                return Ok(Some(crate::node_stubs::make_internal_http2_util_module(rt)));
+            }
+            "internal/linkedlist" => {
+                return Ok(Some(crate::node_stubs::make_internal_linkedlist_module(rt)));
+            }
+            "internal/fixed_queue" => {
+                return Ok(Some(crate::node_stubs::make_internal_fixed_queue_module(rt)));
+            }
+            "internal/freelist" => {
+                return Ok(Some(crate::node_stubs::make_internal_freelist_module(rt)));
+            }
+            "internal/worker/js_transferable" => {
+                return Ok(Some(crate::node_stubs::make_internal_worker_js_transferable_module(rt)));
+            }
+            "node:internal/util" | "internal/util" => {
+                return Ok(Some(crate::node_stubs::make_internal_util_module(rt)));
+            }
+            "internal/encoding" => {
+                return Ok(Some(crate::node_stubs::make_internal_encoding_module(rt)));
+            }
+            "internal/repl" => {
+                crate::node_stubs::install_repl(rt);
+                return Ok(match rt.global_get("internal/repl") {
+                    Value::Object(module) => Some(module),
+                    _ => None,
+                });
+            }
+            "internal/repl/history" => {
+                return Ok(Some(crate::node_stubs::make_internal_repl_history_module(rt)));
+            }
+            "internal/repl/highlight" => {
+                return Ok(Some(crate::node_stubs::make_internal_repl_highlight_module(rt)));
+            }
+            "internal/webidl" => {
+                return Ok(Some(crate::node_stubs::make_internal_webidl_module(rt)));
+            }
+            "internal/priority_queue" => {
+                return Ok(Some(crate::node_stubs::make_internal_priority_queue_module(rt)));
+            }
+            "internal/url" => {
+                return Ok(Some(crate::node_stubs::make_internal_url_module(rt)));
+            }
+            "node:internal/util/inspect" | "internal/util/inspect" => {
+                return Ok(Some(crate::node_stubs::make_internal_util_inspect_module(rt)));
+            }
+            "internal/util/debuglog" => {
+                return Ok(Some(crate::node_stubs::make_internal_util_debuglog_module(rt)));
+            }
+            "internal/crypto/util" => {
+                return Ok(Some(crate::node_stubs::make_internal_crypto_util_module(rt)));
+            }
+            "internal/crypto/webcrypto" => {
+                return Ok(Some(crate::node_stubs::make_internal_crypto_webcrypto_module(rt)));
+            }
+            "internal/crypto/x509" => {
+                return Ok(Some(crate::node_stubs::make_internal_crypto_x509_module(rt)));
+            }
+            "internal/fs/utils" => {
+                return Ok(Some(crate::node_stubs::make_internal_fs_utils_module(rt)));
+            }
+            "internal/fs/promises" => {
+                return Ok(Some(crate::fs::make_internal_fs_promises_module(rt)));
+            }
+            "internal/fs/sync_write_stream" => {
+                return Ok(Some(crate::fs::make_internal_sync_write_stream_module(rt)));
+            }
+            "internal/streams/add-abort-signal" => {
+                return Ok(Some(crate::stream::make_internal_add_abort_signal_module(rt)));
+            }
+            "internal/streams/end-of-stream" => {
+                return Ok(Some(crate::stream::make_internal_end_of_stream_module(rt)));
+            }
+            "internal/streams/state" => {
+                return Ok(Some(crate::stream::make_internal_streams_state_module(rt)));
+            }
+            "internal/webstreams/adapters" => {
+                return Ok(Some(crate::stream::make_internal_webstreams_adapters_module(rt)));
+            }
+            "internal/webstreams/readablestream" => {
+                return Ok(Some(crate::stream::make_internal_webstreams_readable_module(rt)));
+            }
+            "internal/webstreams/writablestream" => {
+                return Ok(Some(crate::stream::make_internal_webstreams_writable_module(rt)));
+            }
+            "internal/webstreams/transformstream" => {
+                return Ok(Some(crate::stream::make_internal_webstreams_transform_module(rt)));
+            }
+            "internal/net" => {
+                return Ok(Some(crate::net::make_internal_net_module(rt)));
+            }
+            "internal/socketaddress" => {
+                rt.materialize_lazy_host_module("net");
+                return Ok(Some(crate::net::make_internal_socketaddress_module(rt)));
+            }
+            "internal/blocklist" => {
+                rt.materialize_lazy_host_module("net");
+                return Ok(Some(crate::net::make_internal_blocklist_module(rt)));
+            }
+            "internal/socket_list" => {
+                return Ok(Some(crate::node_stubs::make_internal_socket_list_module(rt)));
+            }
+            "internal/dgram" => {
+                return Ok(Some(crate::dgram::make_internal_dgram_module(rt)));
+            }
+            "internal/data_url" => {
+                return Ok(Some(crate::node_stubs::make_internal_data_url_module(rt)));
+            }
+            "internal/cluster/round_robin_handle" => {
+                return Ok(Some(
+                    crate::node_stubs::make_internal_cluster_round_robin_handle_module(rt),
+                ));
+            }
+            "internal/tls/common" => {
+                return Ok(Some(crate::tls::make_internal_tls_common_module(rt)));
+            }
+            "internal/js_stream_socket" => {
+                return Ok(Some(crate::tls::make_internal_js_stream_socket_module(rt)));
+            }
+            "internal/errors" => {
+                return Ok(Some(crate::node_stubs::make_internal_errors_module(rt)));
+            }
+            "internal/error_serdes" => {
+                return Ok(Some(crate::node_stubs::make_internal_error_serdes_module(rt)));
+            }
+            "internal/buffer" => {
+                return Ok(Some(crate::node_stubs::make_internal_buffer_module(rt)));
+            }
+            "internal/navigator" => {
+                return Ok(Some(crate::node_stubs::make_internal_navigator_module(rt)));
+            }
             "internal/test_runner/snapshot" => "__cruft_internal_test_runner_snapshot",
             "internal/test_runner/utils" => "__cruft_internal_test_runner_utils",
+            "internal/test_runner/tag_filter" => "__cruft_internal_test_runner_tag_filter",
             "internal/assert/myers_diff" => "__cruft_internal_assert_myers_diff",
             "internal/async_hooks" => "__cruft_internal_async_hooks",
-            "internal/timers" => "__cruft_internal_timers",
+            "internal/async_context_frame" => "__cruft_internal_async_context_frame",
+            "internal/readline/utils" => "__cruft_internal_readline_utils",
+            "internal/util/inspector" => {
+                return Ok(Some(crate::node_stubs::make_internal_util_inspector_module(rt)));
+            }
+            "internal/timers" => {
+                return Ok(Some(crate::timer::make_internal_timers_module(rt)));
+            }
             "internal/event_target" => "__cruft_internal_event_target",
             "internal/webstreams/util" => "__cruft_internal_webstreams_util",
             "cruft:test" => "__cruft_test",
@@ -5871,6 +7753,7 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
                 crate::node_stubs::install_constants_default_cipher_list(rt);
                 "http2"
             }
+            "_http_outgoing" => "http",
             "cruft:http2" => "__cruft_http2",
 
             "node:net" | "net" => "net",
@@ -5888,13 +7771,29 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
                     .last()
                     .is_some_and(|url| url.contains("/node_modules/"));
                 if !dependency_load {
-                    rusty_js_runtime::interp::queue_node_warning_once(
-                        "node-punycode-deprecation",
-                        format!(
-                            "(node:{}) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.\n(Use `node --trace-deprecation ...` to show where the warning was created)",
-                            std::process::id()
-                        ),
-                    );
+                    let process = crate::process::canonical_process(rt);
+                    if let Value::Object(process_id) = process.clone() {
+                        let emit_warning = rt.object_get(process_id, "emitWarning");
+                        if rt.is_callable(&emit_warning) {
+                            let _ = rt.call_function(
+                                emit_warning,
+                                process,
+                                vec![
+                                    Value::String(std::rc::Rc::new(
+                                        rusty_js_runtime::value::JsString::from(
+                                            "The `punycode` module is deprecated. Please use a userland alternative instead.",
+                                        ),
+                                    )),
+                                    Value::String(std::rc::Rc::new(
+                                        rusty_js_runtime::value::JsString::from("DeprecationWarning"),
+                                    )),
+                                    Value::String(std::rc::Rc::new(
+                                        rusty_js_runtime::value::JsString::from("DEP0040"),
+                                    )),
+                                ],
+                            );
+                        }
+                    }
                 }
                 "punycode"
             }
@@ -5912,7 +7811,7 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
             "node:timers" | "timers" => "timers",
             "node:timers/promises" | "timers/promises" => "timers_promises",
 
-            "node:sys" | "sys" => "util",
+            "node:sys" | "sys" => "__cruft_util",
             "node:cluster" | "cluster" => "cluster",
             "node:repl" | "repl" => "repl",
 
@@ -5936,8 +7835,41 @@ pub fn install_builtin_module_resolver(rt: &mut Runtime) {
         };
 
         rt.materialize_lazy_host_module(global_name);
+
+        if matches!(global_name, "fs" | "fs_promises") && crate::vfs::experimental_vfs_enabled() {
+            ensure_vfs_facade(rt, root_global);
+        }
+
+        match global_name {
+            "stream" => {
+                for name in ["__cruft_stream_iter_tap", "__cruft_stream_iter_pull"] {
+                    let value = rt.global_get(name);
+                    rt.define_global_property(name, value);
+                }
+            }
+            "zlib" => {
+                let value = rt.global_get("zlib_iter");
+                rt.define_global_property("zlib_iter", value);
+            }
+            _ => {}
+        }
         Ok(resolve_builtin_backing_global(rt, root_global, global_name))
     })));
+}
+
+fn ensure_vfs_facade(rt: &mut Runtime, root_global: Option<rusty_js_runtime::value::ObjectRef>) {
+    if resolve_builtin_backing_global(rt, root_global, "__cruft_vfs_host_fs").is_some()
+        && resolve_builtin_backing_global(rt, root_global, "__cruft_node_vfs").is_some()
+    {
+        return;
+    }
+    for (backing, hidden) in crate::vfs::HOST_BINDINGS {
+        rt.materialize_lazy_host_module(backing);
+        if let Some(obj) = resolve_builtin_backing_global(rt, root_global, backing) {
+            rt.define_global_property(hidden, Value::Object(obj));
+        }
+    }
+    rt.materialize_lazy_host_module("__cruft_node_vfs");
 }
 
 fn resolve_builtin_backing_global(
@@ -5945,6 +7877,23 @@ fn resolve_builtin_backing_global(
     root_global: Option<rusty_js_runtime::value::ObjectRef>,
     global_name: &str,
 ) -> Option<rusty_js_runtime::value::ObjectRef> {
+    if matches!(global_name, "worker_threads" | "__cruft_worker") {
+        return match crate::node_stubs::worker_namespace(rt) {
+            Value::Object(id) => Some(id),
+            _ => None,
+        };
+    }
+    if matches!(global_name, "events" | "__cruft_events") {
+        let namespace = if global_name == "events" {
+            crate::events::node_namespace(rt)
+        } else {
+            crate::events::canonical_namespace(rt)
+        };
+        return match namespace {
+            Value::Object(id) => Some(id),
+            _ => None,
+        };
+    }
 
     if let Some(root) = root_global {
         if let Value::Object(id) = rt.object_get(root, global_name) {
@@ -5959,9 +7908,431 @@ fn resolve_builtin_backing_global(
             .primordial_full_snapshot
             .last()
             .and_then(|snapshot| snapshot.get(global_name))
+            .map(|descriptor| &descriptor.value)
         {
             return Some(*id);
         }
     }
     None
+}
+
+pub(crate) fn root_builtin_module(rt: &Runtime, global_name: &str) -> Option<ObjectRef> {
+    let root_global = rt.realms.first().and_then(|realm| realm.global);
+    resolve_builtin_backing_global(rt, root_global, global_name)
+}
+
+#[cfg(test)]
+mod startup_snapshot_bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_is_a_fresh_code_rehydration_target() {
+
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut runtime = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut runtime, vec!["cruft".into()]);
+                runtime
+                    .run_script(
+                        "function make() { return 9; } globalThis.__snapshot_result = make()",
+                        "file:///startup-snapshot-bootstrap.js",
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    runtime.global_get_binding("process"),
+                    Value::Object(_)
+                ));
+                assert_eq!(
+                    runtime.global_get_binding("__snapshot_result"),
+                    Value::Number(9.0)
+                );
+            })
+            .expect("start high-stack bootstrap probe")
+            .join()
+            .expect("bootstrap probe completion");
+    }
+
+    #[test]
+    fn bootstrap_restores_a_framed_capture_closure() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut source = Runtime::new();
+                source
+                    .run_script(
+                        "function makeFactory() { const captured = 7; function make() { return captured; } return make; } globalThis.__snapshot_make = makeFactory()",
+                        "file:///startup-snapshot-source.js",
+                    )
+                    .unwrap();
+                source.collect();
+                assert!(source.startup_snapshot_is_quiescent());
+                let global = source.global_object.expect("source global");
+                let closure = source
+                    .obj(global)
+                    .get_own("__snapshot_make")
+                    .expect("published closure")
+                    .value
+                    .clone();
+                let artifact = source
+                    .startup_snapshot_capture_source_closure_artifact(
+                        &closure, 94, 1024, 4, 8, 8, 8, 128,
+                    )
+                    .unwrap();
+
+                let mut target = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut target, vec!["cruft".into()]);
+                assert!(target.startup_snapshot_is_quiescent());
+                let closure = target
+                    .startup_snapshot_restore_source_closure_artifact(
+                        &artifact, 94, 1024, 4, 8, 8, 8, 128,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    target
+                        .call_function(closure, Value::Undefined, Vec::new())
+                        .unwrap(),
+                    Value::Number(7.0)
+                );
+            })
+            .expect("start high-stack bootstrap restore probe")
+            .join()
+            .expect("bootstrap restore probe completion");
+    }
+
+    #[test]
+    fn bootstrap_scope_bridge_rehydrates_named_native_global_closure_capture() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut source = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut source, vec!["cruft".into()]);
+                let source_weak_baseline = source
+                    .startup_snapshot_capture_bootstrap_weak_state()
+                    .unwrap();
+                source
+                    .run_script(
+                        "const PerformanceObserver = globalThis.PerformanceObserver; function probe() { return typeof PerformanceObserver; } globalThis.__snapshot_performance_observer_probe = probe;",
+                        "file:///startup-snapshot-performance-observer.js",
+                    )
+                    .unwrap();
+                let closure = source.global_get_binding("__snapshot_performance_observer_probe");
+                let artifact = source
+                    .startup_snapshot_with_bootstrap_weak_state_excluded(
+                        &source_weak_baseline,
+                        |runtime| {
+                            startup_snapshot_capture_source_closure_artifact_with_bootstrap_scope(
+                                runtime, &closure, 95, 1 << 20, 8, 32, 64, 64, 1024,
+                            )
+                        },
+                    )
+                    .unwrap()
+                .unwrap();
+
+                let mut target = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut target, vec!["cruft".into()]);
+                let target_weak_baseline = target
+                    .startup_snapshot_capture_bootstrap_weak_state()
+                    .unwrap();
+                let restored = target
+                    .startup_snapshot_with_bootstrap_weak_state_excluded(
+                        &target_weak_baseline,
+                        |runtime| {
+                            startup_snapshot_restore_source_closure_artifact_with_bootstrap_scope(
+                                runtime, &artifact, 95, 1 << 20, 8, 32, 64, 64, 1024,
+                            )
+                        },
+                    )
+                    .unwrap()
+                .unwrap();
+                assert!(matches!(
+                    target
+                        .call_function(restored, Value::Undefined, Vec::new())
+                        .unwrap(),
+                    Value::String(value) if value.as_str() == "function"
+                ));
+            })
+            .expect("start native-global bootstrap scope probe")
+            .join()
+            .expect("native-global bootstrap scope probe completion");
+    }
+
+    #[test]
+    fn bootstrap_scope_bridge_rejects_alias_of_named_native_global() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut runtime = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut runtime, vec!["cruft".into()]);
+                let weak_baseline = runtime
+                    .startup_snapshot_capture_bootstrap_weak_state()
+                    .unwrap();
+                runtime
+                    .run_script(
+                        "const ObserverAlias = globalThis.PerformanceObserver; function probe() { return typeof ObserverAlias; } globalThis.__snapshot_observer_alias_probe = probe;",
+                        "file:///startup-snapshot-performance-observer-alias.js",
+                    )
+                    .unwrap();
+                let closure = runtime.global_get_binding("__snapshot_observer_alias_probe");
+                let result = runtime
+                    .startup_snapshot_with_bootstrap_weak_state_excluded(
+                        &weak_baseline,
+                        |runtime| {
+                            startup_snapshot_capture_source_closure_artifact_with_bootstrap_scope(
+                                runtime, &closure, 96, 1 << 20, 8, 32, 64, 64, 1024,
+                            )
+                        },
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    result,
+                    Err(StartupSnapshotSourceClosureCaptureArtifactError::Capture(
+                        StartupSnapshotSourceClosureRejection::CaptureBinding
+                    ))
+                ));
+            })
+            .expect("start native-global alias rejection probe")
+            .join()
+            .expect("native-global alias rejection probe completion");
+    }
+
+    #[test]
+    fn bootstrap_scope_bridge_rehydrates_named_module_class_capture() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut source = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut source, vec!["cruft".into()]);
+                source.materialize_lazy_host_module("fs");
+                source
+                    .run_script(
+                        "const fs = globalThis.fs; class UsesFs { static probe() { return typeof fs.readFileSync; } } globalThis.__snapshot_uses_fs = UsesFs;",
+                        "file:///startup-snapshot-bootstrap-class.js",
+                    )
+                    .unwrap();
+                let class = source.global_get_binding("__snapshot_uses_fs");
+                let image = startup_snapshot_capture_source_class_with_bootstrap_scope(
+                    &mut source,
+                    &class,
+                )
+                .unwrap();
+                assert_eq!(image.scope_bindings.len(), 1);
+                assert!(matches!(
+                    image.scope_bindings[0].kind,
+                    StartupSnapshotSourceClassScopeBindingKind::NamedBootstrapModule { ref module_name }
+                        if module_name == "fs"
+                ));
+
+                let mut target = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut target, vec!["cruft".into()]);
+                let restored = startup_snapshot_materialize_source_class_with_bootstrap_scope(
+                    &mut target,
+                    &image,
+                )
+                .unwrap();
+                let probe = target.object_get(
+                    match &restored {
+                        Value::Object(id) => *id,
+                        _ => panic!("materialized class was not an object"),
+                    },
+                    "probe",
+                );
+                assert!(matches!(
+                    target.call_function(probe, restored, Vec::new()).unwrap(),
+                    Value::String(value) if value.as_str() == "function"
+                ));
+            })
+            .expect("start bootstrap scope bridge probe")
+            .join()
+            .expect("bootstrap scope bridge probe completion");
+    }
+
+    #[test]
+    fn bootstrap_scope_bridge_rehydrates_class_backed_graph_instance() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut source = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut source, vec!["cruft".into()]);
+                source.materialize_lazy_host_module("fs");
+                source
+                    .run_script(
+                        "const fs = globalThis.fs; class UsesFs { constructor(value) { this.value = value; } read() { return this.value + ':' + typeof fs.readFileSync; } } globalThis.__snapshot_uses_fs_instance = new UsesFs(4);",
+                        "file:///startup-snapshot-bootstrap-graph.js",
+                    )
+                    .unwrap();
+                let instance = source.global_get_binding("__snapshot_uses_fs_instance");
+                source.collect();
+                let artifact = startup_snapshot_capture_ordinary_artifact_with_bootstrap_scope(
+                    &mut source,
+                    &instance,
+                    99,
+                    1 << 20,
+                    32,
+                    256,
+                    256,
+                    1024,
+                )
+                .unwrap();
+
+                let mut target = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut target, vec!["cruft".into()]);
+                let restored = startup_snapshot_restore_ordinary_artifact_with_bootstrap_scope(
+                    &mut target,
+                    &artifact,
+                    99,
+                    1 << 20,
+                    32,
+                    256,
+                    256,
+                    1024,
+                )
+                .unwrap();
+                let method = target.object_get(
+                    match &restored {
+                        Value::Object(id) => *id,
+                        _ => panic!("restored graph root was not an object"),
+                    },
+                    "read",
+                );
+                assert!(matches!(
+                    target.call_function(method, restored, Vec::new()).unwrap(),
+                    Value::String(value) if value.as_str() == "4:function"
+                ));
+            })
+            .expect("start bootstrap graph bridge probe")
+            .join()
+            .expect("bootstrap graph bridge probe completion");
+    }
+
+    #[test]
+    fn bootstrap_graph_bridge_round_trips_pooled_buffer_in_map() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut source = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut source, vec!["cruft".into()]);
+                source
+                    .run_script(
+                        "globalThis.__snapshot_buffer_graph = { storage: new Map([[\"book\", Buffer.from(\"snapshot-buffer\")]]) };",
+                        "file:///startup-snapshot-buffer-graph.js",
+                    )
+                    .unwrap();
+                let graph = source.global_get_binding("__snapshot_buffer_graph");
+                source.collect();
+                let artifact = startup_snapshot_capture_ordinary_artifact_with_bootstrap_scope(
+                    &mut source,
+                    &graph,
+                    100,
+                    1 << 20,
+                    32,
+                    256,
+                    256,
+                    1024,
+                )
+                .unwrap();
+
+                let mut target = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut target, vec!["cruft".into()]);
+                let restored = startup_snapshot_restore_ordinary_artifact_with_bootstrap_scope(
+                    &mut target,
+                    &artifact,
+                    100,
+                    1 << 20,
+                    32,
+                    256,
+                    256,
+                    1024,
+                )
+                .unwrap();
+                target.define_global_property("__snapshot_buffer_graph", restored);
+                target
+                    .run_script(
+                        "globalThis.__snapshot_buffer_result = globalThis.__snapshot_buffer_graph.storage.get(\"book\").toString()",
+                        "file:///startup-snapshot-buffer-graph-check.js",
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    target.global_get_binding("__snapshot_buffer_result"),
+                    Value::String(value) if value.as_str() == "snapshot-buffer"
+                ));
+            })
+            .expect("start high-stack buffer graph probe")
+            .join()
+            .expect("buffer graph probe completion");
+    }
+
+    #[test]
+    fn bootstrap_restores_named_module_data_overlay() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut source = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut source, vec!["cruft".into()]);
+                let baseline = startup_snapshot_named_module_baseline(&mut source, "fs").unwrap();
+                let source_fs = root_builtin_module(&source, "fs").expect("source fs");
+                source.object_set(source_fs, "foo".into(), Value::Number(7.0));
+                source.collect();
+                let overlay = startup_snapshot_capture_named_module_overlay(
+                    &mut source,
+                    &baseline,
+                    95,
+                    1 << 20,
+                    32,
+                    256,
+                    256,
+                    1024,
+                )
+                .unwrap();
+
+                let mut target = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut target, vec!["cruft".into()]);
+                startup_snapshot_restore_named_module_overlay(
+                    &mut target,
+                    &baseline,
+                    &overlay,
+                    95,
+                    1 << 20,
+                    32,
+                    256,
+                    256,
+                    1024,
+                )
+                .unwrap();
+                let target_fs = root_builtin_module(&target, "fs").expect("target fs");
+                assert_eq!(target.object_get(target_fs, "foo"), Value::Number(7.0));
+            })
+            .expect("start high-stack native overlay probe")
+            .join()
+            .expect("native overlay probe completion");
+    }
+
+    #[test]
+    fn named_module_overlay_rejects_native_baseline_mutation() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut runtime = Runtime::new();
+                install_startup_snapshot_bootstrap(&mut runtime, vec!["cruft".into()]);
+                let baseline = startup_snapshot_named_module_baseline(&mut runtime, "fs").unwrap();
+                let fs = root_builtin_module(&runtime, "fs").expect("fs");
+                runtime.object_set(fs, "readFileSync".into(), Value::Number(7.0));
+                assert!(matches!(
+                    startup_snapshot_capture_named_module_overlay(
+                        &mut runtime,
+                        &baseline,
+                        95,
+                        1 << 20,
+                        32,
+                        256,
+                        256,
+                        1024,
+                    ),
+                    Err(StartupSnapshotNamedModuleOverlayError::BaselineChanged)
+                ));
+            })
+            .expect("start high-stack native mutation probe")
+            .join()
+            .expect("native mutation probe completion");
+    }
 }

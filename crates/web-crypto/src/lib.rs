@@ -1,4 +1,50 @@
 
+mod ccm;
+mod chacha20poly1305;
+mod fips202;
+mod mac;
+mod mldsa;
+mod mlkem;
+mod ocb;
+mod slhdsa;
+
+pub use ccm::{aes_ccm_decrypt, aes_ccm_encrypt};
+pub use chacha20poly1305::{
+    chacha20_block, chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor, poly1305,
+};
+pub use fips202::{
+    bytepad, cshake128, cshake256, encode_string, kmac128, kmac256, kt128, kt256, left_encode,
+    right_encode, turboshake128, turboshake256, KeccakSponge,
+};
+pub use fips202::{sha3_256, sha3_384, sha3_512, shake128, shake256, Shake128, Shake256};
+pub use mac::{blake2b_mac, blake2s_mac, cmac, siphash24};
+pub use mldsa::{
+    mldsa_keygen, mldsa_public_key_from_private, mldsa_sign, mldsa_verify, MlDsaError, MlDsaParams,
+    ML_DSA_44, ML_DSA_65, ML_DSA_87, ML_DSA_SEED_BYTES,
+};
+pub use mlkem::{
+    byte_decode, byte_encode, compress, decompress, inverse_ntt, message_to_poly, mlkem_g, mlkem_h,
+    mlkem_prf, multiply_ntts, ntt, poly_to_message, sample_ntt, sample_poly_cbd, MlKemError,
+    MlKemPolynomial, X25519MlKem768ClientKeyShare, X25519MlKem768ServerKeyShare,
+    X25519MlKem768SharedSecret, ML_KEM_768_CIPHERTEXT_BYTES, ML_KEM_768_DECRYPTION_KEY_BYTES,
+    ML_KEM_768_ENCRYPTION_KEY_BYTES, ML_KEM_768_K, ML_KEM_N, ML_KEM_Q,
+};
+pub use mlkem::{
+    mlkem768_decapsulate, mlkem768_encapsulate, mlkem768_encapsulate_derand, mlkem768_keygen,
+    ML_KEM_SEED_BYTES, ML_KEM_SHARED_SECRET_BYTES,
+};
+pub use mlkem::{
+    mlkem_decapsulate, mlkem_encapsulate, mlkem_encapsulate_derand, mlkem_encapsulation_key_check,
+    mlkem_keygen, MlKemParams, ML_KEM_1024, ML_KEM_512, ML_KEM_768,
+};
+pub use ocb::{aes_ocb_decrypt, aes_ocb_encrypt};
+pub use slhdsa::{
+    slh_dsa_keygen, slh_dsa_keygen_internal, slh_dsa_params_by_name,
+    slh_dsa_private_key_consistent, slh_dsa_public_from_private, slh_dsa_sign,
+    slh_dsa_sign_internal, slh_dsa_verify, slh_dsa_verify_internal, SlhDsaParams, SlhHash,
+    SLH_DSA_ALL,
+};
+
 fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes {
         unsafe {
@@ -30,6 +76,38 @@ impl std::ops::Deref for SecretWords {
 impl Drop for SecretWords {
     fn drop(&mut self) {
         zeroize_words(&mut self.0);
+    }
+}
+
+struct SecretBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> SecretBytes<N> {
+    fn new(value: [u8; N]) -> Self {
+        Self(value)
+    }
+
+    fn volatile_wipe(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+impl<const N: usize> std::ops::Deref for SecretBytes<N> {
+    type Target = [u8; N];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for SecretBytes<N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> Drop for SecretBytes<N> {
+    fn drop(&mut self) {
+        self.volatile_wipe();
     }
 }
 
@@ -360,6 +438,47 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     out
 }
 
+fn hmac_sha3<const N: usize>(
+    key: &[u8],
+    message: &[u8],
+    block_size: usize,
+    digest: impl Fn(&[u8]) -> [u8; N],
+) -> [u8; N] {
+    let mut key_pad = vec![0u8; block_size];
+    if key.len() > block_size {
+        let hashed = digest(key);
+        key_pad[..N].copy_from_slice(&hashed);
+    } else {
+        key_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad: Vec<u8> = key_pad.iter().map(|byte| byte ^ 0x36).collect();
+    let mut opad: Vec<u8> = key_pad.iter().map(|byte| byte ^ 0x5c).collect();
+    let mut inner_input = ipad.clone();
+    inner_input.extend_from_slice(message);
+    let inner = digest(&inner_input);
+    let mut outer_input = opad.clone();
+    outer_input.extend_from_slice(&inner);
+    let out = digest(&outer_input);
+    zeroize_bytes(&mut key_pad);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_input);
+    zeroize_bytes(&mut outer_input);
+    out
+}
+
+pub fn hmac_sha3_256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    hmac_sha3(key, message, 136, sha3_256)
+}
+
+pub fn hmac_sha3_384(key: &[u8], message: &[u8]) -> [u8; 48] {
+    hmac_sha3(key, message, 104, sha3_384)
+}
+
+pub fn hmac_sha3_512(key: &[u8], message: &[u8]) -> [u8; 64] {
+    hmac_sha3(key, message, 72, sha3_512)
+}
+
 const SHA512_K: [u64; 80] = [
     0x428a2f98d728ae22,
     0x7137449123ef65cd,
@@ -682,6 +801,31 @@ pub fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32, dk_len:
     pbkdf2_inner::<_, 64>(hmac_sha512, password, salt, iterations, dk_len)
 }
 
+pub fn pbkdf2_hmac_sha3_256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    dk_len: usize,
+) -> Vec<u8> {
+    pbkdf2_inner::<_, 32>(hmac_sha3_256, password, salt, iterations, dk_len)
+}
+pub fn pbkdf2_hmac_sha3_384(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    dk_len: usize,
+) -> Vec<u8> {
+    pbkdf2_inner::<_, 48>(hmac_sha3_384, password, salt, iterations, dk_len)
+}
+pub fn pbkdf2_hmac_sha3_512(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    dk_len: usize,
+) -> Vec<u8> {
+    pbkdf2_inner::<_, 64>(hmac_sha3_512, password, salt, iterations, dk_len)
+}
+
 fn salsa20_8(block: &mut [u8; 64]) {
     let mut x = [0u32; 16];
     for (i, w) in x.iter_mut().enumerate() {
@@ -880,6 +1024,33 @@ pub fn hkdf_sha384(ikm: &[u8], salt: &[u8], info: &[u8], length: usize) -> Resul
 }
 pub fn hkdf_sha512(ikm: &[u8], salt: &[u8], info: &[u8], length: usize) -> Result<Vec<u8>, String> {
     hkdf_inner::<_, 64>(hmac_sha512, ikm, salt, info, length)
+}
+
+pub fn hkdf_sha3_256(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    hkdf_inner::<_, 32>(hmac_sha3_256, ikm, salt, info, length)
+}
+
+pub fn hkdf_sha3_384(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    hkdf_inner::<_, 48>(hmac_sha3_384, ikm, salt, info, length)
+}
+
+pub fn hkdf_sha3_512(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    hkdf_inner::<_, 64>(hmac_sha3_512, ikm, salt, info, length)
 }
 
 const AES_SBOX: [u8; 256] = [
@@ -1306,6 +1477,19 @@ impl BigUInt {
     pub fn divmod(&self, divisor: &BigUInt) -> (BigUInt, BigUInt) {
         use std::cmp::Ordering;
         assert!(!divisor.is_zero(), "BigUInt divmod by zero");
+        if divisor.0.len() == 1 {
+            let d = divisor.0[0] as u64;
+            let mut quotient = self.clone();
+            let mut remainder = 0u64;
+            for limb in quotient.0.iter_mut().rev() {
+
+                let dividend = (remainder << 32) | *limb as u64;
+                *limb = (dividend / d) as u32;
+                remainder = dividend % d;
+            }
+            quotient.trim();
+            return (quotient, biguint_u32(remainder as u32));
+        }
         let bits = self.bit_len();
         let mut q_limbs = vec![0u32; (bits + 31) / 32 + 1];
         let mut r = BigUInt::zero();
@@ -1375,6 +1559,10 @@ pub fn rsadp(n: &BigUInt, d: &BigUInt, c: &BigUInt) -> Result<BigUInt, String> {
 fn digest_info_prefix(hash_name: &str) -> Result<&'static [u8], String> {
 
     match hash_name {
+        "MD5" => Ok(&[
+            0x30, 0x20, 0x30, 0x0c, 0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05,
+            0x05, 0x00, 0x04, 0x10,
+        ]),
         "SHA-1" => Ok(&[
             0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04,
             0x14,
@@ -1390,6 +1578,19 @@ fn digest_info_prefix(hash_name: &str) -> Result<&'static [u8], String> {
         "SHA-512" => Ok(&[
             0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
             0x03, 0x05, 0x00, 0x04, 0x40,
+        ]),
+
+        "SHA3-256" => Ok(&[
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x08, 0x05, 0x00, 0x04, 0x20,
+        ]),
+        "SHA3-384" => Ok(&[
+            0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x09, 0x05, 0x00, 0x04, 0x30,
+        ]),
+        "SHA3-512" => Ok(&[
+            0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x0a, 0x05, 0x00, 0x04, 0x40,
         ]),
         other => Err(format!("PKCS1-v1_5: unsupported hash {}", other)),
     }
@@ -1546,6 +1747,26 @@ fn biguint_mod_inverse(a: &BigUInt, m: &BigUInt) -> Option<BigUInt> {
     Some(t.modulo(m))
 }
 
+fn primality_trial_divisors() -> &'static [u32] {
+    static PRIMES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    PRIMES.get_or_init(|| {
+        let mut composite = [false; 4096];
+        let mut primes = Vec::new();
+        for p in 2..composite.len() {
+            if composite[p] {
+                continue;
+            }
+            if p != 2 {
+                primes.push(p as u32);
+            }
+            for multiple in (p * p..composite.len()).step_by(p) {
+                composite[multiple] = true;
+            }
+        }
+        primes
+    })
+}
+
 fn is_probable_prime(n: &BigUInt, rounds: usize) -> bool {
     let one = BigUInt::one();
     let two = biguint_u32(2);
@@ -1559,7 +1780,7 @@ fn is_probable_prime(n: &BigUInt, rounds: usize) -> bool {
         return false;
     }
 
-    for p in [3u32, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+    for &p in primality_trial_divisors() {
         let bp = biguint_u32(p);
         if n.cmp(&bp) == std::cmp::Ordering::Equal {
             return true;
@@ -1567,6 +1788,9 @@ fn is_probable_prime(n: &BigUInt, rounds: usize) -> bool {
         if n.modulo(&bp).is_zero() {
             return false;
         }
+    }
+    if rounds == 0 {
+        return true;
     }
 
     let n_minus_1 = n.sub(&one);
@@ -1578,6 +1802,8 @@ fn is_probable_prime(n: &BigUInt, rounds: usize) -> bool {
         s += 1;
     }
     let byte_len = n.to_be_bytes((n.bit_len() + 7) / 8).len().max(1);
+
+    let ctx = MontCtx::for_modulus(n);
     'witness: for _ in 0..rounds {
 
         let mut buf = vec![0u8; byte_len];
@@ -1588,14 +1814,14 @@ fn is_probable_prime(n: &BigUInt, rounds: usize) -> bool {
         if a.cmp(&two) == std::cmp::Ordering::Less {
             a = two.clone();
         }
-        let mut x = mod_pow_mont(&a, &d, n);
+        let mut x = mod_pow_mont_with_ctx(&a, &d, &ctx);
         if x.cmp(&one) == std::cmp::Ordering::Equal
             || x.cmp(&n_minus_1) == std::cmp::Ordering::Equal
         {
             continue 'witness;
         }
         for _ in 0..s.saturating_sub(1) {
-            x = mod_pow_mont(&x, &two, n);
+            x = mod_pow_mont_with_ctx(&x, &two, &ctx);
             if x.cmp(&n_minus_1) == std::cmp::Ordering::Equal {
                 continue 'witness;
             }
@@ -1611,7 +1837,13 @@ fn random_prime(bits: usize) -> Result<BigUInt, String> {
         let mut buf = vec![0u8; byte_len];
         get_random_values(&mut buf).map_err(|e| format!("rng: {e}"))?;
 
-        buf[0] |= 0b1100_0000;
+        let unused = byte_len * 8 - bits;
+        buf[0] &= 0xff >> unused;
+        buf[0] |= 1 << (7 - unused);
+        if bits > 1 {
+            let second_from_start = unused + 1;
+            buf[second_from_start / 8] |= 1 << (7 - second_from_start % 8);
+        }
         let last = byte_len - 1;
         buf[last] |= 1;
         let cand = BigUInt::from_be_bytes(&buf);
@@ -1626,13 +1858,32 @@ pub fn is_probable_prime_be(bytes: &[u8], rounds: usize) -> bool {
 }
 
 pub fn generate_safe_prime(bits: usize) -> Result<Vec<u8>, String> {
+    if bits < 8 {
+        return Err(format!("prime length {bits} is too small"));
+    }
     let one = BigUInt::one();
     let two = biguint_u32(2);
+    let byte_len = bits.div_ceil(8);
     loop {
-        let p_bytes = generate_dh_prime(bits)?;
+        let mut p_bytes = vec![0u8; byte_len];
+        get_random_values(&mut p_bytes).map_err(|e| format!("rng: {e}"))?;
+        let unused = byte_len * 8 - bits;
+        p_bytes[0] &= 0xff >> unused;
+        p_bytes[0] |= 1 << (7 - unused);
+        let second = unused + 1;
+        p_bytes[second / 8] |= 1 << (7 - second % 8);
+
+        p_bytes[byte_len - 1] |= 3;
         let p = BigUInt::from_be_bytes(&p_bytes);
         let (q, _) = p.sub(&one).divmod(&two);
-        if is_probable_prime(&q, 40) {
+
+        if is_probable_prime(&p, 0)
+            && is_probable_prime(&q, 0)
+            && is_probable_prime(&p, 1)
+            && is_probable_prime(&q, 1)
+            && is_probable_prime(&p, 40)
+            && is_probable_prime(&q, 40)
+        {
             return Ok(p_bytes);
         }
     }
@@ -1645,6 +1896,54 @@ pub fn generate_dh_prime(bits: usize) -> Result<Vec<u8>, String> {
     let byte_len = (bits + 7) / 8;
     let p = random_prime(bits)?;
     Ok(p.to_be_bytes(byte_len))
+}
+
+pub fn generate_congruent_prime(
+    bits: usize,
+    add_bytes: &[u8],
+    rem_bytes: &[u8],
+    safe: bool,
+) -> Result<Vec<u8>, String> {
+    if bits < 2 {
+        return Err(format!("prime length {bits} is too small"));
+    }
+    let add = BigUInt::from_be_bytes(add_bytes);
+    let rem = BigUInt::from_be_bytes(rem_bytes);
+    if add.is_zero() || rem.cmp(&add) != std::cmp::Ordering::Less {
+        return Err("invalid congruence relation".into());
+    }
+    let byte_len = (bits + 7) / 8;
+    let one = BigUInt::one();
+    for _ in 0..100_000 {
+        let mut bytes = vec![0u8; byte_len];
+        get_random_values(&mut bytes).map_err(|e| format!("rng: {e}"))?;
+        let unused = byte_len * 8 - bits;
+        bytes[0] &= 0xff >> unused;
+        bytes[0] |= 1u8 << (7 - unused);
+        let candidate = BigUInt::from_be_bytes(&bytes);
+        let residue = candidate.modulo(&add);
+        let delta = if rem.cmp(&residue) != std::cmp::Ordering::Less {
+            rem.sub(&residue)
+        } else {
+            add.sub(&residue.sub(&rem))
+        };
+        let candidate = candidate.add(&delta);
+        if candidate.bit_len() != bits || candidate.limbs()[0] & 1 == 0 {
+            continue;
+        }
+        if !is_probable_prime(&candidate, 40) {
+            continue;
+        }
+        if safe {
+            let two = biguint_u32(2);
+            let (q, _) = candidate.sub(&one).divmod(&two);
+            if !is_probable_prime(&q, 40) {
+                continue;
+            }
+        }
+        return Ok(candidate.to_be_bytes(byte_len));
+    }
+    Err("exhausted congruent-prime candidates".into())
 }
 
 pub fn rsa_generate_keypair(
@@ -1705,16 +2004,18 @@ pub fn rsa_generate_keypair_crt(
     ),
     String,
 > {
-    if modulus_bits < 512 || modulus_bits % 2 != 0 {
+    if modulus_bits < 512 {
         return Err(format!(
-            "rsa_generate_keypair_crt: modulus_bits must be even and >= 512, got {modulus_bits}"
+            "rsa_generate_keypair_crt: modulus_bits must be >= 512, got {modulus_bits}"
         ));
     }
     let one = BigUInt::one();
-    let half = modulus_bits / 2;
+
+    let p_bits = (modulus_bits + 1) / 2;
+    let q_bits = modulus_bits / 2;
     for _ in 0..200 {
-        let mut p = random_prime(half)?;
-        let mut q = random_prime(half)?;
+        let mut p = random_prime(p_bits)?;
+        let mut q = random_prime(q_bits)?;
         if p.cmp(&q) == std::cmp::Ordering::Equal {
             continue;
         }
@@ -1741,17 +2042,18 @@ pub fn rsa_generate_keypair_crt(
             None => continue,
         };
         let n_len = (modulus_bits + 7) / 8;
-        let h_len = (half + 7) / 8;
+        let p_len = (p_bits + 7) / 8;
+        let q_len = (q_bits + 7) / 8;
         let e_len = ((e.bit_len() + 7) / 8).max(1);
         return Ok((
             n.to_be_bytes(n_len),
             e.to_be_bytes(e_len),
             d.to_be_bytes(n_len),
-            p.to_be_bytes(h_len),
-            q.to_be_bytes(h_len),
-            dp.to_be_bytes(h_len),
-            dq.to_be_bytes(h_len),
-            qinv.to_be_bytes(h_len),
+            p.to_be_bytes(p_len),
+            q.to_be_bytes(q_len),
+            dp.to_be_bytes(p_len),
+            dq.to_be_bytes(q_len),
+            qinv.to_be_bytes(p_len),
         ));
     }
     Err("rsa_generate_keypair_crt: exhausted attempts generating valid primes".into())
@@ -1764,6 +2066,50 @@ pub fn ec_public_from_private(c: &Curve, d_bytes: &[u8]) -> Option<(Vec<u8>, Vec
             Some((x.to_be_bytes(c.coord_bytes), y.to_be_bytes(c.coord_bytes)))
         }
         _ => None,
+    }
+}
+
+type Fe25519 = [u64; 5];
+const FE_MASK: u64 = (1u64 << 51) - 1;
+
+fn zeroize_fe25519(element: &mut Fe25519) {
+    for limb in element {
+        unsafe {
+            std::ptr::write_volatile(limb, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+struct SecretFe25519(Fe25519);
+
+impl SecretFe25519 {
+    fn new(value: Fe25519) -> Self {
+        Self(value)
+    }
+
+    fn volatile_wipe(&mut self) {
+        zeroize_fe25519(&mut self.0);
+    }
+}
+
+impl std::ops::Deref for SecretFe25519 {
+    type Target = Fe25519;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SecretFe25519 {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SecretFe25519 {
+    fn drop(&mut self) {
+        self.volatile_wipe();
     }
 }
 
@@ -1780,7 +2126,6 @@ fn fe_add(a: &BigUInt, b: &BigUInt, p: &BigUInt) -> BigUInt {
 }
 #[inline]
 fn fe_sub(a: &BigUInt, b: &BigUInt, p: &BigUInt) -> BigUInt {
-
     a.add(p).sub(b).modulo(p)
 }
 #[inline]
@@ -1788,72 +2133,256 @@ fn fe_mul(a: &BigUInt, b: &BigUInt, p: &BigUInt) -> BigUInt {
     a.mul(b).modulo(p)
 }
 
-pub fn x25519(k_in: &[u8], u_in: &[u8]) -> Vec<u8> {
-    let p = p25519();
+#[inline]
+fn fe25519_carry(mut h: Fe25519) -> Fe25519 {
+    let c0 = h[0] >> 51;
+    h[0] &= FE_MASK;
+    h[1] = h[1].wrapping_add(c0);
+    let c1 = h[1] >> 51;
+    h[1] &= FE_MASK;
+    h[2] = h[2].wrapping_add(c1);
+    let c2 = h[2] >> 51;
+    h[2] &= FE_MASK;
+    h[3] = h[3].wrapping_add(c2);
+    let c3 = h[3] >> 51;
+    h[3] &= FE_MASK;
+    h[4] = h[4].wrapping_add(c3);
+    let c4 = h[4] >> 51;
+    h[4] &= FE_MASK;
+    h[0] = h[0].wrapping_add(c4.wrapping_mul(19));
+    let c0 = h[0] >> 51;
+    h[0] &= FE_MASK;
+    h[1] = h[1].wrapping_add(c0);
+    h
+}
 
-    let mut k = [0u8; 32];
-    let n = k_in.len().min(32);
-    k[..n].copy_from_slice(&k_in[..n]);
+#[inline]
+fn fe25519_add(a: &Fe25519, b: &Fe25519) -> SecretFe25519 {
+    SecretFe25519::new(fe25519_carry([
+        a[0].wrapping_add(b[0]),
+        a[1].wrapping_add(b[1]),
+        a[2].wrapping_add(b[2]),
+        a[3].wrapping_add(b[3]),
+        a[4].wrapping_add(b[4]),
+    ]))
+}
+
+#[inline]
+fn fe25519_sub(a: &Fe25519, b: &Fe25519) -> SecretFe25519 {
+
+    SecretFe25519::new(fe25519_carry([
+        a[0].wrapping_add((FE_MASK - 18) * 2).wrapping_sub(b[0]),
+        a[1].wrapping_add(FE_MASK * 2).wrapping_sub(b[1]),
+        a[2].wrapping_add(FE_MASK * 2).wrapping_sub(b[2]),
+        a[3].wrapping_add(FE_MASK * 2).wrapping_sub(b[3]),
+        a[4].wrapping_add(FE_MASK * 2).wrapping_sub(b[4]),
+    ]))
+}
+
+#[inline(never)]
+fn fe25519_mul(a: &Fe25519, b: &Fe25519) -> SecretFe25519 {
+    let b1_19 = (b[1] as u128) * 19;
+    let b2_19 = (b[2] as u128) * 19;
+    let b3_19 = (b[3] as u128) * 19;
+    let b4_19 = (b[4] as u128) * 19;
+    let mut h = [0u64; 5];
+    let terms = [
+        (a[0] as u128) * (b[0] as u128)
+            + (a[1] as u128) * b4_19
+            + (a[2] as u128) * b3_19
+            + (a[3] as u128) * b2_19
+            + (a[4] as u128) * b1_19,
+        (a[0] as u128) * (b[1] as u128)
+            + (a[1] as u128) * (b[0] as u128)
+            + (a[2] as u128) * b4_19
+            + (a[3] as u128) * b3_19
+            + (a[4] as u128) * b2_19,
+        (a[0] as u128) * (b[2] as u128)
+            + (a[1] as u128) * (b[1] as u128)
+            + (a[2] as u128) * (b[0] as u128)
+            + (a[3] as u128) * b4_19
+            + (a[4] as u128) * b3_19,
+        (a[0] as u128) * (b[3] as u128)
+            + (a[1] as u128) * (b[2] as u128)
+            + (a[2] as u128) * (b[1] as u128)
+            + (a[3] as u128) * (b[0] as u128)
+            + (a[4] as u128) * b4_19,
+        (a[0] as u128) * (b[4] as u128)
+            + (a[1] as u128) * (b[3] as u128)
+            + (a[2] as u128) * (b[2] as u128)
+            + (a[3] as u128) * (b[1] as u128)
+            + (a[4] as u128) * (b[0] as u128),
+    ];
+    let mut carry = 0u128;
+    for i in 0..5 {
+        let v = terms[i] + carry;
+        h[i] = (v as u64) & FE_MASK;
+        carry = v >> 51;
+    }
+    h[0] = h[0].wrapping_add((carry as u64).wrapping_mul(19));
+    SecretFe25519::new(fe25519_carry(h))
+}
+
+#[inline]
+fn fe25519_square(a: &Fe25519) -> SecretFe25519 {
+    fe25519_mul(a, a)
+}
+
+#[inline(never)]
+fn fe25519_cswap(a: &mut SecretFe25519, b: &mut SecretFe25519, bit: u8) {
+    let mask = 0u64.wrapping_sub(bit as u64);
+    for i in 0..5 {
+        let swap = mask & (a[i] ^ b[i]);
+        a[i] ^= swap;
+        b[i] ^= swap;
+    }
+}
+
+fn fe25519_from_bytes(bytes: &[u8; 32]) -> Fe25519 {
+    let mut b = *bytes;
+    b[31] &= 127;
+    let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
+    let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
+    [
+        w0 & FE_MASK,
+        ((w0 >> 51) | (w1 << 13)) & FE_MASK,
+        ((w1 >> 38) | (w2 << 26)) & FE_MASK,
+        ((w2 >> 25) | (w3 << 39)) & FE_MASK,
+        (w3 >> 12) & FE_MASK,
+    ]
+}
+
+fn fe25519_to_bytes(a: &SecretFe25519) -> [u8; 32] {
+    let mut unreduced = fe25519_carry(**a);
+
+    let p = [FE_MASK - 18, FE_MASK, FE_MASK, FE_MASK, FE_MASK];
+    let mut reduced = [0u64; 5];
+    let mut borrow = 0i128;
+    for i in 0..5 {
+        let diff = unreduced[i] as i128 - p[i] as i128 - borrow;
+        reduced[i] = (diff + ((diff < 0) as i128) * (1i128 << 51)) as u64;
+        borrow = (diff < 0) as i128;
+    }
+
+    let mask = std::hint::black_box(0u64.wrapping_sub((borrow == 0) as u64));
+    let mut h = [0u64; 5];
+    for i in 0..5 {
+        h[i] = (reduced[i] & mask) | (unreduced[i] & !mask);
+    }
+    let w0 = h[0] | (h[1] << 51);
+    let w1 = (h[1] >> 13) | (h[2] << 38);
+    let w2 = (h[2] >> 26) | (h[3] << 25);
+    let w3 = (h[3] >> 39) | (h[4] << 12);
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&w0.to_le_bytes());
+    out[8..16].copy_from_slice(&w1.to_le_bytes());
+    out[16..24].copy_from_slice(&w2.to_le_bytes());
+    out[24..32].copy_from_slice(&w3.to_le_bytes());
+    zeroize_fe25519(&mut unreduced);
+    zeroize_fe25519(&mut reduced);
+    zeroize_fe25519(&mut h);
+    out
+}
+
+fn fe25519_invert(a: &Fe25519) -> SecretFe25519 {
+    let mut out = SecretFe25519::new([1, 0, 0, 0, 0]);
+    for bit in (0..255usize).rev() {
+        out = fe25519_square(&out);
+
+        let exp_bit = ((bit > 4) || bit == 3 || bit == 1 || bit == 0) as u8;
+        let product = fe25519_mul(&out, a);
+        let mask = 0u64.wrapping_sub(exp_bit as u64);
+        for i in 0..5 {
+            out[i] ^= mask & (out[i] ^ product[i]);
+        }
+    }
+    out
+}
+
+#[inline(never)]
+pub fn x25519_fixed(k_in: &[u8; 32], u_in: &[u8; 32]) -> [u8; 32] {
+
+    let mut k = SecretBytes::new(*k_in);
     k[0] &= 248;
     k[31] &= 127;
     k[31] |= 64;
 
-    let mut ub = [0u8; 32];
-    let m = u_in.len().min(32);
-    ub[..m].copy_from_slice(&u_in[..m]);
-    ub[31] &= 127;
-    ub.reverse();
-    let x1 = BigUInt::from_be_bytes(&ub).modulo(&p);
-
-    let a24 = BigUInt::from_be_bytes(&[0x01, 0xDB, 0x41]);
-    let mut x2 = BigUInt::one();
-    let mut z2 = BigUInt::zero();
-    let mut x3 = x1.clone();
-    let mut z3 = BigUInt::one();
+    let ub = *u_in;
+    let x1 = fe25519_from_bytes(&ub);
+    let a24 = [121665, 0, 0, 0, 0];
+    let mut x2 = SecretFe25519::new([1, 0, 0, 0, 0]);
+    let mut z2 = SecretFe25519::new([0, 0, 0, 0, 0]);
+    let mut x3 = SecretFe25519::new(x1);
+    let mut z3 = SecretFe25519::new([1, 0, 0, 0, 0]);
     let mut swap: u8 = 0;
     for t in (0..255usize).rev() {
         let kt = (k[t >> 3] >> (t & 7)) & 1;
         swap ^= kt;
-        if swap == 1 {
-            std::mem::swap(&mut x2, &mut x3);
-            std::mem::swap(&mut z2, &mut z3);
-        }
+        fe25519_cswap(&mut x2, &mut x3, swap);
+        fe25519_cswap(&mut z2, &mut z3, swap);
         swap = kt;
-        let a = fe_add(&x2, &z2, &p);
-        let aa = fe_mul(&a, &a, &p);
-        let b = fe_sub(&x2, &z2, &p);
-        let bb = fe_mul(&b, &b, &p);
-        let e = fe_sub(&aa, &bb, &p);
-        let c = fe_add(&x3, &z3, &p);
-        let d = fe_sub(&x3, &z3, &p);
-        let da = fe_mul(&d, &a, &p);
-        let cb = fe_mul(&c, &b, &p);
-        let s = fe_add(&da, &cb, &p);
-        x3 = fe_mul(&s, &s, &p);
-        let diff = fe_sub(&da, &cb, &p);
-        let diff2 = fe_mul(&diff, &diff, &p);
-        z3 = fe_mul(&x1, &diff2, &p);
-        x2 = fe_mul(&aa, &bb, &p);
-        let t3 = fe_mul(&a24, &e, &p);
-        let t4 = fe_add(&aa, &t3, &p);
-        z2 = fe_mul(&e, &t4, &p);
+        let a = fe25519_add(&x2, &z2);
+        let aa = fe25519_square(&a);
+        let b = fe25519_sub(&x2, &z2);
+        let bb = fe25519_square(&b);
+        let e = fe25519_sub(&aa, &bb);
+        let c = fe25519_add(&x3, &z3);
+        let d = fe25519_sub(&x3, &z3);
+        let da = fe25519_mul(&d, &a);
+        let cb = fe25519_mul(&c, &b);
+        let s = fe25519_add(&da, &cb);
+        x3 = fe25519_square(&s);
+        let diff = fe25519_sub(&da, &cb);
+        z3 = fe25519_mul(&x1, &fe25519_square(&diff));
+        x2 = fe25519_mul(&aa, &bb);
+        z2 = fe25519_mul(&e, &fe25519_add(&aa, &fe25519_mul(&a24, &e)));
     }
-    if swap == 1 {
-        std::mem::swap(&mut x2, &mut x3);
-        std::mem::swap(&mut z2, &mut z3);
-    }
+    fe25519_cswap(&mut x2, &mut x3, swap);
+    fe25519_cswap(&mut z2, &mut z3, swap);
 
-    let two = BigUInt::from_be_bytes(&[2]);
-    let zinv = z2.mod_pow(&p.sub(&two), &p);
-    let mut out = fe_mul(&x2, &zinv, &p).to_be_bytes(32);
-    out.reverse();
-    out
+    let inverse = fe25519_invert(&z2);
+    let product = fe25519_mul(&x2, &inverse);
+    let output = fe25519_to_bytes(&product);
+    output
+}
+
+#[inline(never)]
+pub fn x25519_all_zero_mask(shared_secret: &[u8; 32]) -> u8 {
+    let mut difference = 0u8;
+    for byte in shared_secret {
+        difference |= *byte;
+    }
+    let nonzero = (((difference as u16) | 0u16.wrapping_sub(difference as u16)) >> 8) as u8 & 1;
+    0u8.wrapping_sub(nonzero ^ 1)
+}
+
+#[used]
+static X25519_ALL_ZERO_MASK_AUDIT_ENTRY: fn(&[u8; 32]) -> u8 = x25519_all_zero_mask;
+
+#[used]
+static X25519_AUDIT_ENTRY: fn(&[u8; 32], &[u8; 32]) -> [u8; 32] = x25519_fixed;
+
+pub fn x25519(k_in: &[u8], u_in: &[u8]) -> Vec<u8> {
+    let mut k = SecretBytes::new([0u8; 32]);
+    let n = k_in.len().min(32);
+    k[..n].copy_from_slice(&k_in[..n]);
+    let mut u = [0u8; 32];
+    let m = u_in.len().min(32);
+    u[..m].copy_from_slice(&u_in[..m]);
+    let output = x25519_fixed(&k, &u).to_vec();
+    output
 }
 
 pub fn x25519_base(k: &[u8]) -> Vec<u8> {
+    let mut scalar = SecretBytes::new([0u8; 32]);
+    let n = k.len().min(32);
+    scalar[..n].copy_from_slice(&k[..n]);
     let mut nine = [0u8; 32];
     nine[0] = 9;
-    x25519(k, &nine)
+    let output = x25519_fixed(&scalar, &nine).to_vec();
+    output
 }
 
 fn p448() -> BigUInt {
@@ -1862,8 +2391,145 @@ fn p448() -> BigUInt {
     BigUInt::from_be_bytes(&bytes)
 }
 
+#[derive(Clone, Copy)]
+struct F448([u64; 16]);
+impl F448 {
+    const MASK: u64 = (1 << 28) - 1;
+    fn zero() -> Self {
+        Self([0; 16])
+    }
+    fn one() -> Self {
+        let mut x = [0; 16];
+        x[0] = 1;
+        Self(x)
+    }
+    fn from_le(bytes: &[u8; 56]) -> Self {
+        let mut limbs = [0; 16];
+        for (i, limb) in limbs.iter_mut().enumerate() {
+            let bit = i * 28;
+            let byte = bit / 8;
+            let shift = bit % 8;
+            let mut word = 0u64;
+            for j in 0..5 {
+                if byte + j < 56 {
+                    word |= (bytes[byte + j] as u64) << (j * 8);
+                }
+            }
+            *limb = (word >> shift) & Self::MASK;
+        }
+        Self(limbs)
+    }
+    fn to_le(mut self) -> [u8; 56] {
+        self.reduce();
+        let mut out = [0; 56];
+        let mut acc = 0u64;
+        let mut bits = 0usize;
+        let mut at = 0;
+        for limb in self.0 {
+            acc |= limb << bits;
+            bits += 28;
+            while bits >= 8 {
+                out[at] = acc as u8;
+                at += 1;
+                acc >>= 8;
+                bits -= 8;
+            }
+        }
+        out
+    }
+    fn reduce(&mut self) {
+        let mut t = [0u128; 16];
+        for i in 0..16 {
+            t[i] = self.0[i] as u128;
+        }
+        Self::normalize(&mut t);
+        for i in 0..16 {
+            self.0[i] = t[i] as u64;
+        }
+        let mut p = [Self::MASK; 16];
+        p[8] = Self::MASK - 1;
+        if self.0 >= p {
+            let mut borrow = 0i64;
+            for i in 0..16 {
+                let n = self.0[i] as i64 - p[i] as i64 - borrow;
+                self.0[i] = (n & Self::MASK as i64) as u64;
+                borrow = if n < 0 { 1 } else { 0 };
+            }
+        }
+    }
+    fn normalize(t: &mut [u128; 16]) {
+        for _ in 0..4 {
+            for i in 0..16 {
+                let c = t[i] >> 28;
+                t[i] &= Self::MASK as u128;
+                if i == 15 {
+                    t[0] += c;
+                    t[8] += c;
+                } else {
+                    t[i + 1] += c;
+                }
+            }
+        }
+    }
+    fn add(&self, other: &Self) -> Self {
+        let mut t = [0u128; 16];
+        for i in 0..16 {
+            t[i] = self.0[i] as u128 + other.0[i] as u128;
+        }
+        Self::normalize(&mut t);
+        let mut out = Self([0; 16]);
+        for i in 0..16 {
+            out.0[i] = t[i] as u64;
+        }
+        out
+    }
+    fn sub(&self, other: &Self) -> Self {
+        let mut t = [0u128; 16];
+        for i in 0..16 {
+            let p = if i == 8 { Self::MASK - 1 } else { Self::MASK };
+            t[i] = self.0[i] as u128 + 2 * p as u128 - other.0[i] as u128;
+        }
+        Self::normalize(&mut t);
+        let mut out = Self([0; 16]);
+        for i in 0..16 {
+            out.0[i] = t[i] as u64;
+        }
+        out
+    }
+    fn mul(&self, other: &Self) -> Self {
+        let mut wide = [0u128; 31];
+        for i in 0..16 {
+            for j in 0..16 {
+                wide[i + j] += self.0[i] as u128 * other.0[j] as u128;
+            }
+        }
+        for i in (16..31).rev() {
+            let v = wide[i];
+            wide[i - 16] += v;
+            wide[i - 8] += v;
+        }
+        let mut t = [0u128; 16];
+        t.copy_from_slice(&wide[..16]);
+        Self::normalize(&mut t);
+        let mut out = Self([0; 16]);
+        for i in 0..16 {
+            out.0[i] = t[i] as u64;
+        }
+        out
+    }
+    fn inv(&self) -> Self {
+        let mut out = Self::one();
+        for bit in (0..448).rev() {
+            out = out.mul(&out);
+            if bit != 224 && bit != 1 {
+                out = out.mul(self);
+            }
+        }
+        out
+    }
+}
+
 pub fn x448(k_in: &[u8], u_in: &[u8]) -> Vec<u8> {
-    let p = p448();
     let mut k = [0u8; 56];
     let n = k_in.len().min(56);
     k[..n].copy_from_slice(&k_in[..n]);
@@ -1872,14 +2538,12 @@ pub fn x448(k_in: &[u8], u_in: &[u8]) -> Vec<u8> {
     let mut ub = [0u8; 56];
     let m = u_in.len().min(56);
     ub[..m].copy_from_slice(&u_in[..m]);
-    ub.reverse();
-    let x1 = BigUInt::from_be_bytes(&ub).modulo(&p);
-
-    let a24 = BigUInt::from_be_bytes(&[0x98, 0xA9]);
-    let mut x2 = BigUInt::one();
-    let mut z2 = BigUInt::zero();
+    let x1 = F448::from_le(&ub);
+    let a24 = F448([39081, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut x2 = F448::one();
+    let mut z2 = F448::zero();
     let mut x3 = x1.clone();
-    let mut z3 = BigUInt::one();
+    let mut z3 = F448::one();
     let mut swap: u8 = 0;
     for t in (0..448usize).rev() {
         let kt = (k[t >> 3] >> (t & 7)) & 1;
@@ -1889,34 +2553,27 @@ pub fn x448(k_in: &[u8], u_in: &[u8]) -> Vec<u8> {
             std::mem::swap(&mut z2, &mut z3);
         }
         swap = kt;
-        let a = fe_add(&x2, &z2, &p);
-        let aa = fe_mul(&a, &a, &p);
-        let b = fe_sub(&x2, &z2, &p);
-        let bb = fe_mul(&b, &b, &p);
-        let e = fe_sub(&aa, &bb, &p);
-        let c = fe_add(&x3, &z3, &p);
-        let d = fe_sub(&x3, &z3, &p);
-        let da = fe_mul(&d, &a, &p);
-        let cb = fe_mul(&c, &b, &p);
-        let s = fe_add(&da, &cb, &p);
-        x3 = fe_mul(&s, &s, &p);
-        let diff = fe_sub(&da, &cb, &p);
-        let diff2 = fe_mul(&diff, &diff, &p);
-        z3 = fe_mul(&x1, &diff2, &p);
-        x2 = fe_mul(&aa, &bb, &p);
-        let t3 = fe_mul(&a24, &e, &p);
-        let t4 = fe_add(&aa, &t3, &p);
-        z2 = fe_mul(&e, &t4, &p);
+        let a = x2.add(&z2);
+        let aa = a.mul(&a);
+        let b = x2.sub(&z2);
+        let bb = b.mul(&b);
+        let e = aa.sub(&bb);
+        let c = x3.add(&z3);
+        let d = x3.sub(&z3);
+        let da = d.mul(&a);
+        let cb = c.mul(&b);
+        let s = da.add(&cb);
+        x3 = s.mul(&s);
+        let diff = da.sub(&cb);
+        z3 = x1.mul(&diff.mul(&diff));
+        x2 = aa.mul(&bb);
+        z2 = e.mul(&aa.add(&a24.mul(&e)));
     }
     if swap == 1 {
         std::mem::swap(&mut x2, &mut x3);
         std::mem::swap(&mut z2, &mut z3);
     }
-    let two = BigUInt::from_be_bytes(&[2]);
-    let zinv = z2.mod_pow(&p.sub(&two), &p);
-    let mut out = fe_mul(&x2, &zinv, &p).to_be_bytes(56);
-    out.reverse();
-    out
+    x2.mul(&z2.inv()).to_le().to_vec()
 }
 
 pub fn x448_base(k: &[u8]) -> Vec<u8> {
@@ -2121,6 +2778,10 @@ pub fn ed25519_public_key(seed: &[u8]) -> Vec<u8> {
 }
 
 pub fn ed25519_sign(seed: &[u8], msg: &[u8]) -> Vec<u8> {
+    ed25519_sign_with_context(seed, msg, &[])
+}
+
+pub fn ed25519_sign_with_context(seed: &[u8], msg: &[u8], context: &[u8]) -> Vec<u8> {
     let p = p25519();
     let d = ed_d(&p);
     let l = ed_l();
@@ -2129,11 +2790,14 @@ pub fn ed25519_sign(seed: &[u8], msg: &[u8]) -> Vec<u8> {
     let a = ed_clamp_scalar(&h);
     let aenc = ed_encode(&ed_scalarmult(&a, &base, &p, &d), &p);
     let prefix = &h[32..64];
-    let mut rin = prefix.to_vec();
+    let dom = ed25519_dom2(context);
+    let mut rin = dom.clone();
+    rin.extend_from_slice(prefix);
     rin.extend_from_slice(msg);
     let r = le_decode(&digest_sha512(&rin)).modulo(&l);
     let renc = ed_encode(&ed_scalarmult(&r, &base, &p, &d), &p);
-    let mut kin = renc.clone();
+    let mut kin = dom;
+    kin.extend_from_slice(&renc);
     kin.extend_from_slice(&aenc);
     kin.extend_from_slice(msg);
     let k = le_decode(&digest_sha512(&kin)).modulo(&l);
@@ -2146,6 +2810,10 @@ pub fn ed25519_sign(seed: &[u8], msg: &[u8]) -> Vec<u8> {
 }
 
 pub fn ed25519_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    ed25519_verify_with_context(pubkey, msg, sig, &[])
+}
+
+pub fn ed25519_verify_with_context(pubkey: &[u8], msg: &[u8], sig: &[u8], context: &[u8]) -> bool {
     if sig.len() != 64 || pubkey.len() != 32 {
         return false;
     }
@@ -2162,11 +2830,20 @@ pub fn ed25519_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         Some(v) => v,
         None => return false,
     };
+
+    let mut a8 = a_pt.clone();
+    for _ in 0..3 {
+        a8 = ed_add(&a8, &a8, &p, &d);
+    }
+    if ed_points_equal(&a8, &ed_identity(), &p) {
+        return false;
+    }
     let r_pt = match ed_decode(renc, &p, &d) {
         Some(v) => v,
         None => return false,
     };
-    let mut kin = renc.to_vec();
+    let mut kin = ed25519_dom2(context);
+    kin.extend_from_slice(renc);
     kin.extend_from_slice(pubkey);
     kin.extend_from_slice(msg);
     let k = le_decode(&digest_sha512(&kin)).modulo(&l);
@@ -2174,6 +2851,17 @@ pub fn ed25519_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let ka = ed_scalarmult(&k, &a_pt, &p, &d);
     let rka = ed_add(&r_pt, &ka, &p, &d);
     ed_points_equal(&sb, &rka, &p)
+}
+
+fn ed25519_dom2(context: &[u8]) -> Vec<u8> {
+    if context.is_empty() {
+        return Vec::new();
+    }
+    let mut dom = b"SigEd25519 no Ed25519 collisions".to_vec();
+    dom.push(0x00);
+    dom.push(context.len() as u8);
+    dom.extend_from_slice(context);
+    dom
 }
 
 fn ed448_d(p: &BigUInt) -> BigUInt {
@@ -2300,10 +2988,11 @@ fn ed448_decode(bytes: &[u8], p: &BigUInt, d: &BigUInt) -> Option<EdPt> {
     })
 }
 
-fn ed448_dom4() -> Vec<u8> {
+fn ed448_dom4(context: &[u8]) -> Vec<u8> {
     let mut v = b"SigEd448".to_vec();
     v.push(0x00);
-    v.push(0x00);
+    v.push(context.len() as u8);
+    v.extend_from_slice(context);
     v
 }
 
@@ -2325,15 +3014,35 @@ pub fn ed448_public_key(seed: &[u8], shake: &dyn Fn(&[u8], usize) -> Vec<u8>) ->
 }
 
 pub fn ed448_sign(seed: &[u8], msg: &[u8], shake: &dyn Fn(&[u8], usize) -> Vec<u8>) -> Vec<u8> {
+    ed448_sign_with_context(seed, msg, &[], shake)
+}
+
+pub fn ed448_sign_with_context(
+    seed: &[u8],
+    msg: &[u8],
+    context: &[u8],
+    shake: &dyn Fn(&[u8], usize) -> Vec<u8>,
+) -> Vec<u8> {
+    let public_key = ed448_public_key(seed, shake);
+    ed448_sign_with_context_and_public_key(seed, msg, context, &public_key, shake)
+}
+
+pub fn ed448_sign_with_context_and_public_key(
+    seed: &[u8],
+    msg: &[u8],
+    context: &[u8],
+    public_key: &[u8],
+    shake: &dyn Fn(&[u8], usize) -> Vec<u8>,
+) -> Vec<u8> {
     let p = p448();
     let d = ed448_d(&p);
     let l = ed448_l();
     let base = ed448_base(&p);
     let h = shake(seed, 114);
     let s = ed448_clamp(&h);
-    let aenc = ed448_encode(&ed448_scalarmult(&s, &base, &p, &d), &p);
+    let aenc = public_key;
     let prefix = &h[57..114];
-    let dom = ed448_dom4();
+    let dom = ed448_dom4(context);
     let mut rin = dom.clone();
     rin.extend_from_slice(prefix);
     rin.extend_from_slice(msg);
@@ -2341,7 +3050,7 @@ pub fn ed448_sign(seed: &[u8], msg: &[u8], shake: &dyn Fn(&[u8], usize) -> Vec<u
     let renc = ed448_encode(&ed448_scalarmult(&r, &base, &p, &d), &p);
     let mut kin = dom.clone();
     kin.extend_from_slice(&renc);
-    kin.extend_from_slice(&aenc);
+    kin.extend_from_slice(aenc);
     kin.extend_from_slice(msg);
     let k = le_decode(&shake(&kin, 114)).modulo(&l);
     let sval = r.add(&k.mul(&s)).modulo(&l);
@@ -2356,6 +3065,16 @@ pub fn ed448_verify(
     pubkey: &[u8],
     msg: &[u8],
     sig: &[u8],
+    shake: &dyn Fn(&[u8], usize) -> Vec<u8>,
+) -> bool {
+    ed448_verify_with_context(pubkey, msg, sig, &[], shake)
+}
+
+pub fn ed448_verify_with_context(
+    pubkey: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    context: &[u8],
     shake: &dyn Fn(&[u8], usize) -> Vec<u8>,
 ) -> bool {
     if sig.len() != 114 || pubkey.len() != 57 {
@@ -2374,11 +3093,19 @@ pub fn ed448_verify(
         Some(v) => v,
         None => return false,
     };
+
+    let mut a4 = a_pt.clone();
+    for _ in 0..2 {
+        a4 = ed448_add(&a4, &a4, &p, &d);
+    }
+    if ed_points_equal(&a4, &ed_identity(), &p) {
+        return false;
+    }
     let r_pt = match ed448_decode(renc, &p, &d) {
         Some(v) => v,
         None => return false,
     };
-    let dom = ed448_dom4();
+    let dom = ed448_dom4(context);
     let mut kin = dom;
     kin.extend_from_slice(renc);
     kin.extend_from_slice(pubkey);
@@ -2393,6 +3120,40 @@ pub fn ed448_verify(
 #[cfg(test)]
 mod ed25519_tests {
     use super::*;
+
+    #[test]
+    fn small_order_pubkeys_rejected() {
+        let mut ident = [0u8; 32];
+        ident[0] = 1;
+        let mut order2 = [0xffu8; 32];
+        order2[0] = 0xec;
+        order2[31] = 0x7f;
+        let order4 = [0u8; 32];
+        for a in [ident, order2, order4] {
+            let mut sig = [0u8; 64];
+            sig[..32].copy_from_slice(&a);
+            assert!(!ed25519_verify(&a, b"msg", &sig));
+        }
+    }
+
+    #[test]
+    fn node_small_order_vectors_rejected() {
+        let a = hx("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa");
+        let mut sig = hx("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a");
+        sig.extend_from_slice(&[0u8; 32]);
+        let msg = hx("8c93255d71dcab10e8f379c26200f3c7bd5f09d9bc3068d3ef4edeb4853022b6");
+        assert!(!ed25519_verify(&a, &msg, &sig));
+        let mut a448 = vec![0u8; 57];
+        a448[0] = 1;
+        let mut sig448 = vec![0u8; 114];
+        sig448[0] = 1;
+        let shake = |d: &[u8], n: usize| {
+            let mut out = vec![0u8; n];
+            crate::shake256(d, &mut out);
+            out
+        };
+        assert!(!ed448_verify(&a448, &[1, 2, 3], &sig448, &shake));
+    }
 
     fn hx(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -2431,7 +3192,18 @@ mod ed25519_tests {
 
 #[cfg(test)]
 mod x25519_tests {
-    use super::x25519;
+    use super::{x25519, x25519_all_zero_mask};
+
+    #[test]
+    fn all_zero_mask_scans_and_classifies_full_x25519_outputs() {
+        assert_eq!(x25519_all_zero_mask(&[0u8; 32]), 0xff);
+        let mut nonzero = [0u8; 32];
+        nonzero[0] = 1;
+        assert_eq!(x25519_all_zero_mask(&nonzero), 0);
+        nonzero[0] = 0;
+        nonzero[31] = 1;
+        assert_eq!(x25519_all_zero_mask(&nonzero), 0);
+    }
 
     fn hx(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -2459,6 +3231,68 @@ mod x25519_tests {
         assert_eq!(
             out,
             hx("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+        );
+    }
+
+    #[test]
+    fn low_order_zero_point_produces_the_all_zero_shared_secret() {
+        assert_eq!(x25519(&[0x42; 32], &[0; 32]), vec![0; 32]);
+    }
+
+    #[test]
+    #[ignore = "timing posture is a release-gate classification witness"]
+    fn x25519_ladder_timing_posture() {
+        const SAMPLES: usize = 32;
+
+        fn quantile(samples: &mut [u128], percentile: usize) -> u128 {
+            samples.sort_unstable();
+            samples[(samples.len().saturating_sub(1) * percentile) / 100]
+        }
+
+        fn sample(scalar: &[u8; 32], point: &[u8; 32]) -> u128 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(x25519(
+                std::hint::black_box(scalar),
+                std::hint::black_box(point),
+            ));
+            started.elapsed().as_nanos()
+        }
+
+        let low = [0u8; 32];
+        let high = [0xffu8; 32];
+        let point = [9u8; 32];
+        let mut low_samples = Vec::with_capacity(SAMPLES);
+        let mut high_samples = Vec::with_capacity(SAMPLES);
+        let mut pair_abs_delta = Vec::with_capacity(SAMPLES);
+        for index in 0..SAMPLES {
+            let (low_ns, high_ns) = if index % 2 == 0 {
+                let low = sample(&low, &point);
+                let high = sample(&high, &point);
+                (low, high)
+            } else {
+                let high = sample(&high, &point);
+                let low = sample(&low, &point);
+                (low, high)
+            };
+            low_samples.push(low_ns);
+            high_samples.push(high_ns);
+            pair_abs_delta.push(low_ns.abs_diff(high_ns));
+        }
+
+        let low_median = quantile(&mut low_samples, 50);
+        let low_p95 = quantile(&mut low_samples, 95);
+        let high_median = quantile(&mut high_samples, 50);
+        let high_p95 = quantile(&mut high_samples, 95);
+        let pair_median = quantile(&mut pair_abs_delta, 50);
+        let pair_p95 = quantile(&mut pair_abs_delta, 95);
+        println!(
+            "X25519_TIMING scalar=low samples={SAMPLES} median_ns={low_median} p95_ns={low_p95} posture=classified-not-proved-ct"
+        );
+        println!(
+            "X25519_TIMING scalar=high samples={SAMPLES} median_ns={high_median} p95_ns={high_p95} posture=classified-not-proved-ct"
+        );
+        println!(
+            "X25519_TIMING_PAIR samples={SAMPLES} median_abs_delta_ns={pair_median} p95_abs_delta_ns={pair_p95} posture=classified-not-proved-ct"
         );
     }
 }
@@ -3742,19 +4576,46 @@ pub fn mont_from(am: &BigUInt, ctx: &MontCtx) -> BigUInt {
 }
 
 pub fn mod_pow_mont(base: &BigUInt, e: &BigUInt, m: &BigUInt) -> BigUInt {
-    let ctx = MontCtx::for_modulus(m);
-    let base_mont = mont_to(&base.modulo(m), &ctx);
-    let one_mont = mont_to(&BigUInt::one(), &ctx);
-    let mut result = one_mont;
-    let mut b = base_mont;
-    let bits = e.bit_len();
-    for i in 0..bits {
-        if e.bit(i) {
-            result = mont_mul(&result, &b, &ctx);
-        }
-        b = mont_mul(&b, &b, &ctx);
+    if m.cmp(&BigUInt::one()) == std::cmp::Ordering::Equal {
+        return BigUInt::zero();
     }
-    mont_from(&result, &ctx)
+    let ctx = MontCtx::for_modulus(m);
+    mod_pow_mont_with_ctx(base, e, &ctx)
+}
+
+fn mod_pow_mont_with_ctx(base: &BigUInt, e: &BigUInt, ctx: &MontCtx) -> BigUInt {
+    let base_mont = mont_to(&base.modulo(&ctx.p), ctx);
+    let one_mont = mont_to(&BigUInt::one(), ctx);
+    let bits = e.bit_len();
+
+    const WINDOW_BITS: usize = 5;
+    let mut powers = Vec::with_capacity(1 << WINDOW_BITS);
+    powers.push(one_mont.clone());
+    for index in 1..(1 << WINDOW_BITS) {
+        powers.push(mont_mul(&powers[index - 1], &base_mont, ctx));
+    }
+
+    let mut result = one_mont;
+    let mut consumed = 0;
+    while consumed < bits {
+        let width = if consumed == 0 && bits % WINDOW_BITS != 0 {
+            bits % WINDOW_BITS
+        } else {
+            WINDOW_BITS.min(bits - consumed)
+        };
+        let mut window = 0usize;
+        for offset in 0..width {
+            window = (window << 1) | usize::from(e.bit(bits - consumed - offset - 1));
+        }
+        for _ in 0..width {
+            result = mont_mul(&result, &result, ctx);
+        }
+        if window != 0 {
+            result = mont_mul(&result, &powers[window], ctx);
+        }
+        consumed += width;
+    }
+    mont_from(&result, ctx)
 }
 
 static P256_MONT_ONE: OnceLock<BigUInt> = OnceLock::new();
@@ -5185,6 +6046,177 @@ pub fn ecdsa_verify(
     }
 }
 
+fn dsa_hash_scalar(hash: &[u8], q: &BigUInt) -> BigUInt {
+    let q_bits = q.bit_len();
+    let hash_bits = hash.len() * 8;
+    if hash_bits <= q_bits {
+        return BigUInt::from_be_bytes(hash);
+    }
+    let q_bytes = (q_bits + 7) / 8;
+    let mut top = hash[..q_bytes].to_vec();
+    let extra = q_bytes * 8 - q_bits;
+    if extra != 0 {
+        top[q_bytes - 1] &= 0xff << extra;
+    }
+    BigUInt::from_be_bytes(&top)
+}
+
+fn dsa_random_scalar(q: &BigUInt) -> Result<BigUInt, String> {
+    use std::cmp::Ordering;
+    let width = (q.bit_len() + 7) / 8;
+    let excess = width * 8 - q.bit_len();
+    loop {
+        let mut bytes = vec![0u8; width];
+        get_random_values(&mut bytes).map_err(|e| format!("DSA nonce randomness: {e}"))?;
+        if excess != 0 {
+            bytes[0] &= 0xff >> excess;
+        }
+        let k = BigUInt::from_be_bytes(&bytes);
+        if !k.is_zero() && k.cmp(q) == Ordering::Less {
+            return Ok(k);
+        }
+    }
+}
+
+pub fn dsa_generate_keypair(
+    modulus_bits: usize,
+    divisor_bits: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    use std::cmp::Ordering;
+
+    if modulus_bits < 512 || divisor_bits < 160 || divisor_bits >= modulus_bits {
+        return Err(format!(
+            "DSA parameter sizes must satisfy modulus >= 512 and 160 <= divisor < modulus (got {modulus_bits}/{divisor_bits})"
+        ));
+    }
+    let q = generate_dh_prime(divisor_bits)?;
+    let p = generate_congruent_prime(modulus_bits, &q, &[1], false)?;
+    let p_int = BigUInt::from_be_bytes(&p);
+    let q_int = BigUInt::from_be_bytes(&q);
+    let one = BigUInt::one();
+    let exponent = p_int.sub(&one).divmod(&q_int).0;
+
+    let mut h = BigUInt::from_be_bytes(&[2]);
+    let g = loop {
+        let candidate = mod_pow_mont(&h, &exponent, &p_int);
+        if candidate.cmp(&one) != Ordering::Equal {
+            break candidate;
+        }
+        h = h.add(&one);
+        if h.cmp(&p_int) != Ordering::Less {
+            return Err("DSA could not derive a subgroup generator".into());
+        }
+    };
+    let x = dsa_random_scalar(&q_int)?;
+    let y = mod_pow_mont(&g, &x, &p_int);
+    let p_width = (modulus_bits + 7) / 8;
+    let q_width = (divisor_bits + 7) / 8;
+    Ok((
+        p_int.to_be_bytes(p_width),
+        q_int.to_be_bytes(q_width),
+        g.to_be_bytes(p_width),
+        x.to_be_bytes(q_width),
+        y.to_be_bytes(p_width),
+    ))
+}
+
+pub fn dsa_sign(
+    p_bytes: &[u8],
+    q_bytes: &[u8],
+    g_bytes: &[u8],
+    x_bytes: &[u8],
+    hash: &[u8],
+) -> Result<Vec<u8>, String> {
+    use std::cmp::Ordering;
+    let p = BigUInt::from_be_bytes(p_bytes);
+    let q = BigUInt::from_be_bytes(q_bytes);
+    let g = BigUInt::from_be_bytes(g_bytes);
+    let x = BigUInt::from_be_bytes(x_bytes);
+    let one = BigUInt::one();
+    if p.is_zero()
+        || q.is_zero()
+        || g.is_zero()
+        || x.cmp(&one) == Ordering::Less
+        || x.cmp(&q) != Ordering::Less
+    {
+        return Err("DSA: invalid domain parameters or private key".into());
+    }
+    let z = dsa_hash_scalar(hash, &q);
+    let width = (q.bit_len() + 7) / 8;
+    loop {
+        let k = dsa_random_scalar(&q)?;
+        let r = mod_pow_mont(&g, &k, &p).modulo(&q);
+        if r.is_zero() {
+            continue;
+        }
+        let k_inv = mod_inv_fermat(&k, &q);
+        let xr = mod_mul(&x, &r, &q);
+        let s = mod_mul(&k_inv, &mod_add(&z, &xr, &q), &q);
+        if s.is_zero() {
+            continue;
+        }
+        let mut out = r.to_be_bytes(width);
+        out.extend_from_slice(&s.to_be_bytes(width));
+        return Ok(out);
+    }
+}
+
+pub fn dsa_public_key(p_bytes: &[u8], g_bytes: &[u8], x_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use std::cmp::Ordering;
+    let p = BigUInt::from_be_bytes(p_bytes);
+    let g = BigUInt::from_be_bytes(g_bytes);
+    let x = BigUInt::from_be_bytes(x_bytes);
+    if p.is_zero() || g.is_zero() || x.is_zero() || g.cmp(&p) != Ordering::Less {
+        return Err("DSA: invalid domain parameters or private key".into());
+    }
+    Ok(mod_pow_mont(&g, &x, &p).to_be_bytes((p.bit_len() + 7) / 8))
+}
+
+pub fn dsa_verify(
+    p_bytes: &[u8],
+    q_bytes: &[u8],
+    g_bytes: &[u8],
+    y_bytes: &[u8],
+    hash: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    use std::cmp::Ordering;
+    let p = BigUInt::from_be_bytes(p_bytes);
+    let q = BigUInt::from_be_bytes(q_bytes);
+    let g = BigUInt::from_be_bytes(g_bytes);
+    let y = BigUInt::from_be_bytes(y_bytes);
+    let width = (q.bit_len() + 7) / 8;
+    if signature.len() != 2 * width
+        || p.is_zero()
+        || q.is_zero()
+        || g.is_zero()
+        || y.is_zero()
+        || y.cmp(&p) != Ordering::Less
+    {
+        return Err("DSA: invalid key or signature length".into());
+    }
+    let one = BigUInt::one();
+    let r = BigUInt::from_be_bytes(&signature[..width]);
+    let s = BigUInt::from_be_bytes(&signature[width..]);
+    if r.cmp(&one) == Ordering::Less
+        || r.cmp(&q) != Ordering::Less
+        || s.cmp(&one) == Ordering::Less
+        || s.cmp(&q) != Ordering::Less
+    {
+        return Err("DSA: signature values out of range".into());
+    }
+    let z = dsa_hash_scalar(hash, &q);
+    let w = mod_inv_fermat(&s, &q);
+    let u1 = mod_mul(&z, &w, &q);
+    let u2 = mod_mul(&r, &w, &q);
+    let v = mod_mul(&mod_pow_mont(&g, &u1, &p), &mod_pow_mont(&y, &u2, &p), &p).modulo(&q);
+    if v.cmp(&r) == Ordering::Equal {
+        Ok(())
+    } else {
+        Err("DSA: signature mismatch".into())
+    }
+}
+
 pub fn ecdh(
     c: &Curve,
     d_bytes: &[u8],
@@ -5209,6 +6241,47 @@ pub fn ecdh(
     }
 }
 
+pub fn ec_decode_sec1_point(c: &Curve, encoded: &[u8]) -> Result<Vec<u8>, String> {
+    use std::cmp::Ordering;
+
+    let width = c.coord_bytes;
+    let (x, y) = match encoded.first().copied() {
+        Some(0x04) if encoded.len() == 1 + 2 * width => (
+            BigUInt::from_be_bytes(&encoded[1..1 + width]),
+            BigUInt::from_be_bytes(&encoded[1 + width..]),
+        ),
+        Some(prefix @ (0x02 | 0x03)) if encoded.len() == 1 + width => {
+            let x = BigUInt::from_be_bytes(&encoded[1..]);
+            if x.cmp(&c.p) != Ordering::Less {
+                return Err("EC: public point coordinate out of range".into());
+            }
+            let x3 = mod_mul(&mod_mul(&x, &x, &c.p), &x, &c.p);
+            let rhs = mod_add(&mod_add(&x3, &mod_mul(&c.a, &x, &c.p), &c.p), &c.b, &c.p);
+
+            let one = BigUInt::one();
+            let four = BigUInt::from_be_bytes(&[4]);
+            let exponent = c.p.add(&one).divmod(&four).0;
+            let mut y = mod_pow_mont(&rhs, &exponent, &c.p);
+            if mod_mul(&y, &y, &c.p).cmp(&rhs) != Ordering::Equal {
+                return Err("EC: compressed public point is not on curve".into());
+            }
+            let y_is_odd = y.to_be_bytes(width)[width - 1] & 1 == 1;
+            if y_is_odd != (prefix == 0x03) {
+                y = c.p.sub(&y);
+            }
+            (x, y)
+        }
+        _ => return Err("EC: invalid SEC1 public point encoding".into()),
+    };
+    if x.cmp(&c.p) != Ordering::Less || y.cmp(&c.p) != Ordering::Less || !on_curve(c, &x, &y) {
+        return Err("EC: public point is not on curve".into());
+    }
+    let mut out = vec![0x04];
+    out.extend_from_slice(&x.to_be_bytes(width));
+    out.extend_from_slice(&y.to_be_bytes(width));
+    Ok(out)
+}
+
 pub fn ecdh_p256(d_bytes: &[u8], qx_bytes: &[u8], qy_bytes: &[u8]) -> Result<Vec<u8>, String> {
     use std::cmp::Ordering;
     let n = p256_n();
@@ -5220,6 +6293,9 @@ pub fn ecdh_p256(d_bytes: &[u8], qx_bytes: &[u8], qy_bytes: &[u8]) -> Result<Vec
     let three = BigUInt::from_be_bytes(&[3]);
     let qx = BigUInt::from_be_bytes(qx_bytes);
     let qy = BigUInt::from_be_bytes(qy_bytes);
+    if qx.cmp(&p) != Ordering::Less || qy.cmp(&p) != Ordering::Less {
+        return Err("ECDH: peer public key coordinate out of range".into());
+    }
 
     let lhs = mod_mul(&qy, &qy, &p);
     let x3 = mod_mul(&mod_mul(&qx, &qx, &p), &qx, &p);
@@ -5419,7 +6495,7 @@ fn emsa_pss_verify<F: Fn(&[u8]) -> Vec<u8> + Copy>(
     message: &[u8],
     em: &[u8],
     em_bits: usize,
-    s_len: usize,
+    s_len: Option<usize>,
     hash_fn: F,
     hlen: usize,
 ) -> Result<(), String> {
@@ -5427,7 +6503,7 @@ fn emsa_pss_verify<F: Fn(&[u8]) -> Vec<u8> + Copy>(
     if em.len() != em_len {
         return Err("EMSA-PSS-VERIFY: EM length mismatch".into());
     }
-    if em_len < hlen + s_len + 2 {
+    if em_len < hlen + s_len.unwrap_or(0) + 2 {
         return Err("EMSA-PSS-VERIFY: inconsistent".into());
     }
     if *em.last().unwrap() != 0xbc {
@@ -5452,7 +6528,13 @@ fn emsa_pss_verify<F: Fn(&[u8]) -> Vec<u8> + Copy>(
         db[0] &= 0xff >> unused_bits;
     }
 
-    let ps_len = em_len - hlen - s_len - 2;
+    let ps_len = match s_len {
+        Some(s_len) => em_len - hlen - s_len - 2,
+        None => db
+            .iter()
+            .position(|&b| b != 0)
+            .ok_or_else(|| "EMSA-PSS-VERIFY: missing 0x01 separator".to_string())?,
+    };
     for &b in &db[..ps_len] {
         if b != 0 {
             return Err("EMSA-PSS-VERIFY: non-zero PS".into());
@@ -5492,6 +6574,45 @@ pub fn rsa_pss_sign<F: Fn(&[u8]) -> Vec<u8> + Copy>(
     Ok(s_int.to_be_bytes(k))
 }
 
+pub fn rsa_pss_sign_crt<F: Fn(&[u8]) -> Vec<u8> + Copy>(
+    n_bytes: &[u8],
+    p_bytes: &[u8],
+    q_bytes: &[u8],
+    dp_bytes: &[u8],
+    dq_bytes: &[u8],
+    qinv_bytes: &[u8],
+    message: &[u8],
+    salt: &[u8],
+    hash_fn: F,
+    hlen: usize,
+) -> Result<Vec<u8>, String> {
+    let k = n_bytes.len();
+    let n = BigUInt::from_be_bytes(n_bytes);
+    let p = BigUInt::from_be_bytes(p_bytes);
+    let q = BigUInt::from_be_bytes(q_bytes);
+    let dp = BigUInt::from_be_bytes(dp_bytes);
+    let dq = BigUInt::from_be_bytes(dq_bytes);
+    let qinv = BigUInt::from_be_bytes(qinv_bytes);
+    if p.mul(&q).cmp(&n) != std::cmp::Ordering::Equal {
+        return Err("RSA CRT: p*q does not equal modulus".into());
+    }
+    let em = emsa_pss_encode(message, n.bit_len() - 1, salt, hash_fn, hlen)?;
+    let m = BigUInt::from_be_bytes(&em);
+    let m1 = mod_pow_mont(&m, &dp, &p);
+    let m2 = mod_pow_mont(&m, &dq, &q);
+    let difference = if m1.cmp(&m2) == std::cmp::Ordering::Less {
+        m1.add(&p).sub(&m2)
+    } else {
+        m1.sub(&m2)
+    };
+    let h = qinv.mul(&difference).modulo(&p);
+    let signature = m2.add(&q.mul(&h));
+    if signature.cmp(&n) != std::cmp::Ordering::Less {
+        return Err("RSA CRT: recombination outside modulus".into());
+    }
+    Ok(signature.to_be_bytes(k))
+}
+
 pub fn rsa_pss_verify<F: Fn(&[u8]) -> Vec<u8> + Copy>(
     n_bytes: &[u8],
     e_bytes: &[u8],
@@ -5512,7 +6633,29 @@ pub fn rsa_pss_verify<F: Fn(&[u8]) -> Vec<u8> + Copy>(
     let m_int = rsaep(&n, &e, &s_int)?;
     let em_len = (mod_bits - 1 + 7) / 8;
     let em = m_int.to_be_bytes(em_len);
-    emsa_pss_verify(message, &em, mod_bits - 1, s_len, hash_fn, hlen)
+    emsa_pss_verify(message, &em, mod_bits - 1, Some(s_len), hash_fn, hlen)
+}
+
+pub fn rsa_pss_verify_auto<F: Fn(&[u8]) -> Vec<u8> + Copy>(
+    n_bytes: &[u8],
+    e_bytes: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    hash_fn: F,
+    hlen: usize,
+) -> Result<(), String> {
+    let k = n_bytes.len();
+    if signature.len() != k {
+        return Err("RSA-PSS-VERIFY: signature length mismatch".into());
+    }
+    let n = BigUInt::from_be_bytes(n_bytes);
+    let e = BigUInt::from_be_bytes(e_bytes);
+    let mod_bits = n.bit_len();
+    let s_int = BigUInt::from_be_bytes(signature);
+    let m_int = rsaep(&n, &e, &s_int)?;
+    let em_len = (mod_bits - 1 + 7) / 8;
+    let em = m_int.to_be_bytes(em_len);
+    emsa_pss_verify(message, &em, mod_bits - 1, None, hash_fn, hlen)
 }
 
 const AES_INV_SBOX: [u8; 256] = [
@@ -6041,6 +7184,24 @@ pub fn aes_gcm_decrypt_split(
     Ok(aes_ctr_xor(&w, counter1, ciphertext))
 }
 
+pub fn aes_gcm_decrypt_unchecked(
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if iv.is_empty() {
+        return Err("AES-GCM: IV must be at least 1 byte".to_string());
+    }
+    let w = aes_key_expansion(key);
+    let h = aes_encrypt_block(&[0u8; 16], &w);
+    let j0 = gcm_j0(h, iv);
+    let mut counter1 = j0;
+    let inc = u32::from_be_bytes([counter1[12], counter1[13], counter1[14], counter1[15]])
+        .wrapping_add(1);
+    counter1[12..16].copy_from_slice(&inc.to_be_bytes());
+    Ok(aes_ctr_xor(&w, counter1, ciphertext))
+}
+
 pub mod subtle {
     use super::digest_sha256;
 
@@ -6176,7 +7337,6 @@ pub fn blake2b(input: &[u8], key: &[u8], out_len: usize) -> Result<Vec<u8>, Stri
 }
 
 const ARGON2_VERSION: u32 = 0x13;
-const ARGON2ID_TYPE: u32 = 2;
 const ARGON2_BLOCK_SIZE: usize = 1024;
 const ARGON2_QWORDS: usize = 128;
 const ARGON2_SYNC_POINTS: usize = 4;
@@ -6187,6 +7347,27 @@ pub struct Argon2idParams {
     pub m_kib: u32,
     pub parallelism: u32,
     pub tau: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Argon2Variant {
+    D,
+    I,
+    Id,
+}
+
+impl Argon2Variant {
+    fn code(self) -> u32 {
+        match self {
+            Self::D => 0,
+            Self::I => 1,
+            Self::Id => 2,
+        }
+    }
+
+    fn uses_independent_addresses(self, pass: u64, slice: u64) -> bool {
+        matches!(self, Self::I) || (matches!(self, Self::Id) && pass == 0 && slice < 2)
+    }
 }
 
 #[derive(Debug)]
@@ -6337,14 +7518,14 @@ fn map_index(j1: u32, ref_area_size: usize) -> usize {
     (ref_area_size as u64).wrapping_sub(1).wrapping_sub(y) as usize
 }
 
-pub fn argon2id_hash(
+pub fn argon2_hash(
     password: &[u8],
     salt: &[u8],
+    secret: &[u8],
+    associated_data: &[u8],
+    variant: Argon2Variant,
     params: &Argon2idParams,
 ) -> Result<Vec<u8>, Argon2Error> {
-    if params.parallelism != 1 {
-        return Err(Argon2Error::InvalidParam("p=1 only"));
-    }
     if params.t_cost < 1 {
         return Err(Argon2Error::InvalidParam("t >= 1"));
     }
@@ -6354,8 +7535,11 @@ pub fn argon2id_hash(
     if salt.len() < 8 {
         return Err(Argon2Error::InvalidParam("salt >= 8"));
     }
-    if params.m_kib < 8 {
-        return Err(Argon2Error::InvalidParam("m >= 8"));
+    if params.parallelism < 1 {
+        return Err(Argon2Error::InvalidParam("p >= 1"));
+    }
+    if params.m_kib < 8 * params.parallelism {
+        return Err(Argon2Error::InvalidParam("m >= 8*p"));
     }
 
     let p = params.parallelism;
@@ -6363,8 +7547,8 @@ pub fn argon2id_hash(
     let t = params.t_cost;
 
     let m_prime = 4 * p * (params.m_kib / (4 * p));
-    let q = (m_prime / p) as usize;
-    let segment_length = q / ARGON2_SYNC_POINTS;
+    let lane_length = (m_prime / p) as usize;
+    let segment_length = lane_length / ARGON2_SYNC_POINTS;
 
     let mut h0_in = Vec::new();
     h0_in.extend_from_slice(&p.to_le_bytes());
@@ -6372,104 +7556,130 @@ pub fn argon2id_hash(
     h0_in.extend_from_slice(&params.m_kib.to_le_bytes());
     h0_in.extend_from_slice(&t.to_le_bytes());
     h0_in.extend_from_slice(&ARGON2_VERSION.to_le_bytes());
-    h0_in.extend_from_slice(&ARGON2ID_TYPE.to_le_bytes());
+    h0_in.extend_from_slice(&variant.code().to_le_bytes());
     h0_in.extend_from_slice(&(password.len() as u32).to_le_bytes());
     h0_in.extend_from_slice(password);
     h0_in.extend_from_slice(&(salt.len() as u32).to_le_bytes());
     h0_in.extend_from_slice(salt);
-    h0_in.extend_from_slice(&0u32.to_le_bytes());
-    h0_in.extend_from_slice(&0u32.to_le_bytes());
+    h0_in.extend_from_slice(&(secret.len() as u32).to_le_bytes());
+    h0_in.extend_from_slice(secret);
+    h0_in.extend_from_slice(&(associated_data.len() as u32).to_le_bytes());
+    h0_in.extend_from_slice(associated_data);
     let h0 = blake2b(&h0_in, &[], 64).map_err(Argon2Error::Crypto)?;
 
-    let mut mem: Vec<Block> = vec![block_zero(); q];
+    let mut mem: Vec<Block> = vec![block_zero(); m_prime as usize];
 
-    let mut ext = h0.clone();
-    ext.extend_from_slice(&0u32.to_le_bytes());
-    ext.extend_from_slice(&0u32.to_le_bytes());
-    mem[0] = block_from_bytes(&argon2_h_prime(&ext, ARGON2_BLOCK_SIZE as u32)?);
-    let mut ext = h0.clone();
-    ext.extend_from_slice(&1u32.to_le_bytes());
-    ext.extend_from_slice(&0u32.to_le_bytes());
-    mem[1] = block_from_bytes(&argon2_h_prime(&ext, ARGON2_BLOCK_SIZE as u32)?);
+    for lane in 0..p as usize {
+        for block in 0..2u32 {
+            let mut ext = h0.clone();
+            ext.extend_from_slice(&block.to_le_bytes());
+            ext.extend_from_slice(&(lane as u32).to_le_bytes());
+            mem[lane * lane_length + block as usize] =
+                block_from_bytes(&argon2_h_prime(&ext, ARGON2_BLOCK_SIZE as u32)?);
+        }
+    }
 
     for pass in 0..t as u64 {
         for slice in 0..ARGON2_SYNC_POINTS as u64 {
-
-            let use_argon2i = pass == 0 && slice < 2;
-            let seg_start = (slice as usize) * segment_length;
-
-            let mut addr_block = block_zero();
-            let mut addr_counter: u64 = 0;
-            if use_argon2i {
-                addr_counter = 1;
-                addr_block = argon2i_address_block(
-                    pass,
-                    0,
-                    slice,
-                    q as u64,
-                    t as u64,
-                    ARGON2ID_TYPE as u64,
-                    addr_counter,
-                );
-            }
-
-            let start_in_seg = if pass == 0 && slice == 0 { 2 } else { 0 };
-            for idx_in_seg in start_in_seg..segment_length {
-                let j_abs = seg_start + idx_in_seg;
-
-                if use_argon2i && idx_in_seg > 0 && idx_in_seg % ARGON2_QWORDS == 0 {
-                    addr_counter += 1;
+            for lane in 0..p as usize {
+                let use_independent = variant.uses_independent_addresses(pass, slice);
+                let mut addr_block = block_zero();
+                let mut addr_counter = 0u64;
+                if use_independent {
+                    addr_counter = 1;
                     addr_block = argon2i_address_block(
                         pass,
-                        0,
+                        lane as u64,
                         slice,
-                        q as u64,
+                        m_prime as u64,
                         t as u64,
-                        ARGON2ID_TYPE as u64,
+                        variant.code() as u64,
                         addr_counter,
                     );
                 }
-                let prev_idx = if j_abs == 0 { q - 1 } else { j_abs - 1 };
-                let prev_block = mem[prev_idx];
-
-                let pseudo = if use_argon2i {
-                    addr_block[idx_in_seg % ARGON2_QWORDS]
-                } else {
-                    prev_block[0]
-                };
-                let j1 = (pseudo & 0xFFFFFFFF) as u32;
-
-                let ref_area_size: usize = if pass == 0 {
-                    j_abs - 1
-                } else {
-
-                    q - segment_length + idx_in_seg - 1
-                };
-                if ref_area_size == 0 {
-                    continue;
-                }
-
-                let rel = map_index(j1, ref_area_size);
-                let ref_index = if pass == 0 {
-                    rel
-                } else {
-                    let start = ((slice as usize + 1) * segment_length) % q;
-                    (start + rel) % q
-                };
-                let ref_block = mem[ref_index];
-
-                let new_block = compress_g(&prev_block, &ref_block);
-                if pass == 0 {
-                    mem[j_abs] = new_block;
-                } else {
-                    mem[j_abs] = block_xor(&mem[j_abs], &new_block);
+                let start_in_seg = if pass == 0 && slice == 0 { 2 } else { 0 };
+                for idx_in_seg in start_in_seg..segment_length {
+                    if use_independent && idx_in_seg > 0 && idx_in_seg % ARGON2_QWORDS == 0 {
+                        addr_counter += 1;
+                        addr_block = argon2i_address_block(
+                            pass,
+                            lane as u64,
+                            slice,
+                            m_prime as u64,
+                            t as u64,
+                            variant.code() as u64,
+                            addr_counter,
+                        );
+                    }
+                    let lane_offset = lane * lane_length;
+                    let index_in_lane = slice as usize * segment_length + idx_in_seg;
+                    let current = lane_offset + index_in_lane;
+                    let previous = lane_offset
+                        + if index_in_lane == 0 {
+                            lane_length - 1
+                        } else {
+                            index_in_lane - 1
+                        };
+                    let previous_block = mem[previous];
+                    let pseudo = if use_independent {
+                        addr_block[idx_in_seg % ARGON2_QWORDS]
+                    } else {
+                        previous_block[0]
+                    };
+                    let j1 = pseudo as u32;
+                    let mut ref_lane = ((pseudo >> 32) as u32 % p) as usize;
+                    if pass == 0 && slice == 0 {
+                        ref_lane = lane;
+                    }
+                    let same_lane = ref_lane == lane;
+                    let reference_area = if pass == 0 {
+                        if slice == 0 {
+                            idx_in_seg.saturating_sub(1)
+                        } else if same_lane {
+                            slice as usize * segment_length + idx_in_seg - 1
+                        } else {
+                            slice as usize * segment_length - usize::from(idx_in_seg == 0)
+                        }
+                    } else if same_lane {
+                        lane_length - segment_length + idx_in_seg - 1
+                    } else {
+                        lane_length - segment_length - usize::from(idx_in_seg == 0)
+                    };
+                    if reference_area == 0 {
+                        continue;
+                    }
+                    let relative = map_index(j1, reference_area);
+                    let start = if pass == 0 {
+                        0
+                    } else {
+                        ((slice as usize + 1) * segment_length) % lane_length
+                    };
+                    let reference = ref_lane * lane_length + (start + relative) % lane_length;
+                    let new_block = compress_g(&previous_block, &mem[reference]);
+                    mem[current] = if pass == 0 {
+                        new_block
+                    } else {
+                        block_xor(&mem[current], &new_block)
+                    };
                 }
             }
         }
     }
 
-    let c_bytes = block_to_bytes(&mem[q - 1]);
+    let mut final_block = mem[lane_length - 1];
+    for lane in 1..p as usize {
+        final_block = block_xor(&final_block, &mem[lane * lane_length + lane_length - 1]);
+    }
+    let c_bytes = block_to_bytes(&final_block);
     argon2_h_prime(&c_bytes, tau)
+}
+
+pub fn argon2id_hash(
+    password: &[u8],
+    salt: &[u8],
+    params: &Argon2idParams,
+) -> Result<Vec<u8>, Argon2Error> {
+    argon2_hash(password, salt, &[], &[], Argon2Variant::Id, params)
 }
 
 pub fn p256_mod_mul_solinas_v3(a: &BigUInt, b: &BigUInt) -> BigUInt {
@@ -6546,6 +7756,27 @@ mod _lever5_tests {
         let mut big = BigUInt(vec![0xfeed_face, 0xdead_beef, 0x1234_5678]);
         big.zeroize_limbs();
         assert_eq!(big.limbs(), &[0, 0, 0]);
+    }
+
+    #[test]
+    fn zeroize_fe25519_clears_ladder_limbs() {
+        let mut field_element = [0xa5a5_a5a5_a5a5_a5a5u64; 5];
+        zeroize_fe25519(&mut field_element);
+        assert_eq!(field_element, [0u64; 5]);
+    }
+
+    #[test]
+    fn secret_fe25519_owner_clears_ladder_limbs() {
+        let mut field_element = SecretFe25519::new([0xa5a5_a5a5_a5a5_a5a5u64; 5]);
+        field_element.volatile_wipe();
+        assert_eq!(*field_element, [0u64; 5]);
+    }
+
+    #[test]
+    fn secret_bytes_owner_clears_private_scalar_copy() {
+        let mut scalar = SecretBytes::new([0xa5u8; 32]);
+        scalar.volatile_wipe();
+        assert_eq!(*scalar, [0u8; 32]);
     }
     #[test]
     fn gf128_u128_matches_reference() {

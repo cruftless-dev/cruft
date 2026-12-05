@@ -85,6 +85,8 @@ pub struct DistinguishedName {
 
     pub attributes: Vec<(String, String)>,
 
+    pub rdn_groups: Vec<Vec<(String, String)>>,
+
     pub raw_der: Vec<u8>,
 }
 
@@ -111,6 +113,8 @@ pub struct SubjectPublicKeyInfo {
     pub key: PublicKey,
 
     pub raw_der: Vec<u8>,
+
+    pub key_decoded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +172,8 @@ pub struct Certificate {
     pub subject_public_key_info: SubjectPublicKeyInfo,
     pub extensions: Vec<Extension>,
 
+    pub raw_der: Vec<u8>,
+
     pub tbs_certificate: Vec<u8>,
 
     pub signature_value: Vec<u8>,
@@ -190,6 +196,45 @@ impl Certificate {
     }
 
     pub fn subject_alt_names(&self) -> Result<Vec<GeneralName>, X509Error> {
+        self.subject_alt_names_with(decode_dns_name)
+    }
+
+    pub fn subject_alt_names_for_display(&self) -> Result<Vec<GeneralName>, X509Error> {
+        let mut names = Vec::new();
+        for ext in &self.extensions {
+            if ext.oid != OID_SUBJECT_ALT_NAME {
+                continue;
+            }
+            let seq = parse_single_bounded(&ext.value)?;
+            if seq.tag != TAG_SEQUENCE {
+                return Err(X509Error::DerParse(DerError::WrongTag {
+                    expected: TAG_SEQUENCE,
+                    actual: seq.tag,
+                }));
+            }
+            let mut r = DerReader::new(seq.content);
+            while !r.is_empty() {
+                let name = r.read_tlv()?;
+
+                match name.tag {
+                    0x82 => names.push(GeneralName::DnsName(
+                        name.content.iter().map(|byte| *byte as char).collect(),
+                    )),
+                    0x87 => names.push(GeneralName::IpAddress(name.content.to_vec())),
+                    _ => names.push(GeneralName::Other {
+                        tag: name.tag,
+                        value: name.content.to_vec(),
+                    }),
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    fn subject_alt_names_with(
+        &self,
+        decode_dns: fn(&[u8]) -> Result<String, X509Error>,
+    ) -> Result<Vec<GeneralName>, X509Error> {
         let mut names = Vec::new();
         for ext in &self.extensions {
             if ext.oid != OID_SUBJECT_ALT_NAME {
@@ -206,7 +251,7 @@ impl Certificate {
             while !r.is_empty() {
                 let name = r.read_tlv()?;
                 match name.tag {
-                    0x82 => names.push(GeneralName::DnsName(decode_dns_name(name.content)?)),
+                    0x82 => names.push(GeneralName::DnsName(decode_dns(name.content)?)),
                     0x87 => names.push(GeneralName::IpAddress(decode_ip_address(name.content)?)),
 
                     0x81 | 0x86 => names.push(GeneralName::Other {
@@ -255,6 +300,14 @@ impl Certificate {
 }
 
 pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
+    parse_certificate_with(der, false)
+}
+
+pub fn parse_certificate_deferred_spki(der: &[u8]) -> Result<Certificate, X509Error> {
+    parse_certificate_with(der, true)
+}
+
+fn parse_certificate_with(der: &[u8], defer_spki_key: bool) -> Result<Certificate, X509Error> {
     validate_der_tree(der, MAX_X509_DER_NESTING_DEPTH)?;
     let outer = parse_single(der)?;
     if outer.tag != TAG_SEQUENCE {
@@ -284,7 +337,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
     };
     let tbs_certificate = der[tbs_start_in_der..tbs_end_in_der].to_vec();
 
-    let tbs = parse_tbs(tbs_value.content)?;
+    let tbs = parse_tbs(tbs_value.content, defer_spki_key)?;
 
     let sig_alg_value = outer_reader.read_tag(TAG_SEQUENCE)?;
     let sig_alg = parse_algorithm_identifier(&sig_alg_value)?;
@@ -306,6 +359,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
         subject: tbs.subject,
         subject_public_key_info: tbs.spki,
         extensions: tbs.extensions,
+        raw_der: der.to_vec(),
         tbs_certificate,
         signature_value: sig_bytes.to_vec(),
     })
@@ -322,7 +376,7 @@ struct TbsFields {
     extensions: Vec<Extension>,
 }
 
-fn parse_tbs(tbs_content: &[u8]) -> Result<TbsFields, X509Error> {
+fn parse_tbs(tbs_content: &[u8], defer_spki_key: bool) -> Result<TbsFields, X509Error> {
     let mut r = DerReader::new(tbs_content);
 
     let mut version: u8 = 1;
@@ -359,7 +413,7 @@ fn parse_tbs(tbs_content: &[u8]) -> Result<TbsFields, X509Error> {
     let subject = parse_name(&subject_value)?;
 
     let spki_value = r.read_tag(TAG_SEQUENCE)?;
-    let spki = parse_spki(&spki_value)?;
+    let spki = parse_spki(&spki_value, defer_spki_key)?;
 
     let mut extensions = Vec::new();
     while let Some(t) = r.peek_tag() {
@@ -465,11 +519,8 @@ fn decode_name_attribute(v: &DerValue) -> Result<String, X509Error> {
         }
         TAG_BMP_STRING => decode_bmp_string(v.content)?,
         TAG_UNIVERSAL_STRING => decode_universal_string(v.content)?,
-        TAG_TELETEX_STRING => {
-            return Err(X509Error::InvalidExtension(
-                "unsupported TeletexString in distinguished name".into(),
-            ));
-        }
+
+        TAG_TELETEX_STRING => v.content.iter().map(|&b| b as char).collect(),
         tag => {
             return Err(X509Error::InvalidExtension(format!(
                 "unsupported distinguished-name string tag 0x{:02x}",
@@ -477,7 +528,6 @@ fn decode_name_attribute(v: &DerValue) -> Result<String, X509Error> {
             )));
         }
     };
-    reject_embedded_nul(&s, "distinguished name attribute")?;
     Ok(s)
 }
 
@@ -486,6 +536,12 @@ fn decode_dns_name(bytes: &[u8]) -> Result<String, X509Error> {
         .map_err(|_| X509Error::InvalidExtension("invalid dNSName".into()))?;
     reject_embedded_nul(s, "dNSName")?;
     Ok(s.to_ascii_lowercase())
+}
+
+fn decode_dns_name_for_display(bytes: &[u8]) -> Result<String, X509Error> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| X509Error::InvalidExtension("invalid dNSName".into()))
+        .map(str::to_owned)
 }
 
 fn decode_ip_address(bytes: &[u8]) -> Result<Vec<u8>, X509Error> {
@@ -507,10 +563,12 @@ fn parse_name(v: &DerValue) -> Result<DistinguishedName, X509Error> {
         bytes
     };
     let mut attrs = Vec::new();
+    let mut rdn_groups = Vec::new();
     let mut rdn_reader = DerReader::new(v.content);
     while !rdn_reader.is_empty() {
         let rdn = rdn_reader.read_tag(TAG_SET)?;
         let mut atv_reader = DerReader::new(rdn.content);
+        let mut group = Vec::new();
         while !atv_reader.is_empty() {
             let atv = atv_reader.read_tag(TAG_SEQUENCE)?;
             let mut atv_inner = DerReader::new(atv.content);
@@ -518,13 +576,27 @@ fn parse_name(v: &DerValue) -> Result<DistinguishedName, X509Error> {
             let oid = oid_to_string(&oid_val.as_oid()?);
             let val_v = atv_inner.read_tlv()?;
             let val_s = decode_name_attribute(&val_v)?;
-            attrs.push((oid, val_s));
+            attrs.push((oid.clone(), val_s.clone()));
+            group.push((oid, val_s));
         }
+        rdn_groups.push(group);
     }
     Ok(DistinguishedName {
         attributes: attrs,
+        rdn_groups,
         raw_der,
     })
+}
+
+pub fn parse_distinguished_name_der(der: &[u8]) -> Result<DistinguishedName, X509Error> {
+    let value = parse_single_bounded(der)?;
+    if value.tag != TAG_SEQUENCE {
+        return Err(X509Error::DerParse(DerError::WrongTag {
+            expected: TAG_SEQUENCE,
+            actual: value.tag,
+        }));
+    }
+    parse_name(&value)
 }
 
 fn parse_validity(v: &DerValue) -> Result<Validity, X509Error> {
@@ -545,7 +617,18 @@ fn parse_validity(v: &DerValue) -> Result<Validity, X509Error> {
     })
 }
 
-fn parse_spki(v: &DerValue) -> Result<SubjectPublicKeyInfo, X509Error> {
+fn rsa_public_key_bits(bits: &[u8]) -> Option<()> {
+    let seq = parse_single_bounded(bits).ok()?;
+    if seq.tag != TAG_SEQUENCE {
+        return None;
+    }
+    let mut r = DerReader::new(seq.content);
+    r.read_tag(TAG_INTEGER).ok()?.as_unsigned_integer().ok()?;
+    r.read_tag(TAG_INTEGER).ok()?.as_unsigned_integer().ok()?;
+    Some(())
+}
+
+fn parse_spki(v: &DerValue, defer_spki_key: bool) -> Result<SubjectPublicKeyInfo, X509Error> {
     let raw_der = {
         let mut bytes = vec![v.tag];
         append_length(v.content.len(), &mut bytes);
@@ -561,6 +644,17 @@ fn parse_spki(v: &DerValue) -> Result<SubjectPublicKeyInfo, X509Error> {
         return Err(X509Error::InvalidSpki);
     }
     let key = match alg.oid.as_str() {
+        OID_RSA_ENCRYPTION if defer_spki_key && rsa_public_key_bits(key_bytes).is_none() => {
+            return Ok(SubjectPublicKeyInfo {
+                algorithm: alg,
+                key: PublicKey::Rsa {
+                    n: Vec::new(),
+                    e: Vec::new(),
+                },
+                raw_der,
+                key_decoded: false,
+            });
+        }
         OID_RSA_ENCRYPTION => {
 
             let rsa_seq = parse_single_bounded(key_bytes)?;
@@ -591,6 +685,7 @@ fn parse_spki(v: &DerValue) -> Result<SubjectPublicKeyInfo, X509Error> {
         _ => return Err(X509Error::UnsupportedPubKeyAlg(alg.oid.clone())),
     };
     Ok(SubjectPublicKeyInfo {
+        key_decoded: true,
         algorithm: alg,
         key,
         raw_der,

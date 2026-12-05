@@ -34,6 +34,7 @@ impl Runtime {
                 name: String::new(),
                 length: 0,
                 native: std::rc::Rc::new(|_, _| Ok(Value::Undefined)),
+                call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
                 is_constructor: false,
                 creation_realm: 0,
                 roots: Vec::new(),
@@ -123,6 +124,9 @@ impl Runtime {
 }
 
 fn dynamic_async_function(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    if crate::intrinsics::code_generation_from_strings_disallowed(rt) {
+        return Err(crate::intrinsics::code_generation_from_strings_error(rt));
+    }
     let dynfn_new_target = rt.current_new_target.clone();
     let body = match args.last() {
         Some(v) => abstract_ops::to_string(v).as_str().to_string(),
@@ -175,6 +179,9 @@ pub(crate) fn dynamic_async_function_in_realm(
     realm_idx: usize,
     global_this: ObjectRef,
 ) -> Result<Value, RuntimeError> {
+    if crate::intrinsics::code_generation_from_strings_disallowed(rt) {
+        return Err(crate::intrinsics::code_generation_from_strings_error(rt));
+    }
     let body = match args.last() {
         Some(v) => abstract_ops::to_string(v).as_str().to_string(),
         None => String::new(),
@@ -225,6 +232,7 @@ fn install_async_function_constructor(rt: &mut Runtime, host: ObjectRef) {
             name: "AsyncFunction".to_string(),
             length: 1,
             native,
+            call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: true,
             creation_realm: 0,
             roots: Vec::new(),
@@ -264,6 +272,9 @@ fn dynamic_generator_function(
     args: &[Value],
     is_async: bool,
 ) -> Result<Value, RuntimeError> {
+    if crate::intrinsics::code_generation_from_strings_disallowed(rt) {
+        return Err(crate::intrinsics::code_generation_from_strings_error(rt));
+    }
     let body = match args.last() {
         Some(v) => abstract_ops::to_string(v).as_str().to_string(),
         None => String::new(),
@@ -362,6 +373,9 @@ pub(crate) fn dynamic_generator_function_in_realm(
     realm_idx: usize,
     global_this: ObjectRef,
 ) -> Result<Value, RuntimeError> {
+    if crate::intrinsics::code_generation_from_strings_disallowed(rt) {
+        return Err(crate::intrinsics::code_generation_from_strings_error(rt));
+    }
     let body = match args.last() {
         Some(v) => abstract_ops::to_string(v).as_str().to_string(),
         None => String::new(),
@@ -427,6 +441,7 @@ fn install_generator_function_constructor(
             name: name.to_string(),
             length: 1,
             native,
+            call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: true,
             creation_realm: 0,
             roots: Vec::new(),
@@ -639,6 +654,7 @@ fn install_async_iterator_proto(rt: &mut Runtime, host: ObjectRef) {
             name: "[Symbol.asyncIterator]".into(),
             length: 0,
             native,
+            call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),
@@ -716,6 +732,7 @@ fn install_async_iterator_proto(rt: &mut Runtime, host: ObjectRef) {
             name: "[Symbol.asyncDispose]".into(),
             length: 0,
             native: dispose_native,
+            call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),
@@ -791,6 +808,13 @@ fn install_object_proto(rt: &mut Runtime, host: ObjectRef) {
     register_intrinsic_method(rt, host, "toString", 0, |rt, args| {
         crate::generated::object_prototype_to_string(rt, rt.current_this(), args)
     });
+    if let Value::Object(id) = rt.object_get(host, "toString") {
+
+        rt.set_engine_helper_with_satb(
+            format!("__diagnostic_object_to_string:{id:?}"),
+            Value::Object(id),
+        );
+    }
     register_intrinsic_method(rt, host, "hasOwnProperty", 1, |rt, args| {
         crate::generated::object_prototype_has_own_property(rt, rt.current_this(), args)
     });
@@ -836,9 +860,10 @@ fn install_array_proto(rt: &mut Runtime, host: ObjectRef) {
         crate::generated::array_prototype_to_string(rt, rt.current_this(), args)
     });
 
-    register_intrinsic_method(rt, host, "push", 1, |rt, args| {
+    let push_fn = register_intrinsic_method(rt, host, "push", 1, |rt, args| {
         crate::generated::array_prototype_push(rt, rt.current_this(), args)
     });
+    rt.intrinsic_array_push_id = Some(push_fn);
     register_intrinsic_method(rt, host, "pop", 0, |rt, args| {
         crate::generated::array_prototype_pop(rt, rt.current_this(), args)
     });
@@ -870,9 +895,10 @@ fn install_array_proto(rt: &mut Runtime, host: ObjectRef) {
     register_intrinsic_method(rt, host, "concat", 1, |rt, args| {
         crate::generated::array_prototype_concat(rt, rt.current_this(), args)
     });
-    register_intrinsic_method(rt, host, "join", 1, |rt, args| {
+    let join_id = register_intrinsic_method(rt, host, "join", 1, |rt, args| {
         crate::generated::array_prototype_join(rt, rt.current_this(), args)
     });
+    rt.intrinsic_array_join_id = Some(join_id);
     register_intrinsic_method(rt, host, "at", 1, |rt, args| {
         crate::generated::array_prototype_at(rt, rt.current_this(), args)
     });
@@ -887,13 +913,28 @@ fn install_array_proto(rt: &mut Runtime, host: ObjectRef) {
     });
 
     register_intrinsic_method(rt, host, "map", 1, |rt, args| {
+        rt.trace_array_proto_map_callback_shape(args);
+        let phase_t0 = rt
+            .array_proto_map_phase_timing_enabled()
+            .then(std::time::Instant::now);
         if let Some(result) = rt.try_array_proto_map_fast(args) {
+            if let Some(t0) = phase_t0 {
+                rt.record_array_proto_map_phase_timing("fast", args, &result, t0.elapsed());
+            }
             return result;
         }
-        crate::generated::array_prototype_map(rt, rt.current_this(), args)
+        let result = crate::generated::array_prototype_map(rt, rt.current_this(), args);
+        if let Some(t0) = phase_t0 {
+            rt.record_array_proto_map_phase_timing("generated", args, &result, t0.elapsed());
+        }
+        result
     });
     register_intrinsic_method(rt, host, "forEach", 1, |rt, args| {
 
+        rt.trace_array_proto_for_each_callback_shape(args);
+        if let Some(result) = rt.try_array_proto_for_each_dense_fast(args) {
+            return result;
+        }
         crate::generated::array_prototype_for_each(rt, rt.current_this(), args)
     });
 
@@ -1146,8 +1187,10 @@ fn install_string_proto(rt: &mut Runtime, host: ObjectRef) {
         crate::generated::string_prototype_normalize(rt, this, std::slice::from_ref(&form))
     });
 
-    register_generated_string_char_at(rt, host);
-    register_generated_string_char_code_at(rt, host);
+    let char_at = register_generated_string_char_at(rt, host);
+    rt.intrinsic_string_charat_id = Some(char_at);
+    let char_code_at = register_generated_string_char_code_at(rt, host);
+    rt.intrinsic_string_charcodeat_id = Some(char_code_at);
     register_intrinsic_method(rt, host, "concat", 1, |rt, args| {
         let this = rt.current_this();
         crate::generated::string_prototype_concat(rt, this, args)
@@ -1168,14 +1211,15 @@ fn install_string_proto(rt: &mut Runtime, host: ObjectRef) {
     register_generated_string_includes(rt, host);
     register_generated_string_starts_with(rt, host);
     register_generated_string_ends_with(rt, host);
-    register_intrinsic_method(rt, host, "split", 2, |rt, args| {
+    let split = register_intrinsic_method(rt, host, "split", 2, |rt, args| {
         let this = rt.current_this();
         let sep = args.first().cloned().unwrap_or(Value::Undefined);
         let limit = args.get(1).cloned().unwrap_or(Value::Undefined);
         crate::generated::string_prototype_split(rt, this, &[sep, limit])
     });
+    rt.string_builtin_split = Some(split);
 
-    register_generated_string_repeat(rt, host);
+    rt.intrinsic_string_repeat_id = Some(register_generated_string_repeat(rt, host));
 
     register_intrinsic_method(rt, host, "matchAll", 1, |rt, args| {
         let receiver = rt.current_this();
@@ -1396,6 +1440,19 @@ fn install_function_proto(rt: &mut Runtime, host: ObjectRef) {
         }
         let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
         let arr_v = args.get(1).cloned().unwrap_or(Value::Undefined);
+        let is_string_from_code_point = matches!(
+            &f,
+            Value::Object(id)
+                if matches!(
+                    &rt.obj(*id).internal_kind,
+                    crate::value::InternalKind::Function(fi) if fi.name == "fromCodePoint"
+                )
+        );
+        if is_string_from_code_point && matches!(arr_v, Value::Object(_)) {
+            if let Some(result) = rt.string_from_code_point_apply_packed_array_like(&arr_v)? {
+                return Ok(result);
+            }
+        }
 
         let call_args: Vec<Value> = match arr_v {
             Value::Null | Value::Undefined => Vec::new(),
@@ -1589,6 +1646,7 @@ fn install_function_has_instance(rt: &mut Runtime, host: ObjectRef) {
             name: "[Symbol.hasInstance]".to_string(),
             length: 1,
             native,
+            call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),
@@ -1646,27 +1704,33 @@ fn promise_then_impl(
     };
     match status {
         PromiseStatus::Pending => {
+            let fulfill = PromiseReaction {
+                handler: on_fulfilled.map(crate::value::PromiseReactionHandler::Callable),
+                chain,
+                cap_resolve: None,
+                cap_reject: None,
+                async_context: Default::default(),
+            };
+            let reject = PromiseReaction {
+                handler: on_rejected.map(crate::value::PromiseReactionHandler::Callable),
+                chain,
+                cap_resolve: None,
+                cap_reject: None,
+                async_context: Default::default(),
+            };
+            rt.remember_pending_promise_reaction_edges(source, &fulfill);
+            rt.remember_pending_promise_reaction_edges(source, &reject);
             let src = rt.obj_mut(source);
             if let InternalKind::Promise(ps) = &mut src.internal_kind {
-                ps.fulfill_reactions.push(PromiseReaction {
-                    handler: on_fulfilled.map(crate::value::PromiseReactionHandler::Callable),
-                    chain,
-                    cap_resolve: None,
-                    cap_reject: None,
-                });
-                ps.reject_reactions.push(PromiseReaction {
-                    handler: on_rejected.map(crate::value::PromiseReactionHandler::Callable),
-                    chain,
-                    cap_resolve: None,
-                    cap_reject: None,
-                });
+                ps.fulfill_reactions.push(fulfill);
+                ps.reject_reactions.push(reject);
             }
         }
         PromiseStatus::Fulfilled => {
             enqueue_handler(rt, on_fulfilled, value, chain, false);
         }
         PromiseStatus::Rejected => {
-            rt.pending_unhandled.remove(&source);
+            rt.mark_rejection_handled(source);
             enqueue_handler(rt, on_rejected, value, chain, true);
         }
     }
@@ -1771,6 +1835,7 @@ where
             name: name.to_string(),
             length: 0,
             native,
+            call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: true,
             creation_realm: 0,
             roots: Vec::new(),
@@ -1844,6 +1909,27 @@ fn register_intrinsic_method<F>(
 where
     F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
 {
+    register_intrinsic_method_with_call_effect(
+        rt,
+        host,
+        name,
+        length,
+        crate::value::NativeCallEffectDescriptor::Opaque,
+        f,
+    )
+}
+
+fn register_intrinsic_method_with_call_effect<F>(
+    rt: &mut Runtime,
+    host: ObjectRef,
+    name: &str,
+    length: u32,
+    call_effect: crate::value::NativeCallEffectDescriptor,
+    f: F,
+) -> ObjectRef
+where
+    F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
+{
     let native: NativeFn = Rc::new(f);
     let mut properties = indexmap::IndexMap::new();
 
@@ -1861,6 +1947,7 @@ where
             name: display_name.clone(),
             length,
             native,
+            call_effect,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),
@@ -1885,11 +1972,19 @@ where
 
 fn register_generated_string_char_code_at(rt: &mut Runtime, host: ObjectRef) -> ObjectRef {
     let spec = crate::native_api_manifest::string_char_code_at_generated_registration_spec();
-    register_intrinsic_method(rt, host, spec.property, spec.length, |rt, args| {
-        let this = rt.current_this();
-        let args = crate::native_api_manifest::string_char_code_at_generated_validation_args(args);
-        crate::generated::string_prototype_char_code_at(rt, this, &args)
-    })
+    register_intrinsic_method_with_call_effect(
+        rt,
+        host,
+        spec.property,
+        spec.length,
+        crate::value::NativeCallEffectDescriptor::StringCharCodeAt,
+        |rt, args| {
+            let this = rt.current_this();
+            let args =
+                crate::native_api_manifest::string_char_code_at_generated_validation_args(args);
+            crate::generated::string_prototype_char_code_at(rt, this, &args)
+        },
+    )
 }
 
 fn register_generated_string_to_lower_case(rt: &mut Runtime, host: ObjectRef) -> ObjectRef {

@@ -203,16 +203,7 @@ pub(crate) const fn string_to_lower_case_generated_lejit_expectation_spec(
 
 pub(crate) const fn string_to_lower_case_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "String.prototype.toLowerCase",
-        receiver: "String",
-        property: "toLowerCase",
-        arity: 0,
-        args: &[],
-        returns: &["String"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn string_to_upper_case_generated_registration_spec(
@@ -300,16 +291,7 @@ pub(crate) const fn string_to_upper_case_generated_lejit_expectation_spec(
 
 pub(crate) const fn string_to_upper_case_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "String.prototype.toUpperCase",
-        receiver: "String",
-        property: "toUpperCase",
-        arity: 0,
-        args: &[],
-        returns: &["String"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn string_trim_generated_registration_spec(
@@ -395,16 +377,7 @@ pub(crate) const fn string_trim_generated_lejit_expectation_spec(
 
 pub(crate) const fn string_trim_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "String.prototype.trim",
-        receiver: "String",
-        property: "trim",
-        arity: 0,
-        args: &[],
-        returns: &["String"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn string_includes_generated_registration_spec(
@@ -492,16 +465,7 @@ pub(crate) const fn string_includes_generated_lejit_expectation_spec(
 
 pub(crate) const fn string_includes_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "String.prototype.includes",
-        receiver: "String",
-        property: "includes",
-        arity: 1,
-        args: &["String"],
-        returns: &["Boolean"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn string_starts_with_generated_registration_spec(
@@ -589,16 +553,7 @@ pub(crate) const fn string_starts_with_generated_lejit_expectation_spec(
 
 pub(crate) const fn string_starts_with_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "String.prototype.startsWith",
-        receiver: "String",
-        property: "startsWith",
-        arity: 1,
-        args: &["String"],
-        returns: &["Boolean"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn string_ends_with_generated_registration_spec(
@@ -686,16 +641,7 @@ pub(crate) const fn string_ends_with_generated_lejit_expectation_spec(
 
 pub(crate) const fn string_ends_with_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "String.prototype.endsWith",
-        receiver: "String",
-        property: "endsWith",
-        arity: 1,
-        args: &["String"],
-        returns: &["Boolean"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn string_index_of_generated_registration_spec(
@@ -783,16 +729,7 @@ pub(crate) const fn string_index_of_generated_lejit_expectation_spec(
 
 pub(crate) const fn string_index_of_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "String.prototype.indexOf",
-        receiver: "String",
-        property: "indexOf",
-        arity: 1,
-        args: &["String"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn string_last_index_of_generated_registration_spec(
@@ -1631,16 +1568,7 @@ pub(crate) const fn string_code_point_at_generated_lejit_expectation_spec(
 
 pub(crate) const fn string_code_point_at_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "String.prototype.codePointAt",
-        receiver: "String",
-        property: "codePointAt",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number", "Undefined"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_uint8_generated_registration_spec(
@@ -1735,16 +1663,7 @@ pub(crate) const fn buffer_read_uint8_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_uint8_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readUInt8",
-        receiver: "Buffer",
-        property: "readUInt8",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_int8_generated_registration_spec(
@@ -1833,16 +1752,7 @@ pub(crate) const fn buffer_read_int8_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_int8_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readInt8",
-        receiver: "Buffer",
-        property: "readInt8",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_uint8_generated_registration_spec(
@@ -1943,16 +1853,7 @@ pub(crate) const fn buffer_write_uint8_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_uint8_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeUInt8",
-        receiver: "Buffer",
-        property: "writeUInt8",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: false,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_int8_generated_registration_spec(
@@ -2047,16 +1948,7 @@ pub(crate) const fn buffer_write_int8_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_int8_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeInt8",
-        receiver: "Buffer",
-        property: "writeInt8",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: false,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_uint16_le_generated_registration_spec(
@@ -2151,16 +2043,7 @@ pub(crate) const fn buffer_read_uint16_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_uint16_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readUInt16LE",
-        receiver: "Buffer",
-        property: "readUInt16LE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_uint16_be_generated_registration_spec(
@@ -2255,16 +2138,7 @@ pub(crate) const fn buffer_read_uint16_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_uint16_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readUInt16BE",
-        receiver: "Buffer",
-        property: "readUInt16BE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_int16_le_generated_registration_spec(
@@ -2353,16 +2227,7 @@ pub(crate) const fn buffer_read_int16_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_int16_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readInt16LE",
-        receiver: "Buffer",
-        property: "readInt16LE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_int16_be_generated_registration_spec(
@@ -2451,16 +2316,7 @@ pub(crate) const fn buffer_read_int16_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_int16_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readInt16BE",
-        receiver: "Buffer",
-        property: "readInt16BE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_uint16_le_generated_registration_spec(
@@ -2561,16 +2417,7 @@ pub(crate) const fn buffer_write_uint16_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_uint16_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeUInt16LE",
-        receiver: "Buffer",
-        property: "writeUInt16LE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: false,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_uint16_be_generated_registration_spec(
@@ -2671,16 +2518,7 @@ pub(crate) const fn buffer_write_uint16_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_uint16_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeUInt16BE",
-        receiver: "Buffer",
-        property: "writeUInt16BE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: false,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_int16_le_generated_registration_spec(
@@ -2775,16 +2613,7 @@ pub(crate) const fn buffer_write_int16_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_int16_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeInt16LE",
-        receiver: "Buffer",
-        property: "writeInt16LE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: false,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_int16_be_generated_registration_spec(
@@ -2879,16 +2708,7 @@ pub(crate) const fn buffer_write_int16_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_int16_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeInt16BE",
-        receiver: "Buffer",
-        property: "writeInt16BE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: false,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_uint32_le_generated_registration_spec(
@@ -2983,16 +2803,7 @@ pub(crate) const fn buffer_read_uint32_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_uint32_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readUInt32LE",
-        receiver: "Buffer",
-        property: "readUInt32LE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_uint32_be_generated_registration_spec(
@@ -3087,16 +2898,7 @@ pub(crate) const fn buffer_read_uint32_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_uint32_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readUInt32BE",
-        receiver: "Buffer",
-        property: "readUInt32BE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_int32_le_generated_registration_spec(
@@ -3185,16 +2987,7 @@ pub(crate) const fn buffer_read_int32_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_int32_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readInt32LE",
-        receiver: "Buffer",
-        property: "readInt32LE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_int32_be_generated_registration_spec(
@@ -3289,16 +3082,7 @@ pub(crate) const fn buffer_read_int32_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_int32_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readInt32BE",
-        receiver: "Buffer",
-        property: "readInt32BE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_uint32_le_generated_registration_spec(
@@ -3399,16 +3183,7 @@ pub(crate) const fn buffer_write_uint32_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_uint32_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeUInt32LE",
-        receiver: "Buffer",
-        property: "writeUInt32LE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_uint32_be_generated_registration_spec(
@@ -3509,16 +3284,7 @@ pub(crate) const fn buffer_write_uint32_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_uint32_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeUInt32BE",
-        receiver: "Buffer",
-        property: "writeUInt32BE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_int32_le_generated_registration_spec(
@@ -3613,16 +3379,7 @@ pub(crate) const fn buffer_write_int32_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_int32_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeInt32LE",
-        receiver: "Buffer",
-        property: "writeInt32LE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_int32_be_generated_registration_spec(
@@ -3717,16 +3474,7 @@ pub(crate) const fn buffer_write_int32_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_int32_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeInt32BE",
-        receiver: "Buffer",
-        property: "writeInt32BE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_float_le_generated_registration_spec(
@@ -3815,16 +3563,7 @@ pub(crate) const fn buffer_read_float_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_float_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readFloatLE",
-        receiver: "Buffer",
-        property: "readFloatLE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_float_be_generated_registration_spec(
@@ -3913,16 +3652,7 @@ pub(crate) const fn buffer_read_float_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_float_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readFloatBE",
-        receiver: "Buffer",
-        property: "readFloatBE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_double_le_generated_registration_spec(
@@ -4011,16 +3741,7 @@ pub(crate) const fn buffer_read_double_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_double_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readDoubleLE",
-        receiver: "Buffer",
-        property: "readDoubleLE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_double_be_generated_registration_spec(
@@ -4109,16 +3830,7 @@ pub(crate) const fn buffer_read_double_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_double_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readDoubleBE",
-        receiver: "Buffer",
-        property: "readDoubleBE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_float_le_generated_registration_spec(
@@ -4213,16 +3925,7 @@ pub(crate) const fn buffer_write_float_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_float_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeFloatLE",
-        receiver: "Buffer",
-        property: "writeFloatLE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_float_be_generated_registration_spec(
@@ -4317,16 +4020,7 @@ pub(crate) const fn buffer_write_float_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_float_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeFloatBE",
-        receiver: "Buffer",
-        property: "writeFloatBE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_double_le_generated_registration_spec(
@@ -4421,16 +4115,7 @@ pub(crate) const fn buffer_write_double_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_double_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeDoubleLE",
-        receiver: "Buffer",
-        property: "writeDoubleLE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_double_be_generated_registration_spec(
@@ -4525,16 +4210,7 @@ pub(crate) const fn buffer_write_double_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_double_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeDoubleBE",
-        receiver: "Buffer",
-        property: "writeDoubleBE",
-        arity: 2,
-        args: &["Number", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_int_be_generated_registration_spec(
@@ -5215,16 +4891,7 @@ pub(crate) const fn buffer_read_big_uint64_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_big_uint64_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readBigUInt64LE",
-        receiver: "Buffer",
-        property: "readBigUInt64LE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["BigInt"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_big_uint64_be_generated_registration_spec(
@@ -5313,16 +4980,7 @@ pub(crate) const fn buffer_read_big_uint64_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_big_uint64_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readBigUInt64BE",
-        receiver: "Buffer",
-        property: "readBigUInt64BE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["BigInt"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_big_int64_le_generated_registration_spec(
@@ -5411,16 +5069,7 @@ pub(crate) const fn buffer_read_big_int64_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_big_int64_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readBigInt64LE",
-        receiver: "Buffer",
-        property: "readBigInt64LE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["BigInt"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_read_big_int64_be_generated_registration_spec(
@@ -5509,16 +5158,7 @@ pub(crate) const fn buffer_read_big_int64_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_read_big_int64_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.readBigInt64BE",
-        receiver: "Buffer",
-        property: "readBigInt64BE",
-        arity: 1,
-        args: &["Number"],
-        returns: &["BigInt"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_big_uint64_le_generated_registration_spec(
@@ -5613,16 +5253,7 @@ pub(crate) const fn buffer_write_big_uint64_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_big_uint64_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeBigUInt64LE",
-        receiver: "Buffer",
-        property: "writeBigUInt64LE",
-        arity: 2,
-        args: &["BigInt", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_big_uint64_be_generated_registration_spec(
@@ -5717,16 +5348,7 @@ pub(crate) const fn buffer_write_big_uint64_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_big_uint64_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeBigUInt64BE",
-        receiver: "Buffer",
-        property: "writeBigUInt64BE",
-        arity: 2,
-        args: &["BigInt", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_big_int64_le_generated_registration_spec(
@@ -5821,16 +5443,7 @@ pub(crate) const fn buffer_write_big_int64_le_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_big_int64_le_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeBigInt64LE",
-        receiver: "Buffer",
-        property: "writeBigInt64LE",
-        arity: 2,
-        args: &["BigInt", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_write_big_int64_be_generated_registration_spec(
@@ -5925,16 +5538,7 @@ pub(crate) const fn buffer_write_big_int64_be_generated_lejit_expectation_spec(
 
 pub(crate) const fn buffer_write_big_int64_be_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
-    Some(GeneratedCruftScriptStdlibSignatureSpec {
-        api: "Buffer.prototype.writeBigInt64BE",
-        receiver: "Buffer",
-        property: "writeBigInt64BE",
-        arity: 2,
-        args: &["BigInt", "Number"],
-        returns: &["Number"],
-        nullish_receiver_rejects: true,
-        boundary_safe: true,
-    })
+    None
 }
 
 pub(crate) const fn buffer_to_string_generated_registration_spec(
@@ -11818,6 +11422,546 @@ pub(crate) const fn typed_array_to_sorted_generated_cruftscript_stdlib_signature
     None
 }
 
+pub(crate) const fn array_buffer_constructor_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "ArrayBuffer",
+        display_name: "ArrayBuffer",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: true,
+        function_prototype: true,
+    }
+}
+
+pub(crate) const fn array_buffer_constructor_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::ArrayBuffer,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::ArrayBuffer],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::ToIntegerOrInfinity,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "arraybuffer-constructor-length-options",
+        encoding_policy: "none",
+        range_window: "byte-length",
+        receiver_semantics: "arraybuffer-construct-only",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:plain-call",
+            "RangeError:invalid-byte-length",
+            "RangeError:max-byte-length",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn array_buffer_constructor_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn array_buffer_constructor_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = array_buffer_constructor_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn array_buffer_constructor_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_constructor_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_constructor_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_byte_length_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "byteLength",
+        display_name: "get byteLength",
+        length: 0,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn array_buffer_accessor_byte_length_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::ArrayBuffer,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "zero-arg-accessor",
+        encoding_policy: "none",
+        range_window: "byte-length",
+        receiver_semantics: "arraybuffer-lifecycle-accessor",
+        callback_policy: "none",
+        error_codes: &["TypeError:invalid-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn array_buffer_accessor_byte_length_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn array_buffer_accessor_byte_length_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = array_buffer_accessor_byte_length_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn array_buffer_accessor_byte_length_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_byte_length_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_byte_length_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_max_byte_length_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "maxByteLength",
+        display_name: "get maxByteLength",
+        length: 0,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn array_buffer_accessor_max_byte_length_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::ArrayBuffer,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "zero-arg-accessor",
+        encoding_policy: "none",
+        range_window: "byte-length",
+        receiver_semantics: "arraybuffer-lifecycle-accessor",
+        callback_policy: "none",
+        error_codes: &["TypeError:invalid-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn array_buffer_accessor_max_byte_length_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn array_buffer_accessor_max_byte_length_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = array_buffer_accessor_max_byte_length_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn array_buffer_accessor_max_byte_length_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_max_byte_length_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_max_byte_length_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_detached_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "detached",
+        display_name: "get detached",
+        length: 0,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn array_buffer_accessor_detached_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::ArrayBuffer,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "zero-arg-accessor",
+        encoding_policy: "none",
+        range_window: "detach-state",
+        receiver_semantics: "arraybuffer-lifecycle-accessor",
+        callback_policy: "none",
+        error_codes: &["TypeError:invalid-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn array_buffer_accessor_detached_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn array_buffer_accessor_detached_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = array_buffer_accessor_detached_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn array_buffer_accessor_detached_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_detached_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_detached_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_resizable_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "resizable",
+        display_name: "get resizable",
+        length: 0,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn array_buffer_accessor_resizable_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::ArrayBuffer,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "zero-arg-accessor",
+        encoding_policy: "none",
+        range_window: "resizable-state",
+        receiver_semantics: "arraybuffer-lifecycle-accessor",
+        callback_policy: "none",
+        error_codes: &["TypeError:invalid-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn array_buffer_accessor_resizable_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn array_buffer_accessor_resizable_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = array_buffer_accessor_resizable_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn array_buffer_accessor_resizable_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_resizable_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn array_buffer_accessor_resizable_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_constructor_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "SharedArrayBuffer",
+        display_name: "SharedArrayBuffer",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: true,
+        function_prototype: true,
+    }
+}
+
+pub(crate) const fn shared_array_buffer_constructor_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::SharedArrayBuffer,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::SharedArrayBuffer],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::ToIntegerOrInfinity,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "sharedarraybuffer-constructor-length-options",
+        encoding_policy: "none",
+        range_window: "byte-length",
+        receiver_semantics: "sharedarraybuffer-construct-only",
+        callback_policy: "none",
+        error_codes: &["TypeError:plain-call", "RangeError:invalid-byte-length"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn shared_array_buffer_constructor_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn shared_array_buffer_constructor_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = shared_array_buffer_constructor_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn shared_array_buffer_constructor_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_constructor_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_constructor_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_accessor_byte_length_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "byteLength",
+        display_name: "get byteLength",
+        length: 0,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn shared_array_buffer_accessor_byte_length_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::SharedArrayBuffer,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "zero-arg-accessor",
+        encoding_policy: "none",
+        range_window: "byte-length",
+        receiver_semantics: "sharedarraybuffer-lifecycle-accessor",
+        callback_policy: "none",
+        error_codes: &["TypeError:invalid-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn shared_array_buffer_accessor_byte_length_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn shared_array_buffer_accessor_byte_length_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = shared_array_buffer_accessor_byte_length_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn shared_array_buffer_accessor_byte_length_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_accessor_byte_length_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_accessor_byte_length_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_slice_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "slice",
+        display_name: "slice",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn shared_array_buffer_slice_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::SharedArrayBuffer,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Number,
+            crate::native_api_manifest::NativeApiDomain::Number,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::SharedArrayBuffer],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::ToIntegerOrInfinity,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "sharedarraybuffer-start-end-copy",
+        encoding_policy: "none",
+        range_window: "byte-index",
+        receiver_semantics: "sharedarraybuffer-brand",
+        callback_policy: "none",
+        error_codes: &["TypeError:invalid-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn shared_array_buffer_slice_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn shared_array_buffer_slice_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = shared_array_buffer_slice_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn shared_array_buffer_slice_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_slice_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn shared_array_buffer_slice_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
 pub(crate) const fn array_buffer_static_is_view_generated_registration_spec(
 ) -> crate::native_api_manifest::GeneratedRegistrationSpec {
     crate::native_api_manifest::GeneratedRegistrationSpec {
@@ -12166,6 +12310,6218 @@ pub(crate) const fn array_buffer_transfer_to_fixed_length_generated_lejit_expect
 }
 
 pub(crate) const fn array_buffer_transfer_to_fixed_length_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_abs_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "abs",
+        display_name: "abs",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_abs_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_abs_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_abs_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_abs_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_abs_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_abs_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_abs_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_floor_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "floor",
+        display_name: "floor",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_floor_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_floor_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_floor_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_floor_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_floor_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_floor_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_floor_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_ceil_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "ceil",
+        display_name: "ceil",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_ceil_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_ceil_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_ceil_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_ceil_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_ceil_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_ceil_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_ceil_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_trunc_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "trunc",
+        display_name: "trunc",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_trunc_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_trunc_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_trunc_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_trunc_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_trunc_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_trunc_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_trunc_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_round_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "round",
+        display_name: "round",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_round_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_round_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_round_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_round_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_round_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_round_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_round_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sign_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "sign",
+        display_name: "sign",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_sign_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_sign_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_sign_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_sign_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_sign_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sign_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sign_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sqrt_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "sqrt",
+        display_name: "sqrt",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_sqrt_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_sqrt_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_sqrt_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_sqrt_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_sqrt_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sqrt_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sqrt_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_max_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "max",
+        display_name: "max",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_max_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Number,
+            crate::native_api_manifest::NativeApiDomain::Number,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "variadic-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_max_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_max_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = math_static_max_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn math_static_max_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_max_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_max_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_min_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "min",
+        display_name: "min",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_min_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Number,
+            crate::native_api_manifest::NativeApiDomain::Number,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "variadic-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_min_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_min_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = math_static_min_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn math_static_min_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_min_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_min_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_pow_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "pow",
+        display_name: "pow",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_pow_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Number,
+            crate::native_api_manifest::NativeApiDomain::Number,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-binary-number",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_pow_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_pow_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = math_static_pow_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn math_static_pow_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_pow_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_pow_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_imul_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "imul",
+        display_name: "imul",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_imul_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Number,
+            crate::native_api_manifest::NativeApiDomain::Number,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-binary-int32-projection",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_imul_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_imul_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = math_static_imul_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn math_static_imul_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_imul_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_imul_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_clz32_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "clz32",
+        display_name: "clz32",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_clz32_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-uint32-projection",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_clz32_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_clz32_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_clz32_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_clz32_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_clz32_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_clz32_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_fround_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "fround",
+        display_name: "fround",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_fround_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-float32-projection",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_fround_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_fround_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_fround_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_fround_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_fround_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_fround_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_f16round_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "f16round",
+        display_name: "f16round",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_f16round_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-float16-projection",
+        encoding_policy: "ieee-float16",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_f16round_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_f16round_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_f16round_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_f16round_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_f16round_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_f16round_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cbrt_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "cbrt",
+        display_name: "cbrt",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_cbrt_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_cbrt_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_cbrt_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_cbrt_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_cbrt_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cbrt_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cbrt_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_exp_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "exp",
+        display_name: "exp",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_exp_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_exp_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_exp_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_exp_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_exp_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_exp_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_exp_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_log10_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "log10",
+        display_name: "log10",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_log10_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_log10_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_log10_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_log10_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_log10_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_log10_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_log10_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sin_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "sin",
+        display_name: "sin",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_sin_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_sin_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_sin_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_sin_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_sin_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sin_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_sin_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cos_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "cos",
+        display_name: "cos",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_cos_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_cos_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_cos_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_cos_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_cos_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cos_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cos_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_atan2_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "atan2",
+        display_name: "atan2",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_atan2_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Number,
+            crate::native_api_manifest::NativeApiDomain::Number,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-binary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_atan2_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_atan2_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = math_static_atan2_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn math_static_atan2_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_atan2_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_atan2_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_hypot_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "hypot",
+        display_name: "hypot",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_hypot_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Number,
+            crate::native_api_manifest::NativeApiDomain::Number,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "variadic-scaled-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_hypot_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_hypot_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = math_static_hypot_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn math_static_hypot_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_hypot_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_hypot_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cosh_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "cosh",
+        display_name: "cosh",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_cosh_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_cosh_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_cosh_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_cosh_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_cosh_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cosh_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_cosh_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_tanh_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "tanh",
+        display_name: "tanh",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_tanh_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_tanh_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_tanh_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_tanh_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_tanh_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_tanh_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_tanh_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_asinh_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "asinh",
+        display_name: "asinh",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_asinh_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "fixed-unary-libm-exact",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-number", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_asinh_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_asinh_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = math_static_asinh_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn math_static_asinh_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_asinh_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_asinh_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_static_random_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "random",
+        display_name: "random",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn math_static_random_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Math,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::EntropyRead,
+        argument_shape: "zero-arg-ignored-extra",
+        encoding_policy: "none",
+        range_window: "[0,1)",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn math_static_random_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn math_static_random_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = math_static_random_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn math_static_random_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn math_static_random_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn math_static_random_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn math_data_e_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "E",
+        display_name: "E",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::String,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::Number,
+        number_bits: "4005bf0a8b145769",
+        string_value: "",
+    }
+}
+
+pub(crate) const fn math_data_ln10_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "LN10",
+        display_name: "LN10",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::String,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::Number,
+        number_bits: "40026bb1bbb55516",
+        string_value: "",
+    }
+}
+
+pub(crate) const fn math_data_ln2_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "LN2",
+        display_name: "LN2",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::String,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::Number,
+        number_bits: "3fe62e42fefa39ef",
+        string_value: "",
+    }
+}
+
+pub(crate) const fn math_data_log10_e_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "LOG10E",
+        display_name: "LOG10E",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::String,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::Number,
+        number_bits: "3fdbcb7b1526e50e",
+        string_value: "",
+    }
+}
+
+pub(crate) const fn math_data_log2_e_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "LOG2E",
+        display_name: "LOG2E",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::String,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::Number,
+        number_bits: "3ff71547652b82fe",
+        string_value: "",
+    }
+}
+
+pub(crate) const fn math_data_pi_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "PI",
+        display_name: "PI",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::String,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::Number,
+        number_bits: "400921fb54442d18",
+        string_value: "",
+    }
+}
+
+pub(crate) const fn math_data_sqrt1_2_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "SQRT1_2",
+        display_name: "SQRT1_2",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::String,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::Number,
+        number_bits: "3fe6a09e667f3bcd",
+        string_value: "",
+    }
+}
+
+pub(crate) const fn math_data_sqrt2_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "SQRT2",
+        display_name: "SQRT2",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::String,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::Number,
+        number_bits: "3ff6a09e667f3bcd",
+        string_value: "",
+    }
+}
+
+pub(crate) const fn math_data_symbol_to_string_tag_generated_data_property_spec(
+) -> crate::native_api_manifest::GeneratedDataPropertySpec {
+    crate::native_api_manifest::GeneratedDataPropertySpec {
+        property: "Symbol.toStringTag",
+        display_name: "Symbol.toStringTag",
+        property_key_kind: crate::native_api_manifest::NativeApiPropertyKeyKind::WellKnownSymbol,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+        value_domain: crate::native_api_manifest::NativeApiDataValueDomain::String,
+        number_bits: "",
+        string_value: "Math",
+    }
+}
+
+pub(crate) const fn number_static_is_finite_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "isFinite",
+        display_name: "isFinite",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_static_is_finite_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-static-predicate",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_static_is_finite_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_static_is_finite_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_static_is_finite_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_static_is_finite_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_finite_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_finite_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_integer_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "isInteger",
+        display_name: "isInteger",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_static_is_integer_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-static-predicate",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_static_is_integer_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_static_is_integer_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_static_is_integer_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_static_is_integer_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_integer_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_integer_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_na_n_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "isNaN",
+        display_name: "isNaN",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_static_is_na_n_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-static-predicate",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_static_is_na_n_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_static_is_na_n_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_static_is_na_n_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_static_is_na_n_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_na_n_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_na_n_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_safe_integer_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "isSafeInteger",
+        display_name: "isSafeInteger",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_static_is_safe_integer_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-static-predicate",
+        encoding_policy: "none",
+        range_window: "safe-integer",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_static_is_safe_integer_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_static_is_safe_integer_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_static_is_safe_integer_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_static_is_safe_integer_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_safe_integer_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_static_is_safe_integer_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_static_parse_float_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "parseFloat",
+        display_name: "parseFloat",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_static_parse_float_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::String],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-static-parse-float",
+        encoding_policy: "numeric-string",
+        range_window: "none",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-string"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_static_parse_float_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_static_parse_float_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_static_parse_float_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_static_parse_float_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_static_parse_float_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_static_parse_float_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_static_parse_int_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "parseInt",
+        display_name: "parseInt",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_static_parse_int_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::String,
+            crate::native_api_manifest::NativeApiDomain::Number,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-static-parse-int",
+        encoding_policy: "numeric-string-radix",
+        range_window: "radix-2-to-36",
+        receiver_semantics: "static-namespace",
+        callback_policy: "none",
+        error_codes: &["TypeError:symbol-to-string", "TypeError:bigint-to-number"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_static_parse_int_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_static_parse_int_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = number_static_parse_int_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn number_static_parse_int_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_static_parse_int_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_static_parse_int_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_to_string_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "toString",
+        display_name: "toString",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_to_string_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::String],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::ToIntegerOrInfinity,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-prototype-radix",
+        encoding_policy: "numeric-radix-string",
+        range_window: "radix-2-to-36",
+        receiver_semantics: "number-primitive-or-boxed",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:number-receiver",
+            "TypeError:bigint-to-number",
+            "RangeError:radix",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_to_string_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_to_string_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_to_string_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_to_string_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_to_string_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_to_string_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_to_fixed_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "toFixed",
+        display_name: "toFixed",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_to_fixed_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::String],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::ToIntegerOrInfinity,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-prototype-fraction-digits",
+        encoding_policy: "decimal-fixed",
+        range_window: "digits-0-to-100",
+        receiver_semantics: "number-primitive-or-boxed",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:number-receiver",
+            "TypeError:bigint-to-number",
+            "RangeError:fractionDigits",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_to_fixed_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_to_fixed_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_to_fixed_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_to_fixed_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_to_fixed_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_to_fixed_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_to_exponential_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "toExponential",
+        display_name: "toExponential",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_to_exponential_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::String],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::ToIntegerOrInfinity,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-prototype-fraction-digits",
+        encoding_policy: "decimal-exponential",
+        range_window: "digits-0-to-100",
+        receiver_semantics: "number-primitive-or-boxed",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:number-receiver",
+            "TypeError:bigint-to-number",
+            "RangeError:fractionDigits",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_to_exponential_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_to_exponential_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_to_exponential_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_to_exponential_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_to_exponential_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_to_exponential_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_to_precision_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "toPrecision",
+        display_name: "toPrecision",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_to_precision_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Number],
+        returns: &[crate::native_api_manifest::NativeApiDomain::String],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::ToIntegerOrInfinity,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-prototype-precision",
+        encoding_policy: "decimal-precision",
+        range_window: "precision-1-to-100",
+        receiver_semantics: "number-primitive-or-boxed",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:number-receiver",
+            "TypeError:bigint-to-number",
+            "RangeError:precision",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_to_precision_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_to_precision_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = number_to_precision_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn number_to_precision_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_to_precision_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_to_precision_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn number_value_of_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "valueOf",
+        display_name: "valueOf",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn number_value_of_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Number,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "number-prototype-value",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "number-primitive-or-boxed",
+        callback_policy: "none",
+        error_codes: &["TypeError:number-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn number_value_of_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn number_value_of_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = number_value_of_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn number_value_of_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn number_value_of_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn number_value_of_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_keys_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "keys",
+        display_name: "keys",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_keys_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Array],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-own-enumerable-string-keys",
+        encoding_policy: "property-key-order",
+        range_window: "none",
+        receiver_semantics: "to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_keys_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_keys_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_keys_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_keys_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_keys_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_keys_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_values_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "values",
+        display_name: "values",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_values_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Array],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-own-enumerable-values",
+        encoding_policy: "property-key-order",
+        range_window: "none",
+        receiver_semantics: "to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_values_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_values_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_values_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_values_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_values_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_values_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_entries_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "entries",
+        display_name: "entries",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_entries_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Array],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-own-enumerable-entries",
+        encoding_policy: "property-key-order",
+        range_window: "none",
+        receiver_semantics: "to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_entries_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_entries_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_entries_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_entries_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_entries_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_entries_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_has_own_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "hasOwn",
+        display_name: "hasOwn",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_has_own_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Object,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-has-own-property-key",
+        encoding_policy: "property-key",
+        range_window: "none",
+        receiver_semantics: "to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object", "TypeError:symbol-to-string"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_has_own_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_has_own_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = object_static_has_own_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn object_static_has_own_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_has_own_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_has_own_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_descriptor_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getOwnPropertyDescriptor",
+        display_name: "getOwnPropertyDescriptor",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_get_own_property_descriptor_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Object,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[
+            crate::native_api_manifest::NativeApiDomain::Object,
+            crate::native_api_manifest::NativeApiDomain::Undefined,
+        ],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-own-property-descriptor",
+        encoding_policy: "property-key",
+        range_window: "none",
+        receiver_semantics: "to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object", "TypeError:symbol-to-string"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_get_own_property_descriptor_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_get_own_property_descriptor_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = object_static_get_own_property_descriptor_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn object_static_get_own_property_descriptor_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_descriptor_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_descriptor_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_descriptors_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getOwnPropertyDescriptors",
+        display_name: "getOwnPropertyDescriptors",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_get_own_property_descriptors_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-own-property-descriptors",
+        encoding_policy: "property-key-order",
+        range_window: "none",
+        receiver_semantics: "to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_get_own_property_descriptors_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_get_own_property_descriptors_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_get_own_property_descriptors_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_get_own_property_descriptors_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_descriptors_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_descriptors_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_names_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getOwnPropertyNames",
+        display_name: "getOwnPropertyNames",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_get_own_property_names_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Array],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-own-string-keys",
+        encoding_policy: "property-key-order",
+        range_window: "none",
+        receiver_semantics: "to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_get_own_property_names_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_get_own_property_names_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_get_own_property_names_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_get_own_property_names_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_names_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_names_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_symbols_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getOwnPropertySymbols",
+        display_name: "getOwnPropertySymbols",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_get_own_property_symbols_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Array],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-own-symbol-keys",
+        encoding_policy: "symbol-key-order",
+        range_window: "none",
+        receiver_semantics: "to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_get_own_property_symbols_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_get_own_property_symbols_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_get_own_property_symbols_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_get_own_property_symbols_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_symbols_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_get_own_property_symbols_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_assign_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "assign",
+        display_name: "assign",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_assign_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Object,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesObjectShape,
+        argument_shape: "object-assign-target-sources",
+        encoding_policy: "property-key-order",
+        range_window: "none",
+        receiver_semantics: "target-to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_assign_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_assign_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = object_static_assign_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn object_static_assign_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_assign_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_assign_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_define_property_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "defineProperty",
+        display_name: "defineProperty",
+        length: 3,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_define_property_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 3,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Object,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Object,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesObjectShape,
+        argument_shape: "object-define-property-descriptor",
+        encoding_policy: "property-key",
+        range_window: "none",
+        receiver_semantics: "target-to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:nullish-to-object",
+            "TypeError:invalid-property-descriptor",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_define_property_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_define_property_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 3] {
+    let spec = object_static_define_property_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 3);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(2).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn object_static_define_property_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_define_property_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_define_property_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_define_properties_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "defineProperties",
+        display_name: "defineProperties",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_define_properties_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Object,
+            crate::native_api_manifest::NativeApiDomain::Object,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesObjectShape,
+        argument_shape: "object-define-properties-descriptor-map",
+        encoding_policy: "property-key-order",
+        range_window: "none",
+        receiver_semantics: "target-to-object-nullish-reject",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:nullish-to-object",
+            "TypeError:invalid-property-descriptor",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_define_properties_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_define_properties_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = object_static_define_properties_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn object_static_define_properties_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_define_properties_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_define_properties_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_create_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "create",
+        display_name: "create",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_create_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Object,
+            crate::native_api_manifest::NativeApiDomain::Object,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-create-prototype-properties",
+        encoding_policy: "prototype-descriptor-map",
+        range_window: "none",
+        receiver_semantics: "prototype-object-or-null",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:prototype-not-object-or-null",
+            "TypeError:invalid-property-descriptor",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_create_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_create_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = object_static_create_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn object_static_create_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_create_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_create_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_freeze_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "freeze",
+        display_name: "freeze",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_freeze_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesObjectShape,
+        argument_shape: "object-freeze",
+        encoding_policy: "extensibility-descriptor-flags",
+        range_window: "none",
+        receiver_semantics: "object-or-primitive-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_freeze_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_freeze_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_freeze_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_freeze_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_freeze_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_freeze_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_seal_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "seal",
+        display_name: "seal",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_seal_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesObjectShape,
+        argument_shape: "object-seal",
+        encoding_policy: "extensibility-descriptor-flags",
+        range_window: "none",
+        receiver_semantics: "object-or-primitive-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_seal_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_seal_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_seal_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_seal_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_seal_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_seal_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_prevent_extensions_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "preventExtensions",
+        display_name: "preventExtensions",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_prevent_extensions_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesObjectShape,
+        argument_shape: "object-prevent-extensions",
+        encoding_policy: "extensibility-flag",
+        range_window: "none",
+        receiver_semantics: "object-or-primitive-nullish-reject",
+        callback_policy: "none",
+        error_codes: &["TypeError:nullish-to-object"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_prevent_extensions_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_prevent_extensions_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_prevent_extensions_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_prevent_extensions_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_prevent_extensions_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_prevent_extensions_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_frozen_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "isFrozen",
+        display_name: "isFrozen",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_is_frozen_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-is-frozen",
+        encoding_policy: "extensibility-descriptor-flags",
+        range_window: "none",
+        receiver_semantics: "object-or-primitive",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_is_frozen_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_is_frozen_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_is_frozen_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_is_frozen_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_frozen_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_frozen_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_sealed_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "isSealed",
+        display_name: "isSealed",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_is_sealed_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-is-sealed",
+        encoding_policy: "extensibility-descriptor-flags",
+        range_window: "none",
+        receiver_semantics: "object-or-primitive",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_is_sealed_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_is_sealed_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_is_sealed_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_is_sealed_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_sealed_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_sealed_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_extensible_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "isExtensible",
+        display_name: "isExtensible",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn object_static_is_extensible_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Object,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Object],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Boolean],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "object-is-extensible",
+        encoding_policy: "extensibility-flag",
+        range_window: "none",
+        receiver_semantics: "object-or-primitive",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn object_static_is_extensible_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn object_static_is_extensible_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = object_static_is_extensible_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn object_static_is_extensible_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_extensible_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn object_static_is_extensible_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_resolve_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "resolve",
+        display_name: "resolve",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_static_resolve_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-resolve-value-or-thenable",
+        encoding_policy: "promise-assimilation",
+        range_window: "none",
+        receiver_semantics: "promise-constructor-static",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_static_resolve_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_static_resolve_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = promise_static_resolve_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn promise_static_resolve_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_resolve_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_resolve_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_reject_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "reject",
+        display_name: "reject",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_static_reject_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-reject-reason",
+        encoding_policy: "promise-reaction-job",
+        range_window: "none",
+        receiver_semantics: "promise-constructor-static",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_static_reject_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_static_reject_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = promise_static_reject_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn promise_static_reject_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_reject_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_reject_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_all_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "all",
+        display_name: "all",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_static_all_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-combinator-iterable-all",
+        encoding_policy: "iterator-promise-reactions",
+        range_window: "none",
+        receiver_semantics: "promise-constructor-static",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-iterable"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_static_all_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_static_all_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = promise_static_all_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn promise_static_all_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_all_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_all_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_all_settled_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "allSettled",
+        display_name: "allSettled",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_static_all_settled_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-combinator-iterable-all-settled",
+        encoding_policy: "iterator-promise-reactions",
+        range_window: "none",
+        receiver_semantics: "promise-constructor-static",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-iterable"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_static_all_settled_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_static_all_settled_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = promise_static_all_settled_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn promise_static_all_settled_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_all_settled_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_all_settled_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_any_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "any",
+        display_name: "any",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_static_any_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-combinator-iterable-any",
+        encoding_policy: "iterator-promise-reactions-aggregate-error",
+        range_window: "none",
+        receiver_semantics: "promise-constructor-static",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-iterable", "AggregateError:all-rejected"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_static_any_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_static_any_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = promise_static_any_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn promise_static_any_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_any_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_any_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_race_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "race",
+        display_name: "race",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_static_race_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-combinator-iterable-race",
+        encoding_policy: "iterator-promise-reactions",
+        range_window: "none",
+        receiver_semantics: "promise-constructor-static",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-iterable"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_static_race_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_static_race_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = promise_static_race_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn promise_static_race_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_race_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_race_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_with_resolvers_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "withResolvers",
+        display_name: "withResolvers",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_static_with_resolvers_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Object],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "promise-with-resolvers-capability",
+        encoding_policy: "promise-capability-record",
+        range_window: "none",
+        receiver_semantics: "promise-constructor-static",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_static_with_resolvers_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_static_with_resolvers_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = promise_static_with_resolvers_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn promise_static_with_resolvers_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_with_resolvers_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_static_with_resolvers_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_then_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "then",
+        display_name: "then",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_then_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-prototype-reaction-handlers",
+        encoding_policy: "promise-reaction-job",
+        range_window: "none",
+        receiver_semantics: "promise-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-promise-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_then_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_then_generated_validation_args(args: &[crate::Value]) -> [crate::Value; 2] {
+    let spec = promise_then_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn promise_then_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_then_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_then_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_catch_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "catch",
+        display_name: "catch",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_catch_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-prototype-catch-handler",
+        encoding_policy: "promise-reaction-job",
+        range_window: "none",
+        receiver_semantics: "promise-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-promise-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_catch_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_catch_generated_validation_args(args: &[crate::Value]) -> [crate::Value; 1] {
+    let spec = promise_catch_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn promise_catch_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_catch_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_catch_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn promise_finally_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "finally",
+        display_name: "finally",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn promise_finally_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Promise,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Promise],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::QueuesMicrotask,
+        argument_shape: "promise-prototype-finally-handler",
+        encoding_policy: "promise-reaction-job",
+        range_window: "none",
+        receiver_semantics: "promise-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-promise-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn promise_finally_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn promise_finally_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = promise_finally_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn promise_finally_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn promise_finally_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn promise_finally_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_constructor_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "Date",
+        display_name: "Date",
+        length: 7,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: true,
+        function_prototype: true,
+    }
+}
+
+pub(crate) const fn date_constructor_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 7,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Date],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-constructor-variadic-timevalue",
+        encoding_policy: "date-timeclip",
+        range_window: "timeclip",
+        receiver_semantics: "date-constructor",
+        callback_policy: "none",
+        error_codes: &["RangeError:invalid-time-value"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_constructor_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_constructor_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 7] {
+    let spec = date_constructor_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 7);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(2).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(3).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(4).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(5).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(6).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn date_constructor_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_constructor_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_constructor_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_static_now_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "now",
+        display_name: "now",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_static_now_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::ReadsWallClock,
+        argument_shape: "date-now-wall-clock",
+        encoding_policy: "none",
+        range_window: "epoch-milliseconds",
+        receiver_semantics: "date-static",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_static_now_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_static_now_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_static_now_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_static_now_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_static_now_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_static_now_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_static_parse_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "parse",
+        display_name: "parse",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_static_parse_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-parse-string-coercion",
+        encoding_policy: "selected-iso-parser-policy",
+        range_window: "timeclip",
+        receiver_semantics: "date-static",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_static_parse_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_static_parse_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = date_static_parse_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn date_static_parse_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_static_parse_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_static_parse_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_static_utc_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "UTC",
+        display_name: "UTC",
+        length: 7,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_static_utc_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 7,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-variadic-fields",
+        encoding_policy: "date-timeclip",
+        range_window: "timeclip",
+        receiver_semantics: "date-static",
+        callback_policy: "none",
+        error_codes: &[],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_static_utc_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_static_utc_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 7] {
+    let spec = date_static_utc_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 7);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(2).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(3).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(4).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(5).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(6).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn date_static_utc_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_static_utc_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_static_utc_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_time_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getTime",
+        display_name: "getTime",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_time_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-timevalue-read",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_time_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_time_generated_validation_args(args: &[crate::Value]) -> [crate::Value; 0] {
+    let spec = date_get_time_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_time_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_time_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_time_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_value_of_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "valueOf",
+        display_name: "valueOf",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_value_of_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-timevalue-read",
+        encoding_policy: "none",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_value_of_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_value_of_generated_validation_args(args: &[crate::Value]) -> [crate::Value; 0] {
+    let spec = date_value_of_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_value_of_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_value_of_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_value_of_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_to_isostring_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "toISOString",
+        display_name: "toISOString",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_to_isostring_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::String],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::RangeError,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-iso-string",
+        encoding_policy: "utc-iso-string",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &[
+            "TypeError:not-date-receiver",
+            "RangeError:invalid-time-value",
+        ],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_to_isostring_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_to_isostring_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_to_isostring_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_to_isostring_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_to_isostring_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_to_isostring_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_to_json_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "toJSON",
+        display_name: "toJSON",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_to_json_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[
+            crate::native_api_manifest::NativeApiDomain::String,
+            crate::native_api_manifest::NativeApiDomain::Null,
+        ],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-json-key-ignored-selected",
+        encoding_policy: "iso-or-null",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_to_json_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_to_json_generated_validation_args(args: &[crate::Value]) -> [crate::Value; 1] {
+    let spec = date_to_json_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn date_to_json_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_to_json_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_to_json_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_to_utcstring_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "toUTCString",
+        display_name: "toUTCString",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_to_utcstring_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::String],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-string",
+        encoding_policy: "utc-rfc-string",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_to_utcstring_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_to_utcstring_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_to_utcstring_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_to_utcstring_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_to_utcstring_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_to_utcstring_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcfull_year_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getUTCFullYear",
+        display_name: "getUTCFullYear",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_utcfull_year_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-field-read",
+        encoding_policy: "utc-calendar-field",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_utcfull_year_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_utcfull_year_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_get_utcfull_year_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_utcfull_year_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcfull_year_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcfull_year_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcmonth_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getUTCMonth",
+        display_name: "getUTCMonth",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_utcmonth_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-field-read",
+        encoding_policy: "utc-calendar-field",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_utcmonth_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_utcmonth_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_get_utcmonth_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_utcmonth_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcmonth_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcmonth_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcdate_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getUTCDate",
+        display_name: "getUTCDate",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_utcdate_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-field-read",
+        encoding_policy: "utc-calendar-field",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_utcdate_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_utcdate_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_get_utcdate_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_utcdate_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcdate_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcdate_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcday_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getUTCDay",
+        display_name: "getUTCDay",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_utcday_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-field-read",
+        encoding_policy: "utc-calendar-field",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_utcday_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_utcday_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_get_utcday_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_utcday_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcday_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcday_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utchours_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getUTCHours",
+        display_name: "getUTCHours",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_utchours_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-field-read",
+        encoding_policy: "utc-calendar-field",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_utchours_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_utchours_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_get_utchours_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_utchours_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utchours_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utchours_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcminutes_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getUTCMinutes",
+        display_name: "getUTCMinutes",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_utcminutes_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-field-read",
+        encoding_policy: "utc-calendar-field",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_utcminutes_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_utcminutes_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_get_utcminutes_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_utcminutes_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcminutes_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcminutes_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcseconds_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getUTCSeconds",
+        display_name: "getUTCSeconds",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_utcseconds_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-field-read",
+        encoding_policy: "utc-calendar-field",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_utcseconds_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_utcseconds_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_get_utcseconds_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_utcseconds_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcseconds_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcseconds_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcmilliseconds_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "getUTCMilliseconds",
+        display_name: "getUTCMilliseconds",
+        length: 0,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_get_utcmilliseconds_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 0,
+        args: &[],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: false,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::None,
+        effect: crate::native_api_manifest::NativeApiEffect::Pure,
+        argument_shape: "date-utc-field-read",
+        encoding_policy: "utc-calendar-field",
+        range_window: "none",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_get_utcmilliseconds_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_get_utcmilliseconds_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 0] {
+    let spec = date_get_utcmilliseconds_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 0);
+    []
+}
+
+pub(crate) const fn date_get_utcmilliseconds_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcmilliseconds_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_get_utcmilliseconds_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_set_time_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "setTime",
+        display_name: "setTime",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_set_time_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesDateTimeValue,
+        argument_shape: "date-set-timevalue",
+        encoding_policy: "date-timeclip",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_set_time_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_set_time_generated_validation_args(args: &[crate::Value]) -> [crate::Value; 1] {
+    let spec = date_set_time_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn date_set_time_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_set_time_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_set_time_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcfull_year_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "setUTCFullYear",
+        display_name: "setUTCFullYear",
+        length: 3,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_set_utcfull_year_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 3,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesDateTimeValue,
+        argument_shape: "date-utc-field-set",
+        encoding_policy: "utc-calendar-recompose",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_set_utcfull_year_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_set_utcfull_year_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 3] {
+    let spec = date_set_utcfull_year_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 3);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(2).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn date_set_utcfull_year_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcfull_year_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcfull_year_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcmonth_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "setUTCMonth",
+        display_name: "setUTCMonth",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_set_utcmonth_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesDateTimeValue,
+        argument_shape: "date-utc-field-set",
+        encoding_policy: "utc-calendar-recompose",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_set_utcmonth_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_set_utcmonth_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = date_set_utcmonth_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn date_set_utcmonth_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcmonth_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcmonth_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcdate_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "setUTCDate",
+        display_name: "setUTCDate",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_set_utcdate_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesDateTimeValue,
+        argument_shape: "date-utc-field-set",
+        encoding_policy: "utc-calendar-recompose",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_set_utcdate_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_set_utcdate_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = date_set_utcdate_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn date_set_utcdate_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcdate_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcdate_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utchours_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "setUTCHours",
+        display_name: "setUTCHours",
+        length: 4,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_set_utchours_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 4,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesDateTimeValue,
+        argument_shape: "date-utc-field-set",
+        encoding_policy: "utc-calendar-recompose",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_set_utchours_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_set_utchours_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 4] {
+    let spec = date_set_utchours_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 4);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(2).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(3).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn date_set_utchours_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utchours_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utchours_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcminutes_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "setUTCMinutes",
+        display_name: "setUTCMinutes",
+        length: 3,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_set_utcminutes_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 3,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesDateTimeValue,
+        argument_shape: "date-utc-field-set",
+        encoding_policy: "utc-calendar-recompose",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_set_utcminutes_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_set_utcminutes_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 3] {
+    let spec = date_set_utcminutes_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 3);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(2).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn date_set_utcminutes_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcminutes_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcminutes_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcseconds_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "setUTCSeconds",
+        display_name: "setUTCSeconds",
+        length: 2,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_set_utcseconds_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 2,
+        args: &[
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+            crate::native_api_manifest::NativeApiDomain::Unknown,
+        ],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesDateTimeValue,
+        argument_shape: "date-utc-field-set",
+        encoding_policy: "utc-calendar-recompose",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_set_utcseconds_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_set_utcseconds_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 2] {
+    let spec = date_set_utcseconds_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 2);
+    [
+        args.get(0).cloned().unwrap_or(crate::Value::Undefined),
+        args.get(1).cloned().unwrap_or(crate::Value::Undefined),
+    ]
+}
+
+pub(crate) const fn date_set_utcseconds_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcseconds_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcseconds_generated_cruftscript_stdlib_signature_spec(
+) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcmilliseconds_generated_registration_spec(
+) -> crate::native_api_manifest::GeneratedRegistrationSpec {
+    crate::native_api_manifest::GeneratedRegistrationSpec {
+        property: "setUTCMilliseconds",
+        display_name: "setUTCMilliseconds",
+        length: 1,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        constructor: false,
+        function_prototype: false,
+    }
+}
+
+pub(crate) const fn date_set_utcmilliseconds_generated_validation_spec(
+) -> crate::native_api_manifest::GeneratedValidationSpec {
+    crate::native_api_manifest::GeneratedValidationSpec {
+        receiver: crate::native_api_manifest::NativeApiReceiver::Date,
+        arity: 1,
+        args: &[crate::native_api_manifest::NativeApiDomain::Unknown],
+        returns: &[crate::native_api_manifest::NativeApiDomain::Number],
+        missing_arg_defaults_to_undefined: true,
+        index_coercion: crate::native_api_manifest::NativeApiIndexCoercion::None,
+        negative_or_infinite_result:
+            crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        out_of_range_result: crate::native_api_manifest::NativeApiExceptionalResult::NumberNaN,
+        effect: crate::native_api_manifest::NativeApiEffect::MutatesDateTimeValue,
+        argument_shape: "date-utc-field-set",
+        encoding_policy: "utc-calendar-recompose",
+        range_window: "timeclip",
+        receiver_semantics: "date-instance",
+        callback_policy: "none",
+        error_codes: &["TypeError:not-date-receiver"],
+        byte_width: 0,
+        signed: false,
+        endian: crate::native_api_manifest::NativeApiEndian::None,
+    }
+}
+
+pub(crate) const fn date_set_utcmilliseconds_generated_ihi_spec(
+) -> Option<crate::native_api_manifest::GeneratedIhiSpec> {
+    None
+}
+
+pub(crate) fn date_set_utcmilliseconds_generated_validation_args(
+    args: &[crate::Value],
+) -> [crate::Value; 1] {
+    let spec = date_set_utcmilliseconds_generated_validation_spec();
+    debug_assert_eq!(spec.arity, 1);
+    [args.get(0).cloned().unwrap_or(crate::Value::Undefined)]
+}
+
+pub(crate) const fn date_set_utcmilliseconds_generated_jit_ic_spec(
+) -> Option<crate::native_api_manifest::GeneratedJitIcSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcmilliseconds_generated_lejit_expectation_spec(
+) -> Option<crate::native_api_manifest::GeneratedLejitExpectationSpec> {
+    None
+}
+
+pub(crate) const fn date_set_utcmilliseconds_generated_cruftscript_stdlib_signature_spec(
 ) -> Option<GeneratedCruftScriptStdlibSignatureSpec> {
     None
 }

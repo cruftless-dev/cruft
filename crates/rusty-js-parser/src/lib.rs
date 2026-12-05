@@ -15,6 +15,47 @@ pub use token::{NumberKind, Punct, Span, TemplatePart, Token, TokenKind};
 
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 
+pub const PARSE_DEADLINE_EXCEEDED: &str = "parser deadline exceeded";
+
+thread_local! {
+    static PARSE_DEADLINES: std::cell::RefCell<Vec<std::time::Instant>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub struct ParseDeadlineGuard {
+    armed: bool,
+}
+
+impl ParseDeadlineGuard {
+    pub fn new(deadline: Option<std::time::Instant>) -> Self {
+        if let Some(deadline) = deadline {
+            PARSE_DEADLINES.with(|deadlines| deadlines.borrow_mut().push(deadline));
+            Self { armed: true }
+        } else {
+            Self { armed: false }
+        }
+    }
+}
+
+impl Drop for ParseDeadlineGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            PARSE_DEADLINES.with(|deadlines| {
+                deadlines.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+pub fn parse_deadline_exceeded() -> bool {
+    PARSE_DEADLINES.with(|deadlines| {
+        deadlines
+            .borrow()
+            .iter()
+            .any(|deadline| *deadline <= std::time::Instant::now())
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectEvalStaticForm {
     NewTarget,
@@ -61,7 +102,13 @@ pub fn direct_eval_static_form(
     validate_source_admission(src, DEFAULT_MAX_SOURCE_BYTES)?;
     let mut p = Parser::new_with_strict_and_goal(src, force_strict, ParseGoal::Script)?;
     let module = p.parse_module()?;
-    Ok(module_items_direct_eval_static_form(&module.body))
+    Ok(direct_eval_static_form_for_module(&module))
+}
+
+pub fn direct_eval_static_form_for_module(
+    module: &rusty_js_ast::Module,
+) -> Option<DirectEvalStaticForm> {
+    module_items_direct_eval_static_form(&module.body)
 }
 
 fn validate_source_admission(src: &str, max_bytes: usize) -> Result<(), ParseError> {
@@ -231,6 +278,7 @@ fn module_items_direct_eval_static_form(
                 ..
             } => super_class
                 .as_deref()
+                .as_deref()
                 .and_then(expr_form)
                 .or_else(|| class_members_form(members)),
 
@@ -272,7 +320,7 @@ fn module_items_direct_eval_static_form(
                 members,
                 ..
             } => super_class
-                .as_ref()
+                .as_deref()
                 .and_then(expr_form)
                 .or_else(|| class_members_form(members)),
             Stmt::If {
@@ -291,7 +339,7 @@ fn module_items_direct_eval_static_form(
                 ..
             } => init
                 .as_ref()
-                .and_then(|init| match init {
+                .and_then(|init| match init.as_ref() {
                     ForInit::Expression(e) => expr_form(e),
                     ForInit::Variable(vs) => vs
                         .declarators
@@ -299,8 +347,8 @@ fn module_items_direct_eval_static_form(
                         .filter_map(|d| d.init.as_ref())
                         .find_map(expr_form),
                 })
-                .or_else(|| test.as_ref().and_then(expr_form))
-                .or_else(|| update.as_ref().and_then(expr_form))
+                .or_else(|| test.as_deref().and_then(expr_form))
+                .or_else(|| update.as_deref().and_then(expr_form))
                 .or_else(|| stmt_form(body)),
             Stmt::ForIn { right, body, .. } | Stmt::ForOf { right, body, .. } => {
                 expr_form(right).or_else(|| stmt_form(body))
@@ -370,6 +418,52 @@ fn module_items_direct_eval_static_form(
 #[cfg(test)]
 mod tests {
     use super::{parse_module_force_strict, parse_script, DEFAULT_MAX_SOURCE_BYTES};
+    use rusty_js_ast::{Expr, MemberProperty, ModuleItem, Stmt};
+
+    #[test]
+    fn repeated_identifier_expressions_share_the_parse_atom() {
+        let module = parse_script("shared; shared; distinct;")
+            .expect("identifier expression script should parse");
+        let names: Vec<_> = module
+            .body
+            .iter()
+            .map(|item| match item {
+                ModuleItem::Statement(Stmt::Expression {
+                    expr: Expr::Identifier { name, .. },
+                    ..
+                }) => name,
+                other => panic!("expected identifier expression, got {other:?}"),
+            })
+            .collect();
+        assert!(names[0].ptr_eq(names[1]));
+        assert!(!names[0].ptr_eq(names[2]));
+        assert_eq!(names[0].as_str(), "shared");
+        assert_eq!(names[2].as_str(), "distinct");
+    }
+
+    #[test]
+    fn repeated_static_member_properties_share_the_parse_atom() {
+        let module = parse_script("root.shared; root.shared; root.distinct;")
+            .expect("static member expression script should parse");
+        let names: Vec<_> = module
+            .body
+            .iter()
+            .map(|item| match item {
+                ModuleItem::Statement(Stmt::Expression {
+                    expr: Expr::Member { property, .. },
+                    ..
+                }) => match property.as_ref() {
+                    MemberProperty::Identifier { name, .. } => name,
+                    other => panic!("expected identifier property, got {other:?}"),
+                },
+                other => panic!("expected member expression, got {other:?}"),
+            })
+            .collect();
+        assert!(names[0].ptr_eq(names[1]));
+        assert!(!names[0].ptr_eq(names[2]));
+        assert_eq!(names[0].as_str(), "shared");
+        assert_eq!(names[2].as_str(), "distinct");
+    }
 
     #[test]
     fn sloppy_yield_identifier_keeps_following_slash_as_division() {

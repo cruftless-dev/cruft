@@ -4,7 +4,7 @@ name = "rusty-js-tar"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Hand-derived tar reader/writer for npm package tarballs."
+description = "Pin-Art hand-derived tar reader/writer substrate for npm package tarballs."
 
 [lib]
 name = "rusty_js_tar"

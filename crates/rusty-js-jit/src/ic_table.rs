@@ -34,6 +34,7 @@ pub enum ReceiverKind {
     Number,
     #[allow(dead_code)]
     Buffer,
+    RegExp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +71,15 @@ pub enum HostNativeResultKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostNativeObjectKind {
+    Array,
+    Blob,
     Buffer,
+    Error,
+    EventEmitter,
+    Map,
     PathParseResult,
+    PassThrough,
+    Uint8Array,
     UrlSearchParams,
 }
 
@@ -95,10 +103,18 @@ pub struct HostNativeConstructorCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostGlobalObjectKind {
     Array,
+    ArrayBuffer,
+    Blob,
     Buffer,
+    Console,
     Date,
+    Error,
+    Json,
+    Map,
     Math,
+    Number,
     Path,
+    Uint8Array,
     UrlSearchParamsCtor,
 }
 
@@ -113,6 +129,13 @@ pub static HOST_NATIVE_METHOD_CANDIDATES: &[HostNativeMethodCandidate] = &[
     HostNativeMethodCandidate {
         receiver: "Buffer",
         key: "alloc",
+        arity: 1,
+        result: HostNativeResultKind::Object,
+        object_kind: Some(HostNativeObjectKind::Buffer),
+    },
+    HostNativeMethodCandidate {
+        receiver: "Buffer",
+        key: "allocUnsafe",
         arity: 1,
         result: HostNativeResultKind::Object,
         object_kind: Some(HostNativeObjectKind::Buffer),
@@ -143,6 +166,27 @@ pub static HOST_NATIVE_METHOD_CANDIDATES: &[HostNativeMethodCandidate] = &[
         key: "byteLength",
         arity: 1,
         result: HostNativeResultKind::Number,
+        object_kind: None,
+    },
+    HostNativeMethodCandidate {
+        receiver: "ArrayBuffer",
+        key: "isView",
+        arity: 1,
+        result: HostNativeResultKind::Boolean,
+        object_kind: None,
+    },
+    HostNativeMethodCandidate {
+        receiver: "JSON",
+        key: "stringify",
+        arity: 1,
+        result: HostNativeResultKind::String,
+        object_kind: None,
+    },
+    HostNativeMethodCandidate {
+        receiver: "Buffer",
+        key: "isBuffer",
+        arity: 1,
+        result: HostNativeResultKind::Boolean,
         object_kind: None,
     },
     HostNativeMethodCandidate {
@@ -258,22 +302,92 @@ pub static HOST_NATIVE_METHOD_CANDIDATES: &[HostNativeMethodCandidate] = &[
         object_kind: None,
     },
     HostNativeMethodCandidate {
-        receiver: "Date",
-        key: "now",
-        arity: 0,
-        result: HostNativeResultKind::Number,
-        object_kind: None,
-    },
-    HostNativeMethodCandidate {
         receiver: "Math",
         key: "imul",
         arity: 2,
         result: HostNativeResultKind::Number,
         object_kind: None,
     },
+    HostNativeMethodCandidate {
+        receiver: "Math",
+        key: "sqrt",
+        arity: 1,
+        result: HostNativeResultKind::Number,
+        object_kind: None,
+    },
+    HostNativeMethodCandidate {
+        receiver: "Math",
+        key: "floor",
+        arity: 1,
+        result: HostNativeResultKind::Number,
+        object_kind: None,
+    },
+    HostNativeMethodCandidate {
+        receiver: "Number",
+        key: "isNaN",
+        arity: 1,
+        result: HostNativeResultKind::Boolean,
+        object_kind: None,
+    },
+    HostNativeMethodCandidate {
+        receiver: "map",
+        key: "get",
+        arity: 1,
+        result: HostNativeResultKind::Number,
+        object_kind: None,
+    },
+    HostNativeMethodCandidate {
+        receiver: "map",
+        key: "set",
+        arity: 2,
+        result: HostNativeResultKind::Boolean,
+        object_kind: None,
+    },
 ];
 
 pub static HOST_NATIVE_CONSTRUCTOR_CANDIDATES: &[HostNativeConstructorCandidate] = &[
+    HostNativeConstructorCandidate {
+        name: "Blob",
+        arity: 1,
+        result: HostNativeResultKind::Object,
+        object_kind: HostNativeObjectKind::Blob,
+    },
+    HostNativeConstructorCandidate {
+        name: "Error",
+        arity: 1,
+        result: HostNativeResultKind::Object,
+        object_kind: HostNativeObjectKind::Error,
+    },
+    HostNativeConstructorCandidate {
+        name: "EventEmitter",
+        arity: 0,
+        result: HostNativeResultKind::Object,
+        object_kind: HostNativeObjectKind::EventEmitter,
+    },
+    HostNativeConstructorCandidate {
+        name: "Map",
+        arity: 0,
+        result: HostNativeResultKind::Object,
+        object_kind: HostNativeObjectKind::Map,
+    },
+    HostNativeConstructorCandidate {
+        name: "Buffer",
+        arity: 1,
+        result: HostNativeResultKind::Object,
+        object_kind: HostNativeObjectKind::Buffer,
+    },
+    HostNativeConstructorCandidate {
+        name: "Buffer",
+        arity: 3,
+        result: HostNativeResultKind::Object,
+        object_kind: HostNativeObjectKind::Buffer,
+    },
+    HostNativeConstructorCandidate {
+        name: "Uint8Array",
+        arity: 3,
+        result: HostNativeResultKind::Object,
+        object_kind: HostNativeObjectKind::Uint8Array,
+    },
     HostNativeConstructorCandidate {
         name: "__nodeApiProbeURLSearchParams",
         arity: 1,
@@ -286,15 +400,29 @@ pub static HOST_NATIVE_CONSTRUCTOR_CANDIDATES: &[HostNativeConstructorCandidate]
         result: HostNativeResultKind::Object,
         object_kind: HostNativeObjectKind::UrlSearchParams,
     },
+    HostNativeConstructorCandidate {
+        name: "PassThrough",
+        arity: 0,
+        result: HostNativeResultKind::Object,
+        object_kind: HostNativeObjectKind::PassThrough,
+    },
 ];
 
 pub fn lookup_host_global_object(name: &str) -> Option<HostGlobalObjectKind> {
     match name {
         "Array" => Some(HostGlobalObjectKind::Array),
+        "ArrayBuffer" => Some(HostGlobalObjectKind::ArrayBuffer),
+        "Blob" => Some(HostGlobalObjectKind::Blob),
         "Buffer" => Some(HostGlobalObjectKind::Buffer),
+        "console" => Some(HostGlobalObjectKind::Console),
         "Date" => Some(HostGlobalObjectKind::Date),
+        "Error" => Some(HostGlobalObjectKind::Error),
+        "JSON" => Some(HostGlobalObjectKind::Json),
+        "Map" => Some(HostGlobalObjectKind::Map),
         "Math" => Some(HostGlobalObjectKind::Math),
+        "Number" => Some(HostGlobalObjectKind::Number),
         "__nodeApiProbePath" => Some(HostGlobalObjectKind::Path),
+        "Uint8Array" => Some(HostGlobalObjectKind::Uint8Array),
         "URLSearchParams" => Some(HostGlobalObjectKind::UrlSearchParamsCtor),
         _ => None,
     }
@@ -303,11 +431,38 @@ pub fn lookup_host_global_object(name: &str) -> Option<HostGlobalObjectKind> {
 pub fn host_global_object_candidate_name(kind: HostGlobalObjectKind) -> &'static str {
     match kind {
         HostGlobalObjectKind::Array => "Array",
+        HostGlobalObjectKind::ArrayBuffer => "ArrayBuffer",
+        HostGlobalObjectKind::Blob => "Blob",
         HostGlobalObjectKind::Buffer => "Buffer",
+        HostGlobalObjectKind::Console => "console",
         HostGlobalObjectKind::Date => "Date",
+        HostGlobalObjectKind::Error => "Error",
+        HostGlobalObjectKind::Json => "JSON",
+        HostGlobalObjectKind::Map => "Map",
         HostGlobalObjectKind::Math => "Math",
+        HostGlobalObjectKind::Number => "Number",
         HostGlobalObjectKind::Path => "Path",
+        HostGlobalObjectKind::Uint8Array => "Uint8Array",
         HostGlobalObjectKind::UrlSearchParamsCtor => "URLSearchParams",
+    }
+}
+
+pub fn host_global_object_candidate_tag(kind: HostGlobalObjectKind) -> i64 {
+    match kind {
+        HostGlobalObjectKind::Array => 1,
+        HostGlobalObjectKind::ArrayBuffer => 2,
+        HostGlobalObjectKind::Blob => 3,
+        HostGlobalObjectKind::Buffer => 4,
+        HostGlobalObjectKind::Console => 12,
+        HostGlobalObjectKind::Date => 5,
+        HostGlobalObjectKind::Error => 11,
+        HostGlobalObjectKind::Math => 6,
+        HostGlobalObjectKind::Path => 7,
+        HostGlobalObjectKind::Uint8Array => 8,
+        HostGlobalObjectKind::UrlSearchParamsCtor => 9,
+        HostGlobalObjectKind::Json => 10,
+        HostGlobalObjectKind::Map => 13,
+        HostGlobalObjectKind::Number => 14,
     }
 }
 
@@ -325,6 +480,15 @@ pub fn lookup_host_native_constructor_candidate(
     name: &str,
     arity: u8,
 ) -> Option<&'static HostNativeConstructorCandidate> {
+    let name = if name == "FastBuffer" || name.contains(".FastBuffer>") {
+        "Buffer"
+    } else if name.contains(".EventEmitter>") {
+        "EventEmitter"
+    } else if name.contains(".PassThrough>") {
+        "PassThrough"
+    } else {
+        name
+    };
     HOST_NATIVE_CONSTRUCTOR_CANDIDATES
         .iter()
         .find(|candidate| candidate.name == name && candidate.arity == arity)
@@ -362,6 +526,17 @@ pub extern "C" fn ic_string_len(recv_bits: i64) -> f64 {
     const VD_HI16_STRING: u64 = 0xFFF2_0000_0000_0000;
     const VD_PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
     let bits = recv_bits as u64;
+    if std::env::var("CRUFT_LEJIT_STRING_LEN_IC_BITS_TRACE")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "[string-len-ic-bits] recv_bits=0x{bits:016x} hi16=0x{:04x} is_string={} payload=0x{:012x}",
+            bits >> 48,
+            (bits & VD_HI16_MASK) == VD_HI16_STRING,
+            bits & VD_PAYLOAD_MASK
+        );
+    }
     if (bits & VD_HI16_MASK) == VD_HI16_STRING {
 
         return crate::deopt::call_string_len((bits & VD_PAYLOAD_MASK) as i64);
@@ -413,10 +588,18 @@ fn lower_ic_string_char_code_at(
     let recv_f64 = stack
         .pop()
         .ok_or("ic_string_char_code_at: stack underflow (receiver)")?;
-    let recv_bits = builder.ins().bitcast(I64, MemFlags::new(), recv_f64);
+    let recv_bits = if builder.func.dfg.value_type(recv_f64) == I64 {
+        recv_f64
+    } else {
+        builder.ins().bitcast(I64, MemFlags::new(), recv_f64)
+    };
     let payload_mask = builder.ins().iconst(I64, 0x0000_FFFF_FFFF_FFFF_u64 as i64);
     let payload = builder.ins().band(recv_bits, payload_mask);
-    let arg_i64 = builder.ins().fcvt_to_sint_sat(I64, arg_f64);
+    let arg_i64 = if builder.func.dfg.value_type(arg_f64) == I64 {
+        arg_f64
+    } else {
+        builder.ins().fcvt_to_sint_sat(I64, arg_f64)
+    };
     let call_inst = builder.ins().call(extern_ref, &[payload, arg_i64]);
     let result = builder.inst_results(call_inst)[0];
     stack.push(result);
@@ -497,6 +680,46 @@ fn lower_ic_string_index_of(
     let call_inst = builder
         .ins()
         .call(extern_ref, &[recv_payload, needle_payload, from_i64]);
+    let result = builder.inst_results(call_inst)[0];
+    stack.push(result);
+    Ok(())
+}
+
+pub extern "C" fn ic_string_repeat(receiver_bits: i64, count: f64) -> f64 {
+    crate::deopt::call_string_repeat(f64::from_bits(receiver_bits as u64), count)
+}
+
+fn ic_string_repeat_sig(sig: &mut Signature) {
+    sig.params.push(AbiParam::new(I64));
+    sig.params.push(AbiParam::new(F64));
+    sig.returns.push(AbiParam::new(F64));
+}
+
+fn lower_ic_string_repeat(
+    builder: &mut FunctionBuilder,
+    stack: &mut Vec<ClValue>,
+    extern_ref: FuncRef,
+) -> Result<(), String> {
+    let count = stack
+        .pop()
+        .ok_or("ic_string_repeat: stack underflow (count)")?;
+    let _sentinel = stack
+        .pop()
+        .ok_or("ic_string_repeat: stack underflow (sentinel)")?;
+    let receiver = stack
+        .pop()
+        .ok_or("ic_string_repeat: stack underflow (receiver)")?;
+    let receiver_bits = if builder.func.dfg.value_type(receiver) == I64 {
+        receiver
+    } else {
+        builder.ins().bitcast(I64, MemFlags::new(), receiver)
+    };
+    let count_f64 = if builder.func.dfg.value_type(count) == F64 {
+        count
+    } else {
+        builder.ins().fcvt_from_sint(F64, count)
+    };
+    let call_inst = builder.ins().call(extern_ref, &[receiver_bits, count_f64]);
     let result = builder.inst_results(call_inst)[0];
     stack.push(result);
     Ok(())
@@ -635,6 +858,15 @@ pub static IC_TABLE: &[IcEntry] = &[
         lower: lower_ic_string_index_of,
     },
     IcEntry {
+        key: "repeat",
+        kind: IcEntryKind::MethodCall { arity: 1 },
+        receiver: ReceiverKind::String,
+        extern_name: "ic_string_repeat",
+        extern_ptr: ic_string_repeat as *const u8,
+        extern_sig: ic_string_repeat_sig,
+        lower: lower_ic_string_repeat,
+    },
+    IcEntry {
         key: "push",
         kind: IcEntryKind::MethodCall { arity: 1 },
         receiver: ReceiverKind::Array,
@@ -665,11 +897,20 @@ pub static IC_TABLE: &[IcEntry] = &[
     IcEntry {
         key: "exec",
         kind: IcEntryKind::MethodCall { arity: 1 },
-        receiver: ReceiverKind::Array,
+        receiver: ReceiverKind::RegExp,
         extern_name: "ic_regexp_exec",
         extern_ptr: ic_regexp_exec as *const u8,
         extern_sig: ic_regexp_exec_sig,
         lower: lower_ic_regexp_exec_reject,
+    },
+    IcEntry {
+        key: "test",
+        kind: IcEntryKind::MethodCall { arity: 1 },
+        receiver: ReceiverKind::RegExp,
+        extern_name: "ic_regexp_test",
+        extern_ptr: ic_regexp_test as *const u8,
+        extern_sig: ic_regexp_test_sig,
+        lower: lower_ic_regexp_test,
     },
 
     IcEntry {
@@ -781,6 +1022,10 @@ pub extern "C" fn ic_regexp_exec(receiver_id: i64, arg: f64) -> i64 {
     crate::deopt::call_regexp_exec_ic(receiver_id, arg)
 }
 
+pub extern "C" fn ic_regexp_test(receiver_id: i64, arg: f64) -> f64 {
+    crate::deopt::call_regexp_test_ic(receiver_id, arg)
+}
+
 pub extern "C" fn ic_regexp_exec_global_object_or_null(receiver_id: i64, arg: f64) -> i64 {
     crate::deopt::call_regexp_exec_global_object_or_null_ic(receiver_id, arg)
 }
@@ -791,12 +1036,48 @@ fn ic_regexp_exec_sig(sig: &mut Signature) {
     sig.returns.push(AbiParam::new(I64));
 }
 
+fn ic_regexp_test_sig(sig: &mut Signature) {
+    sig.params.push(AbiParam::new(I64));
+    sig.params.push(AbiParam::new(F64));
+    sig.returns.push(AbiParam::new(F64));
+}
+
 fn lower_ic_regexp_exec_reject(
     _builder: &mut FunctionBuilder,
     _stack: &mut Vec<ClValue>,
     _extern_ref: FuncRef,
 ) -> Result<(), String> {
     Err("ic_regexp_exec: object-returning entry requires the mixed-domain exec arm".to_string())
+}
+
+fn lower_ic_regexp_test(
+    builder: &mut FunctionBuilder,
+    stack: &mut Vec<ClValue>,
+    extern_ref: FuncRef,
+) -> Result<(), String> {
+    let arg = stack.pop().ok_or("ic_regexp_test: stack underflow (arg)")?;
+    let _sentinel = stack
+        .pop()
+        .ok_or("ic_regexp_test: stack underflow (sentinel)")?;
+    let receiver = stack
+        .pop()
+        .ok_or("ic_regexp_test: stack underflow (receiver)")?;
+    let receiver_bits = if builder.func.dfg.value_type(receiver) == I64 {
+        receiver
+    } else {
+        builder.ins().bitcast(I64, MemFlags::new(), receiver)
+    };
+    let payload_mask = builder.ins().iconst(I64, 0x0000_FFFF_FFFF_FFFF_u64 as i64);
+    let receiver_payload = builder.ins().band(receiver_bits, payload_mask);
+    let arg_f64 = if builder.func.dfg.value_type(arg) == F64 {
+        arg
+    } else {
+        builder.ins().fcvt_from_sint(F64, arg)
+    };
+    let call_inst = builder.ins().call(extern_ref, &[receiver_payload, arg_f64]);
+    let result = builder.inst_results(call_inst)[0];
+    stack.push(result);
+    Ok(())
 }
 
 pub extern "C" fn ic_buffer_write_u32be(_receiver_id: i64, _value: f64, _offset: f64) -> f64 {

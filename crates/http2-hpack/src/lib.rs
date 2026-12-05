@@ -41,15 +41,26 @@ pub fn decode_integer(buf: &[u8], n: u8) -> Option<(u64, usize)> {
 }
 
 pub fn encode_string(s: &[u8]) -> Vec<u8> {
+    let coded = huffman::encode(s);
+    if coded.len() < s.len() {
+        let mut out = encode_integer(coded.len() as u64, 7, 0x80);
+        out.extend_from_slice(&coded);
+        return out;
+    }
     let mut out = encode_integer(s.len() as u64, 7, 0x00);
     out.extend_from_slice(s);
     out
 }
 
+pub const MAX_ENCODED_STRING_LEN: usize = 65_536;
+
 pub fn decode_string(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
     let huffman = buf.first()? & 0x80 != 0;
     let (len, n) = decode_integer(buf, 7)?;
     let len = len as usize;
+    if len > MAX_ENCODED_STRING_LEN {
+        return None;
+    }
     let end = n + len;
     if buf.len() < end {
         return None;
@@ -527,6 +538,15 @@ pub fn decode_header_block_limited(
     table: &mut DynamicTable,
     limits: DecodeLimits,
 ) -> Result<Vec<(String, String)>, DecodeError> {
+    decode_header_block_sensitive(block, table, limits).map(|(headers, _)| headers)
+}
+
+pub fn decode_header_block_sensitive(
+    block: &[u8],
+    table: &mut DynamicTable,
+    limits: DecodeLimits,
+) -> Result<(Vec<(String, String)>, Vec<String>), DecodeError> {
+    let mut sensitive: Vec<String> = Vec::new();
     let mut out = Vec::new();
     let mut decoded_size = 0usize;
     let mut p = block;
@@ -558,11 +578,14 @@ pub fn decode_header_block_limited(
 
             let (name, value, used) = decode_literal(p, 4, table).ok_or(DecodeError::Malformed)?;
             decoded_size = checked_header_list_size(decoded_size, &name, &value, limits)?;
+            if b0 & 0x10 != 0 && !sensitive.contains(&name) {
+                sensitive.push(name.clone());
+            }
             out.push((name, value));
             p = &p[used..];
         }
     }
-    Ok(out)
+    Ok((out, sensitive))
 }
 
 fn checked_header_list_size(
@@ -603,8 +626,34 @@ fn decode_literal(
 }
 
 pub fn encode_header_block(headers: &[(String, String)]) -> Vec<u8> {
+    encode_header_block_sensitive(headers, &[])
+}
+
+pub fn never_indexed(name: &str, value: &str, sensitive: &[String]) -> bool {
+    (name.eq_ignore_ascii_case("cookie") && value.len() < 20)
+        || sensitive
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
+pub fn encode_header_block_sensitive(
+    headers: &[(String, String)],
+    sensitive: &[String],
+) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, value) in headers {
+        if never_indexed(name, value, sensitive) {
+
+            match STATIC_TABLE.iter().position(|(n, _)| *n == name.as_str()) {
+                Some(i) => out.extend_from_slice(&encode_integer((i + 1) as u64, 4, 0x10)),
+                None => {
+                    out.extend_from_slice(&encode_integer(0, 4, 0x10));
+                    out.extend_from_slice(&encode_string(name.as_bytes()));
+                }
+            }
+            out.extend_from_slice(&encode_string(value.as_bytes()));
+            continue;
+        }
 
         if let Some(i) = STATIC_TABLE
             .iter()
@@ -648,8 +697,21 @@ mod tests {
     #[test]
     fn string_round_trips() {
         let (s, n) = decode_string(&encode_string(b"custom-key")).unwrap();
+
+        let long = vec![0u8; MAX_ENCODED_STRING_LEN + 1];
+        assert!(decode_string(&encode_string(&long)).is_none());
+        let at_bound = vec![0u8; MAX_ENCODED_STRING_LEN];
+        assert!(decode_string(&encode_string(&at_bound)).is_some());
+
+        let text = vec![b'A'; 1000];
+        let lit = encode_string(&text);
+        assert_eq!(lit[0] & 0x80, 0x80);
+        assert!(lit.len() < text.len());
+        assert_eq!(decode_string(&lit).unwrap().0, text);
         assert_eq!(s, b"custom-key");
-        assert_eq!(n, 1 + 10);
+
+        assert_eq!(n, encode_string(b"custom-key").len());
+        assert!(n < 1 + 10);
     }
 
     #[test]

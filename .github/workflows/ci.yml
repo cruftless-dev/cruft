@@ -16,29 +16,89 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release -p cruft
       - name: Smoke
         run: |
-          out=$(./target/release/cruft -e 'console.log(6 * 7)')
+          out=$(./target/release/cruft -e 'console.log(6 * 7)' | tr -d '\r')
           test "$out" = "42"
       # cargo test -p cruft is not gated yet: the suite has known failures
       # tracked in the dev repo. Flip this on once it is green.
       - name: Test (informational)
         run: cargo test --release -p cruft || true
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: cruft-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            target/release/cruft
+            target/release/cruft.exe
+          if-no-files-found: error
+          retention-days: 14
 
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: rustfmt
       - name: Format check
         run: cargo fmt --check -p cruft || true
+
+  mlkem-arm64-classification:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Functional KEM probes
+        run: |
+          for test in \
+            mlkem::tests::kem_768_keygen_matches_acvp_fips203_vector_26 \
+            mlkem::tests::kem_768_encaps_matches_acvp_fips203_vector_26 \
+            mlkem::tests::kem_768_decaps_matches_acvp_fips203_vector_86 \
+            mlkem::tests::kem_768_round_trip_and_implicit_rejection \
+            x25519_tests::rfc7748_section_5_2_vector_1 \
+            mlkem::tests::x25519_mlkem768_hybrid_encoding_preserves_rfc10024_order
+          do
+            cargo test --release -p rusty-web-crypto --lib "$test"
+          done
+      - name: Capture ARM64 timing classification
+        run: |
+          mkdir -p artifacts
+          {
+            uname -a
+            rustc -Vv
+            lscpu || true
+            taskset -pc $$ || true
+          } | tee artifacts/mlkem-arm64-environment.txt
+          runner=()
+          if taskset -c 0 true 2>/dev/null; then
+            runner=(taskset -c 0)
+          fi
+          "${runner[@]}" cargo test --release -p rusty-web-crypto --lib \
+            mlkem768_decapsulation_timing_posture -- --ignored --nocapture \
+            | tee artifacts/mlkem-arm64-timing.txt
+          "${runner[@]}" cargo test --release -p rusty-web-crypto --lib \
+            x25519_ladder_timing_posture -- --ignored --nocapture \
+            | tee artifacts/x25519-arm64-timing.txt
+      - name: Capture ARM64 release assembly
+        run: |
+          cargo rustc --release -p rusty-web-crypto --lib -- -C debuginfo=2 --emit=asm
+          find target/release/deps -maxdepth 1 -name 'rusty_web_crypto-*.s' \
+            -exec cp {} artifacts/ \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlkem-arm64-classification
+          path: artifacts/
+          retention-days: 14

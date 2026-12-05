@@ -15,6 +15,38 @@
     if (strategy && typeof strategy.size === 'function') return (chunk) => Number(strategy.size(chunk));
     return () => 1;
   }
+  Object.defineProperty(globalThis, '__cruft_stream_notify_terminal', { configurable: true, writable: true, value: function(stream, error) {
+    const observers = stream.__cruft_terminalObservers;
+    stream.__cruft_terminalObservers = [];
+    if (!observers) return;
+    for (const observer of observers) observer(error);
+  }});
+  Object.defineProperty(globalThis, '__cruft_locked_stream_error', { configurable: true, writable: true, value: function(operation) {
+    const error = new TypeError(`Cannot ${operation} a locked stream`);
+    error.code = 'ERR_INVALID_STATE';
+    return error;
+  }});
+  function streamCodedTypeError(code, message) {
+    const error = new TypeError(message);
+    error.code = code;
+    return error;
+  }
+
+  function validateStreamCtorArgs(underlyingName, underlying, strategies) {
+    if (underlying === null || (typeof underlying !== 'object' && typeof underlying !== 'function')) {
+      throw streamCodedTypeError('ERR_INVALID_ARG_TYPE', `The "${underlyingName}" argument must be of type object.`);
+    }
+    for (const [name, strategy] of strategies) {
+      if (strategy === null || strategy === undefined) continue;
+      if (typeof strategy !== 'object' && typeof strategy !== 'function') {
+        throw streamCodedTypeError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type object.`);
+      }
+      const size = strategy.size;
+      if (size !== undefined && typeof size !== 'function') {
+        throw streamCodedTypeError('ERR_INVALID_ARG_TYPE', `The "${name}.size" property must be of type function.`);
+      }
+    }
+  }
 
   class ReadableStreamDefaultController {
     constructor(stream, source, strategy) {
@@ -96,6 +128,7 @@
         reader._readRequests = [];
         reader._closedResolve && reader._closedResolve();
       }
+      globalThis.__cruft_stream_notify_terminal(stream, undefined);
     }
     error(e) {
       const stream = this._stream;
@@ -110,12 +143,13 @@
         reader._readRequests = [];
         reader._closedReject && reader._closedReject(e);
       }
+      globalThis.__cruft_stream_notify_terminal(stream, e);
     }
   }
 
   class ReadableStreamDefaultReader {
     constructor(stream) {
-      if (stream._reader) throw new TypeError('ReadableStream is already locked to a reader');
+      if (stream._reader) throw globalThis.__cruft_locked_stream_error('get a reader from');
       this._stream = stream;
       this._readRequests = [];
       stream._reader = this;
@@ -175,9 +209,11 @@
 
   class ReadableStream {
     constructor(source = {}, strategy = {}) {
+      validateStreamCtorArgs('source', source, [['strategy', strategy]]);
       this._state = 'readable';
       this._storedError = undefined;
       this._reader = undefined;
+      this.__cruft_terminalObservers = [];
 
       this._isByteStream = !!(source && source.type === 'bytes');
       this._controller = this._isByteStream
@@ -186,14 +222,22 @@
     }
     get locked() { return this._reader !== undefined; }
     getReader(opts) {
-      if (opts && opts.mode === 'byob') {
+
+      if (opts !== undefined && opts !== null && typeof opts !== 'object' && typeof opts !== 'function') {
+        throw streamCodedTypeError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      }
+      const mode = opts == null ? undefined : opts.mode;
+      if (mode !== undefined && `${mode}` !== 'byob') {
+        throw streamCodedTypeError('ERR_INVALID_ARG_VALUE', `The argument 'options.mode' is invalid. Received '${mode}'`);
+      }
+      if (mode !== undefined) {
         if (!this._isByteStream) throw new TypeError('Cannot get a BYOB reader for a non-byte stream');
         return new ReadableStreamBYOBReader(this);
       }
       return new ReadableStreamDefaultReader(this);
     }
     cancel(reason) {
-      if (this.locked) return Promise.reject(new TypeError('Cannot cancel a locked stream'));
+      if (this.locked) return Promise.reject(globalThis.__cruft_locked_stream_error('cancel'));
       return this._cancelInternal(reason);
     }
     _cancelInternal(reason) {
@@ -202,7 +246,10 @@
       this._controller._queue = [];
       this._controller._queueTotalSize = 0;
       this._controller._closeStream();
-      return Promise.resolve(this._controller._cancel(reason)).then(() => undefined);
+
+      let r;
+      try { r = this._controller._cancel(reason); } catch (e) { return Promise.reject(e); }
+      return Promise.resolve(r).then(() => undefined);
     }
     tee() {
       const reader = this.getReader();
@@ -241,6 +288,10 @@
 
     pipeTo(dest, opts) {
       opts = opts || {};
+
+      if (this.locked || !dest || dest.locked) {
+        return Promise.reject(globalThis.__cruft_locked_stream_error('pipe'));
+      }
       const preventClose = !!opts.preventClose;
       const preventAbort = !!opts.preventAbort;
       const preventCancel = !!opts.preventCancel;
@@ -322,6 +373,9 @@
       });
     }
     pipeThrough(transform, opts) {
+      if (this.locked) {
+        throw globalThis.__cruft_locked_stream_error('pipe through');
+      }
 
       this.pipeTo(transform.writable, opts).then(undefined, () => {});
       return transform.readable;
@@ -330,7 +384,10 @@
       let iter;
       if (iterable && typeof iterable[Symbol.asyncIterator] === 'function') iter = iterable[Symbol.asyncIterator]();
       else if (iterable && typeof iterable[Symbol.iterator] === 'function') iter = iterable[Symbol.iterator]();
-      else throw new TypeError('ReadableStream.from: argument is not iterable');
+      else throw streamCodedTypeError('ERR_ARG_NOT_ITERABLE', 'ReadableStream.from: argument is not iterable');
+      if (iter === null || (typeof iter !== 'object' && typeof iter !== 'function')) {
+        throw streamCodedTypeError('ERR_INVALID_STATE', 'ReadableStream.from: iterator method did not return an object');
+      }
       return new ReadableStream({
         async pull(controller) {
           const { value, done } = await iter.next();
@@ -371,10 +428,25 @@
     }
     get desiredSize() { return this._hwm - this._queueTotalSize; }
     error(e) {
-      if (this._stream._state === 'writable') {
-        this._stream._state = 'errored';
-        this._stream._storedError = e;
+      this._stream._fail(e);
+    }
+    __cruft_abort(e) {
+      const stream = this._stream;
+      if (stream._state !== 'writable') return Promise.resolve();
+
+      stream._startErroring(e);
+      let r;
+      try {
+        r = this._sink.abort ? this._sink.abort(e) : undefined;
+      } catch (err) {
+        r = Promise.reject(err);
       }
+
+      return new Promise((resolve, reject) => {
+        Promise.resolve(r).then(
+          () => { resolve(); stream._closedReject(stream._storedError); },
+          (err) => { reject(err); stream._closedReject(stream._storedError); });
+      });
     }
   }
 
@@ -388,6 +460,7 @@
     write(chunk) {
       const stream = this._stream;
       if (stream._state === 'errored') return Promise.reject(stream._storedError);
+      if (stream._state !== 'writable') return Promise.reject(new TypeError('Cannot write to a closing or closed stream'));
       const ctrl = stream._controller;
 
       let size = 1;
@@ -395,7 +468,6 @@
       ctrl._queueTotalSize += size;
       stream._updateBackpressure();
       stream._writePromise = stream._writePromise.then(() => {
-        if (stream._state !== 'writable') return;
         return ctrl._sink.write ? ctrl._sink.write(chunk, ctrl) : undefined;
       }).then(() => {
         ctrl._queueTotalSize -= size;
@@ -405,25 +477,29 @@
         ctrl._queueTotalSize -= size;
         if (ctrl._queueTotalSize < 0) ctrl._queueTotalSize = 0;
         stream._updateBackpressure();
+        stream._fail(e);
         throw e;
       });
       return stream._writePromise;
     }
     close() {
       const stream = this._stream;
+      if (stream._state !== 'writable') return Promise.reject(new TypeError('Cannot close a closing or closed stream'));
+      stream._state = 'closing';
       return stream._writePromise.then(() => {
-        if (stream._state !== 'writable') return;
+        if (stream._state !== 'closing') return;
         stream._state = 'closed';
         const r = stream._controller._sink.close ? stream._controller._sink.close() : undefined;
-        return Promise.resolve(r).then(() => { stream._closedResolve(); });
+        return Promise.resolve(r).then(() => {
+          stream._closedResolve();
+          globalThis.__cruft_stream_notify_terminal(stream, undefined);
+        });
       });
     }
     abort(reason) {
       const stream = this._stream;
       if (stream._state === 'closed' || stream._state === 'errored') return Promise.resolve();
-      stream._state = 'errored';
-      const r = stream._controller._sink.abort ? stream._controller._sink.abort(reason) : undefined;
-      return Promise.resolve(r).then(() => undefined);
+      return stream._controller.__cruft_abort(reason);
     }
     releaseLock() {
       const stream = this._stream;
@@ -437,9 +513,11 @@
 
   class WritableStream {
     constructor(sink = {}, strategy = {}) {
+      validateStreamCtorArgs('sink', sink, [['strategy', strategy]]);
       this._state = 'writable';
       this._storedError = undefined;
       this._writer = undefined;
+      this.__cruft_terminalObservers = [];
       this._writePromise = Promise.resolve();
       this._controller = new WritableStreamDefaultController(this, sink, strategy);
       this._backpressure = false;
@@ -447,6 +525,8 @@
       this._readyResolve = undefined;
       const self = this;
       this._closedPromise = new Promise((res, rej) => { self._closedResolve = res; self._closedReject = rej; });
+
+      this._closedPromise.catch(() => {});
       const startRes = sink.start ? sink.start(this._controller) : undefined;
       this._writePromise = Promise.resolve(startRes);
     }
@@ -461,6 +541,16 @@
         this._readyResolve = undefined;
       }
       this._backpressure = bp;
+    }
+    _startErroring(error) {
+      if (this._state === 'closed' || this._state === 'errored') return false;
+      this._state = 'errored';
+      this._storedError = error;
+      globalThis.__cruft_stream_notify_terminal(this, error);
+      return true;
+    }
+    _fail(error) {
+      if (this._startErroring(error)) this._closedReject(error);
     }
     get locked() { return this._writer !== undefined; }
     getWriter() { return new WritableStreamDefaultWriter(this); }
@@ -494,6 +584,17 @@
 
   class TransformStream {
     constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
+      validateStreamCtorArgs('transformer', transformer,
+        [['writableStrategy', writableStrategy], ['readableStrategy', readableStrategy]]);
+
+      for (const key of ['readableType', 'writableType']) {
+        const v = transformer[key];
+        if (v !== undefined) {
+          const error = new RangeError(`The argument 'transformer.${key}' is invalid. Received ${typeof v === 'string' ? `'${v}'` : String(v)}`);
+          error.code = 'ERR_INVALID_ARG_VALUE';
+          throw error;
+        }
+      }
       const ts = this;
       this._transformer = transformer;
       this._controller = new TransformStreamDefaultController(this);
@@ -514,10 +615,30 @@
       const startRes = transformer.start ? transformer.start(this._controller) : undefined;
       void startRes;
     }
-    get readable() { return this._readable; }
-    get writable() { return this._writable; }
+    get readable() {
+      if (!(this instanceof TransformStream)) throw new TypeError('Cannot read private member');
+      return this._readable;
+    }
+    get writable() {
+      if (!(this instanceof TransformStream)) throw new TypeError('Cannot read private member');
+      return this._writable;
+    }
   }
 
+  function isSharedArrayBufferView(value) {
+    return ArrayBuffer.isView(value) && typeof SharedArrayBuffer !== 'undefined' &&
+      value.buffer instanceof SharedArrayBuffer;
+  }
+  function sharedArrayBufferViewError() {
+    const error = new TypeError('SharedArrayBuffer-backed views are not supported');
+    error.code = 'ERR_INVALID_ARG_VALUE';
+    return error;
+  }
+  function byteStreamStateError(message) {
+    const error = new TypeError(message);
+    error.code = 'ERR_INVALID_STATE';
+    return error;
+  }
   class ReadableByteStreamController {
     constructor(stream, source, strategy) {
       this._stream = stream;
@@ -573,6 +694,7 @@
     }
 
     _normalize(chunk) {
+      if (isSharedArrayBufferView(chunk)) throw sharedArrayBufferViewError();
       if (chunk instanceof Uint8Array) return chunk;
       if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
       if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
@@ -682,7 +804,7 @@
 
   class ReadableStreamBYOBReader {
     constructor(stream) {
-      if (stream._reader) throw new TypeError('ReadableStream is already locked to a reader');
+      if (stream._reader) throw globalThis.__cruft_locked_stream_error('get a reader from');
       this._stream = stream;
       this._readRequests = [];
       stream._reader = this;
@@ -697,6 +819,11 @@
       const stream = this._stream;
       if (!stream) return Promise.reject(new TypeError('Reader has no associated stream'));
       if (!ArrayBuffer.isView(view)) return Promise.reject(new TypeError('read(view) requires an ArrayBuffer view'));
+      if (isSharedArrayBufferView(view)) return Promise.reject(sharedArrayBufferViewError());
+
+      if (view.byteLength === 0) {
+        return Promise.reject(byteStreamStateError('Invalid state: View is zero-length or detached'));
+      }
       if (stream._state === 'errored') return Promise.reject(stream._storedError);
       const ctrl = stream._controller;
       if (ctrl._totalBytes > 0) {
@@ -729,14 +856,40 @@
   }
 
   class CountQueuingStrategy {
-    constructor(opts) { this._hwm = opts && opts.highWaterMark; }
-    get highWaterMark() { return this._hwm; }
-    get size() { return () => 1; }
+    constructor(opts) {
+      const hwm = opts && opts.highWaterMark;
+      Object.defineProperty(this, '_hwm', { value: hwm, configurable: true });
+      Object.defineProperty(this, 'highWaterMark', { value: hwm, enumerable: true, configurable: true });
+      Object.defineProperty(this, Symbol.for('nodejs.util.inspect.custom'), {
+        value: function(depth) { return depth === 0 ? 'CountQueuingStrategy [Object]' : `CountQueuingStrategy { highWaterMark: ${hwm} }`; },
+      });
+    }
+    get highWaterMark() {
+      if (!(this instanceof CountQueuingStrategy)) throw new TypeError('Cannot read private member');
+      return this._hwm;
+    }
+    get size() {
+      if (!(this instanceof CountQueuingStrategy)) throw new TypeError('Cannot read private member');
+      return () => 1;
+    }
   }
   class ByteLengthQueuingStrategy {
-    constructor(opts) { this._hwm = opts && opts.highWaterMark; }
-    get highWaterMark() { return this._hwm; }
-    get size() { return (chunk) => chunk.byteLength; }
+    constructor(opts) {
+      const hwm = opts && opts.highWaterMark;
+      Object.defineProperty(this, '_hwm', { value: hwm, configurable: true });
+      Object.defineProperty(this, 'highWaterMark', { value: hwm, enumerable: true, configurable: true });
+      Object.defineProperty(this, Symbol.for('nodejs.util.inspect.custom'), {
+        value: function(depth) { return depth === 0 ? 'ByteLengthQueuingStrategy [Object]' : `ByteLengthQueuingStrategy { highWaterMark: ${hwm} }`; },
+      });
+    }
+    get highWaterMark() {
+      if (!(this instanceof ByteLengthQueuingStrategy)) throw new TypeError('Cannot read private member');
+      return this._hwm;
+    }
+    get size() {
+      if (!(this instanceof ByteLengthQueuingStrategy)) throw new TypeError('Cannot read private member');
+      return (chunk) => chunk.byteLength;
+    }
   }
 
   globalThis.CountQueuingStrategy = CountQueuingStrategy;

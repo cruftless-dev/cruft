@@ -1,6 +1,10 @@
+use std::borrow::Cow;
+use std::collections::VecDeque;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrotliError {
     UnexpectedEnd,
+    DictionaryRequired,
     UnsupportedStream,
     InvalidStream,
     OutputTooLarge,
@@ -10,6 +14,7 @@ impl std::fmt::Display for BrotliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BrotliError::UnexpectedEnd => write!(f, "unexpected end of brotli stream"),
+            BrotliError::DictionaryRequired => write!(f, "brotli dictionary required"),
             BrotliError::UnsupportedStream => write!(f, "unsupported brotli stream shape"),
             BrotliError::InvalidStream => write!(f, "invalid brotli stream"),
             BrotliError::OutputTooLarge => write!(f, "decoded brotli output exceeds maximum size"),
@@ -18,6 +23,145 @@ impl std::fmt::Display for BrotliError {
 }
 
 impl std::error::Error for BrotliError {}
+
+#[derive(Clone, Debug)]
+struct BrotliHistory {
+    bytes: VecDeque<u8>,
+    capacity: usize,
+    produced: usize,
+}
+
+impl BrotliHistory {
+    fn new(capacity: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            capacity,
+            produced: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.capacity == 0 {
+            self.produced = self.produced.saturating_add(1);
+            return;
+        }
+        if self.bytes.len() == self.capacity {
+            self.bytes.pop_front();
+        }
+        self.bytes.push_back(byte);
+        self.produced = self.produced.saturating_add(1);
+    }
+
+    fn distance(&self, distance: usize) -> Option<u8> {
+        distance
+            .checked_sub(1)
+            .and_then(|offset| self.bytes.len().checked_sub(offset + 1))
+            .and_then(|index| self.bytes.get(index))
+            .copied()
+    }
+}
+
+struct GeneratedOutput {
+    bytes: Vec<u8>,
+    history: BrotliHistory,
+    max_output: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutputQuota {
+    remaining: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeneratedStepOutcome {
+    NeedOutput,
+    EmittedByte,
+    Complete,
+}
+
+impl OutputQuota {
+    fn new(remaining: usize) -> Self {
+        Self { remaining }
+    }
+
+    fn take_one(&mut self) -> bool {
+        match self.remaining.checked_sub(1) {
+            Some(remaining) => {
+                self.remaining = remaining;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl GeneratedOutput {
+    fn new(window_bits: u8, max_output: usize) -> Self {
+        let history_capacity = 1usize
+            .checked_shl(u32::from(window_bits))
+            .unwrap_or(usize::MAX);
+        Self {
+            bytes: Vec::new(),
+            history: BrotliHistory::new(history_capacity),
+            max_output,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.history.produced
+    }
+
+    fn last(&self) -> Option<u8> {
+        self.history.distance(1)
+    }
+
+    fn distance(&self, distance: usize) -> Option<u8> {
+        self.history.distance(distance)
+    }
+
+    fn push(&mut self, byte: u8) -> Result<(), BrotliError> {
+        if self.len() >= self.max_output {
+            return Err(BrotliError::OutputTooLarge);
+        }
+        self.bytes.push(byte);
+        self.history.push(byte);
+        Ok(())
+    }
+
+    fn push_with_quota(&mut self, byte: u8, quota: &mut OutputQuota) -> Result<bool, BrotliError> {
+        if !quota.take_one() {
+            return Ok(false);
+        }
+        self.push(byte)?;
+        Ok(true)
+    }
+
+    fn push_step(
+        &mut self,
+        byte: u8,
+        quota: &mut OutputQuota,
+    ) -> Result<Option<GeneratedStepOutcome>, BrotliError> {
+        if self.push_with_quota(byte, quota)? {
+            Ok(None)
+        } else {
+            Ok(Some(GeneratedStepOutcome::NeedOutput))
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    fn drain_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct DecodedMember {
+    pub output: Vec<u8>,
+    pub consumed: usize,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct BrotliParams {
@@ -459,8 +603,74 @@ struct StaticDictionaryWord {
     transform_id: usize,
 }
 
+#[derive(Clone)]
+struct BlockTypeState {
+    type_count: usize,
+    type_codes: Option<Vec<CanonicalCode>>,
+    length_codes: Option<Vec<CanonicalCode>>,
+    remaining: usize,
+    current: usize,
+    previous: usize,
+}
+
+impl BlockTypeState {
+    fn read(br: &mut BitReader<'_>, type_count: usize) -> Result<Self, BrotliError> {
+        if type_count == 0 || type_count > 256 {
+            return Err(BrotliError::InvalidStream);
+        }
+        if type_count == 1 {
+            return Ok(Self {
+                type_count,
+                type_codes: None,
+                length_codes: None,
+                remaining: usize::MAX,
+                current: 0,
+                previous: 1,
+            });
+        }
+        let type_codes = decode_prefix_codes(br, (type_count + 2) as u16)?;
+        let length_codes = decode_prefix_codes(br, 26)?;
+        let length_symbol = read_canonical_symbol(br, &length_codes)?;
+        let remaining = decode_length(br, length_symbol, BLOCK_LENGTH_RANGES)?;
+        Ok(Self {
+            type_count,
+            type_codes: Some(type_codes),
+            length_codes: Some(length_codes),
+            remaining,
+            current: 0,
+            previous: 1,
+        })
+    }
+
+    fn next(&mut self, br: &mut BitReader<'_>) -> Result<usize, BrotliError> {
+        if self.remaining == 0 {
+            let type_symbol = read_canonical_symbol(
+                br,
+                self.type_codes.as_ref().ok_or(BrotliError::InvalidStream)?,
+            )? as usize;
+            let next = match type_symbol {
+                0 => self.previous,
+                1 => (self.current + 1) % self.type_count,
+                symbol if symbol < self.type_count + 2 => symbol - 2,
+                _ => return Err(BrotliError::InvalidStream),
+            };
+            self.previous = self.current;
+            self.current = next;
+            let length_symbol = read_canonical_symbol(
+                br,
+                self.length_codes
+                    .as_ref()
+                    .ok_or(BrotliError::InvalidStream)?,
+            )?;
+            self.remaining = decode_length(br, length_symbol, BLOCK_LENGTH_RANGES)?;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        Ok(self.current)
+    }
+}
+
 pub fn encode(data: &[u8], params: &BrotliParams) -> Result<Vec<u8>, BrotliError> {
-    if params.quality != 0 {
+    if params.quality != 0 && !is_likely_incompressible(data) {
         if let Some(encoded) = encode_lz77(data, lz77_profile(params.quality)) {
             return Ok(encoded);
         }
@@ -469,6 +679,48 @@ pub fn encode(data: &[u8], params: &BrotliParams) -> Result<Vec<u8>, BrotliError
         return Ok(encode_single_literal_block(data));
     }
     Ok(encode_uncompressed_blocks(data))
+}
+
+pub fn encode_with_dictionary(
+    data: &[u8],
+    dictionary: &[u8],
+    params: &BrotliParams,
+) -> Result<Vec<u8>, BrotliError> {
+    if dictionary.is_empty() {
+        return encode(data, params);
+    }
+    if params.quality != 0 && !is_likely_incompressible(data) {
+        if let Some(stream) =
+            encode_single_block_lz77_with_dictionary(data, dictionary, lz77_profile(params.quality))
+        {
+            if stream.len() <= encode(data, params)?.len() {
+                return Ok(stream);
+            }
+        }
+    }
+    encode(data, params)
+}
+
+fn is_likely_incompressible(data: &[u8]) -> bool {
+    const MIN_INPUT: usize = 16 * 1024;
+    const SAMPLE_BYTES: usize = 8 * 1024;
+    const MIN_WINDOWS: usize = 512;
+    if data.len() < MIN_INPUT {
+        return false;
+    }
+    let windows = (data.len().saturating_sub(3)).min(SAMPLE_BYTES) / 4;
+    if windows < MIN_WINDOWS {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(windows);
+    let mut repeats = 0usize;
+    for offset in (0..windows * 4).step_by(4) {
+        let word = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        if !seen.insert(word) {
+            repeats += 1;
+        }
+    }
+    repeats * 100 < windows * 2
 }
 
 fn lz77_profile(quality: u32) -> Lz77Profile {
@@ -521,6 +773,44 @@ fn encode_single_block_lz77(data: &[u8], profile: Lz77Profile) -> Option<Vec<u8>
     (stream_bytes_len(stream.bit_len) + 4 < data.len()).then(|| write_stream_plan(&stream))
 }
 
+fn encode_single_block_lz77_with_dictionary(
+    data: &[u8],
+    dictionary: &[u8],
+    profile: Lz77Profile,
+) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() > 65_536 {
+        return None;
+    }
+    let steps = plan_lz77_with_dictionary(data, dictionary, profile);
+    let mut best = None;
+    for distance_profile in distance_profiles_for_lz77(profile).iter().copied() {
+        let commands = lower_lz77_steps_with_profile_output_base_and_distance_cache(
+            data,
+            &steps,
+            distance_profile.ndirect,
+            distance_profile.npostfix,
+            dictionary.len(),
+        );
+        best = best_single_block_candidate_for_commands(
+            data,
+            &commands,
+            distance_profile,
+            true,
+            true,
+            true,
+            best,
+        );
+    }
+    let stream = best?;
+    let encoded = write_stream_plan(&stream);
+    (stream_bytes_len(stream.bit_len) + 4 < data.len()
+        && decode_with_dictionary_and_limit(&encoded, dictionary, MAX_OUTPUT)
+            .ok()
+            .as_deref()
+            == Some(data))
+    .then_some(encoded)
+}
+
 fn encode_lz77(data: &[u8], profile: Lz77Profile) -> Option<Vec<u8>> {
     let mut best = encode_single_block_lz77(data, profile);
     if data.len() > 65_536 || best.is_none() {
@@ -533,12 +823,15 @@ fn encode_lz77(data: &[u8], profile: Lz77Profile) -> Option<Vec<u8>> {
             }
         }
     }
-    if let Some(block_typed) = encode_literal_block_type_lz77(data, profile) {
-        if best
-            .as_ref()
-            .is_none_or(|current| block_typed.len() < current.len())
-        {
-            best = Some(block_typed);
+
+    if profile.candidate_limit >= 32 && data.len() <= 4096 {
+        if let Some(block_typed) = encode_literal_block_type_lz77(data, profile) {
+            if best
+                .as_ref()
+                .is_none_or(|current| block_typed.len() < current.len())
+            {
+                best = Some(block_typed);
+            }
         }
     }
     best
@@ -1286,7 +1579,8 @@ fn best_single_block_candidate_for_commands(
             is_last,
         ) {
             if (!commands_have_implicit_distance(commands)
-                || decode_generated_single_block(&write_stream_plan(&stream), MAX_OUTPUT).is_ok())
+                || decode_generated_single_block(&write_stream_plan(&stream), &[], MAX_OUTPUT)
+                    .is_ok())
                 && best
                     .as_ref()
                     .is_none_or(|current| stream.bit_len < current.bit_len)
@@ -1317,7 +1611,8 @@ fn best_single_block_candidate_for_commands(
                 bit_len: contextual_stream.bit_len,
             };
             if (!commands_have_implicit_distance(commands)
-                || decode_generated_single_block(&write_stream_plan(&stream), MAX_OUTPUT).is_ok())
+                || decode_generated_single_block(&write_stream_plan(&stream), &[], MAX_OUTPUT)
+                    .is_ok())
                 && best
                     .as_ref()
                     .is_none_or(|current| stream.bit_len < current.bit_len)
@@ -1540,6 +1835,77 @@ fn plan_lz77_with_profile(data: &[u8], profile: Lz77Profile) -> Vec<Lz77Step> {
     steps
 }
 
+fn plan_lz77_with_dictionary(
+    data: &[u8],
+    dictionary: &[u8],
+    profile: Lz77Profile,
+) -> Vec<Lz77Step> {
+    if data.len() < LZ77_MIN_MATCH || profile.candidate_limit == 0 || profile.max_match == 0 {
+        return vec![Lz77Step::Literal {
+            start: 0,
+            len: data.len(),
+        }];
+    }
+
+    let mut history = Vec::with_capacity(dictionary.len() + data.len());
+    history.extend_from_slice(dictionary);
+    history.extend_from_slice(data);
+    let prefix_len = dictionary.len();
+    let mut table: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for pos in 0..prefix_len.saturating_sub(LZ77_MIN_MATCH - 1) {
+        table
+            .entry(lz77_key(&history[pos..pos + LZ77_MIN_MATCH]))
+            .or_default()
+            .push(pos);
+    }
+
+    let mut steps = Vec::new();
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
+    while i < data.len() {
+        let current = prefix_len + i;
+        if i + LZ77_MIN_MATCH <= data.len() {
+            let key = lz77_key(&history[current..current + LZ77_MIN_MATCH]);
+            if let Some((best_pos, best_len)) = best_lz77_match(&history, current, &table, profile)
+            {
+                if best_len >= LZ77_MIN_MATCH {
+                    if literal_start < i {
+                        steps.push(Lz77Step::Literal {
+                            start: literal_start,
+                            len: i - literal_start,
+                        });
+                    }
+                    steps.push(Lz77Step::Copy {
+                        distance: current - best_pos,
+                        len: best_len,
+                    });
+                    for pos in current..(current + best_len).min(history.len()) {
+                        if pos + LZ77_MIN_MATCH <= history.len() {
+                            table
+                                .entry(lz77_key(&history[pos..pos + LZ77_MIN_MATCH]))
+                                .or_default()
+                                .push(pos);
+                        }
+                    }
+                    i += best_len;
+                    literal_start = i;
+                    continue;
+                }
+            }
+            table.entry(key).or_default().push(current);
+        }
+        i += 1;
+    }
+
+    if literal_start < data.len() {
+        steps.push(Lz77Step::Literal {
+            start: literal_start,
+            len: data.len() - literal_start,
+        });
+    }
+    steps
+}
+
 #[allow(dead_code)]
 fn best_lz77_match(
     data: &[u8],
@@ -1706,13 +2072,14 @@ struct BrotliDistanceCache {
 impl BrotliDistanceCache {
     fn new() -> Self {
         Self {
-            recent: [16, 15, 11, 4],
+
+            recent: [4, 11, 15, 16],
             initialized: false,
         }
     }
 
     fn front(self) -> Option<usize> {
-        self.initialized.then_some(self.recent[0])
+        Some(self.recent[0])
     }
 
     fn push(&mut self, distance: usize) {
@@ -1758,9 +2125,6 @@ impl BrotliDistanceCache {
     }
 
     fn distance_for_short_code(self, symbol: u16) -> Option<usize> {
-        if !self.initialized {
-            return None;
-        }
         match symbol {
             0..=3 => Some(self.recent[symbol as usize]),
             4..=9 => short_code_adjusted_distance(self.recent[0], symbol - 4),
@@ -2108,6 +2472,12 @@ fn exact_static_dictionary_word(
     })
 }
 
+fn normative_static_dictionary_word(dict_ref: StaticDictionaryRef) -> Option<Vec<u8>> {
+    let end = dict_ref.offset.checked_add(dict_ref.length)?;
+    let base = RFC7932_STATIC_DICTIONARY.get(dict_ref.offset..end)?;
+    apply_dictionary_transform(base, dict_ref.transform_id)
+}
+
 #[allow(dead_code)]
 fn command_stream_payload_bytes(commands: &[BrotliCommand]) -> usize {
     commands
@@ -2345,7 +2715,67 @@ fn json_literal_context_map() -> [u8; BROTLI_LITERAL_CONTEXTS] {
 
 #[allow(dead_code)]
 fn literal_context_id(prev: u8) -> usize {
-    (prev & 0x3f) as usize
+    literal_context_id_for_mode(0, prev, 0).expect("LSB6 context mode is valid")
+}
+
+const BROTLI_UTF8_LUT0: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12, 44, 44, 44, 44, 44, 44, 44, 44,
+    44, 44, 32, 32, 24, 40, 28, 12, 12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48,
+    52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12, 12, 56, 60, 60, 60, 56, 60, 60,
+    60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+];
+
+const BROTLI_UTF8_LUT1: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+    1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+    1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+];
+
+fn literal_context_id_for_mode(mode: u32, p1: u8, p2: u8) -> Result<usize, BrotliError> {
+    match mode {
+        0 => Ok((p1 & 0x3f) as usize),
+        1 => Ok((p1 >> 2) as usize),
+        3 => {
+            Ok((usize::from(signed_context_bucket(p1)) << 3)
+                | usize::from(signed_context_bucket(p2)))
+        }
+        2 => Ok(usize::from(
+            BROTLI_UTF8_LUT0[p1 as usize] | BROTLI_UTF8_LUT1[p2 as usize],
+        )),
+        _ => Err(BrotliError::InvalidStream),
+    }
+}
+
+fn signed_context_bucket(byte: u8) -> u8 {
+    match byte {
+        0 => 0,
+        1..=15 => 1,
+        16..=63 => 2,
+        64..=127 => 3,
+        128..=191 => 4,
+        192..=239 => 5,
+        240..=254 => 6,
+        255 => 7,
+    }
+}
+
+fn distance_context_id(copy_len: usize) -> usize {
+    match copy_len {
+        0..=2 => 0,
+        3 => 1,
+        4 => 2,
+        _ => 3,
+    }
 }
 
 #[allow(dead_code)]
@@ -2930,16 +3360,26 @@ fn block_type_count_spans(count: u8) -> Option<Vec<BitSpan>> {
     if count == 0 {
         return None;
     }
-    if count == 1 {
+    let value = count - 1;
+    if value == 0 {
         return Some(vec![BitSpan { bits: 0, len: 1 }]);
     }
-    Some(vec![
+
+    let width = (u8::BITS - value.leading_zeros()) as u8 - 1;
+    let mut spans = vec![
         BitSpan { bits: 1, len: 1 },
         BitSpan {
-            bits: u16::from(count - 2),
+            bits: u16::from(width),
             len: 3,
         },
-    ])
+    ];
+    if width != 0 {
+        spans.push(BitSpan {
+            bits: u16::from(value - (1 << width)),
+            len: width,
+        });
+    }
+    Some(spans)
 }
 
 #[allow(dead_code)]
@@ -5293,6 +5733,8 @@ const BROTLI_STATIC_NDBITS: [usize; 25] = [
     0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5,
 ];
 
+const RFC7932_STATIC_DICTIONARY: &[u8; 122_784] = include_bytes!("static_dictionary.bin");
+
 const BROTLI_DICTIONARY_TRANSFORMS: [DictionaryTransform; 121] = [
     dict_t(b"", DictionaryTransformKind::Identity, b""),
     dict_t(b"", DictionaryTransformKind::Identity, b" "),
@@ -5434,6 +5876,14 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, BrotliError> {
 }
 
 pub fn decode_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>, BrotliError> {
+    decode_with_dictionary_and_limit(data, &[], max_output)
+}
+
+pub fn decode_with_dictionary_and_limit(
+    data: &[u8],
+    dictionary: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, BrotliError> {
     if data == [0x3b] || data == [0x06] || data == [0x06, 0x00] {
         return Ok(Vec::new());
     }
@@ -5442,12 +5892,38 @@ pub fn decode_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>, Brot
         Err(BrotliError::OutputTooLarge) => return Err(BrotliError::OutputTooLarge),
         Err(_) => {}
     }
-    match decode_generated_single_block(data, max_output) {
+    match decode_generated_single_block(data, dictionary, max_output) {
         Ok(out) => return Ok(out),
         Err(BrotliError::OutputTooLarge) => return Err(BrotliError::OutputTooLarge),
+        Err(BrotliError::DictionaryRequired) => return Err(BrotliError::DictionaryRequired),
         Err(_) => {}
     }
     decode_single_literal_block(data, max_output)
+}
+
+pub fn decode_member_with_dictionary_and_limit(
+    data: &[u8],
+    dictionary: &[u8],
+    max_output: usize,
+) -> Result<DecodedMember, BrotliError> {
+    if data == [0x3b] || data == [0x06] || data == [0x06, 0x00] {
+        return Ok(DecodedMember {
+            output: Vec::new(),
+            consumed: data.len(),
+        });
+    }
+    match decode_uncompressed_member(data, max_output) {
+        Ok(member) => return Ok(member),
+        Err(BrotliError::OutputTooLarge) => return Err(BrotliError::OutputTooLarge),
+        Err(_) => {}
+    }
+    match decode_generated_member(data, dictionary, max_output) {
+        Ok(member) => return Ok(member),
+        Err(BrotliError::OutputTooLarge) => return Err(BrotliError::OutputTooLarge),
+        Err(BrotliError::DictionaryRequired) => return Err(BrotliError::DictionaryRequired),
+        Err(_) => {}
+    }
+    decode_single_literal_member(data, max_output)
 }
 
 fn decode_single_literal_block(data: &[u8], max_output: usize) -> Result<Vec<u8>, BrotliError> {
@@ -5476,6 +5952,40 @@ fn decode_single_literal_block(data: &[u8], max_output: usize) -> Result<Vec<u8>
         return Err(BrotliError::UnsupportedStream);
     }
     Ok(data[3..end].to_vec())
+}
+
+fn decode_single_literal_member(
+    data: &[u8],
+    max_output: usize,
+) -> Result<DecodedMember, BrotliError> {
+    if data.len() < 4 {
+        return Err(BrotliError::UnexpectedEnd);
+    }
+    let even = match data[0] {
+        0x0b => false,
+        0x8b => true,
+        _ => return Err(BrotliError::UnsupportedStream),
+    };
+    if data[2] != 0x80 {
+        return Err(BrotliError::UnsupportedStream);
+    }
+    let len = (data[1] as usize) * 2 + if even { 2 } else { 1 };
+    let end = 3usize
+        .checked_add(len)
+        .ok_or(BrotliError::UnsupportedStream)?;
+    if end >= data.len() {
+        return Err(BrotliError::UnexpectedEnd);
+    }
+    if len > max_output {
+        return Err(BrotliError::OutputTooLarge);
+    }
+    if data[end] != 0x03 {
+        return Err(BrotliError::UnsupportedStream);
+    }
+    Ok(DecodedMember {
+        output: data[3..end].to_vec(),
+        consumed: end + 1,
+    })
 }
 
 fn decode_uncompressed_blocks(data: &[u8], max_output: usize) -> Result<Vec<u8>, BrotliError> {
@@ -5513,214 +6023,848 @@ fn decode_uncompressed_blocks(data: &[u8], max_output: usize) -> Result<Vec<u8>,
         }
         br.align_to_byte();
         let bytes = br.read_aligned_bytes(mlen)?;
-        out.extend_from_slice(bytes);
+        out.extend_from_slice(&bytes);
+    }
+}
+
+fn decode_uncompressed_member(
+    data: &[u8],
+    max_output: usize,
+) -> Result<DecodedMember, BrotliError> {
+    let mut br = BitReader::new(data);
+    read_wbits(&mut br)?;
+    let mut out = Vec::new();
+    loop {
+        let is_last = br.read_bit()?;
+        if is_last {
+            if br.read_bit()? {
+                return Ok(DecodedMember {
+                    output: out,
+                    consumed: br.terminal_member_end()?,
+                });
+            }
+            return Err(BrotliError::UnsupportedStream);
+        }
+        let mnibbles_bits = br.read_bits(2)?;
+        if mnibbles_bits != 0 {
+            return Err(BrotliError::UnsupportedStream);
+        }
+        let mlen = br.read_bits(16)? as usize + 1;
+        if !br.read_bit()? {
+            return Err(BrotliError::UnsupportedStream);
+        }
+        let next_len = out
+            .len()
+            .checked_add(mlen)
+            .ok_or(BrotliError::OutputTooLarge)?;
+        if next_len > max_output {
+            return Err(BrotliError::OutputTooLarge);
+        }
+        br.align_to_byte();
+        out.extend_from_slice(&br.read_aligned_bytes(mlen)?);
     }
 }
 
 fn read_wbits(br: &mut BitReader<'_>) -> Result<u8, BrotliError> {
-    let first = br.read_bit()?;
-    if !first {
+    if !br.read_bit()? {
         return Ok(16);
     }
-    Err(BrotliError::UnsupportedStream)
+    let short = br.read_bits(3)? as u8;
+    if short != 0 {
+        return Ok(17 + short);
+    }
+    let long = br.read_bits(3)? as u8;
+    match long {
+        0 => Ok(17),
+        2..=7 => Ok(8 + long),
+        _ => Err(BrotliError::InvalidStream),
+    }
 }
 
-fn decode_generated_single_block(data: &[u8], max_output: usize) -> Result<Vec<u8>, BrotliError> {
+fn decode_generated_single_block(
+    data: &[u8],
+    dictionary: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, BrotliError> {
     let mut br = BitReader::new(data);
-    read_wbits(&mut br)?;
-    let mut out = Vec::new();
+    let window_bits = read_wbits(&mut br)?;
+    let mut out = GeneratedOutput::new(window_bits, max_output);
     loop {
         let is_last = br.read_bit()?;
         if is_last && br.read_bit()? {
             if !br.remaining_fill_bits_are_zero() {
                 return Err(BrotliError::InvalidStream);
             }
-            return Ok(out);
+            return Ok(out.into_bytes());
         }
-        decode_generated_meta_block(&mut br, &mut out, is_last, max_output)?;
+        decode_generated_meta_block(&mut br, &mut out, dictionary, is_last)?;
         if is_last {
             if !br.remaining_fill_bits_are_zero() {
                 return Err(BrotliError::InvalidStream);
             }
-            return Ok(out);
+            return Ok(out.into_bytes());
         }
     }
 }
 
-fn decode_generated_meta_block(
-    br: &mut BitReader<'_>,
-    out: &mut Vec<u8>,
-    is_last: bool,
+fn decode_generated_member(
+    data: &[u8],
+    dictionary: &[u8],
     max_output: usize,
-) -> Result<(), BrotliError> {
-    if br.read_bits(2)? != 0 {
-        return Err(BrotliError::UnsupportedStream);
+) -> Result<DecodedMember, BrotliError> {
+    let mut br = BitReader::new(data);
+    let window_bits = read_wbits(&mut br)?;
+    let mut out = GeneratedOutput::new(window_bits, max_output);
+    loop {
+        let is_last = br.read_bit()?;
+        if is_last && br.read_bit()? {
+            return Ok(DecodedMember {
+                output: out.into_bytes(),
+                consumed: br.terminal_member_end()?,
+            });
+        }
+        decode_generated_meta_block(&mut br, &mut out, dictionary, is_last)?;
+        if is_last {
+            return Ok(DecodedMember {
+                output: out.into_bytes(),
+                consumed: br.terminal_member_end()?,
+            });
+        }
     }
-    let mlen = br.read_bits(16)? as usize + 1;
-    if !is_last && br.read_bit()? {
-        return Err(BrotliError::UnsupportedStream);
-    }
-    let literal_block_types = decode_block_type_count(br)?;
-    let command_block_types = decode_block_type_count(br)?;
-    let command_block_type_codes = if command_block_types == 2 {
-        Some(decode_prefix_codes(br, 4)?)
-    } else {
-        None
-    };
-    let command_block_length_codes = if command_block_types == 2 {
-        Some(decode_prefix_codes(br, 26)?)
-    } else {
-        None
-    };
-    let mut command_block_remaining = if let Some(codes) = &command_block_length_codes {
-        let symbol = read_canonical_symbol(br, codes)?;
-        decode_length(br, symbol, BLOCK_LENGTH_RANGES)?
-    } else {
-        usize::MAX
-    };
-    let distance_block_types = decode_block_type_count(br)?;
-    if literal_block_types != 1
-        || !(command_block_types == 1 || command_block_types == 2)
-        || distance_block_types != 1
-    {
-        return Err(BrotliError::UnsupportedStream);
-    }
-    let npostfix = br.read_bits(2)? as u8;
-    let ndirect_code = br.read_bits(4)? as u16;
-    let ndirect = ndirect_code << npostfix;
-    if br.read_bits(2)? != 0 {
-        return Err(BrotliError::UnsupportedStream);
-    }
-    let literal_context_map = decode_context_map(br, BROTLI_LITERAL_CONTEXTS)?;
-    if br.read_bit()? {
-        return Err(BrotliError::UnsupportedStream);
+}
+
+struct GeneratedMetaBlockState {
+    block_end: usize,
+    literal_blocks: BlockTypeState,
+    command_blocks: BlockTypeState,
+    distance_blocks: BlockTypeState,
+    npostfix: u8,
+    ndirect: u16,
+    literal_context_modes: Vec<u32>,
+    literal_context_map: Vec<u8>,
+    distance_context_map: Vec<u8>,
+    literal_codes: Vec<Vec<CanonicalCode>>,
+    command_codes: Vec<Vec<CanonicalCode>>,
+    distance_codes: Vec<Vec<CanonicalCode>>,
+    distance_cache: BrotliDistanceCache,
+    pending_command: Option<PendingGeneratedCommand>,
+}
+
+struct GeneratedDecoderCursor<'a> {
+    bit_reader: BitReader<'a>,
+    output: GeneratedOutput,
+    dictionary: Cow<'a, [u8]>,
+    meta_block: Option<GeneratedMetaBlockState>,
+    member_is_last: bool,
+    finished: bool,
+}
+
+impl<'a> GeneratedDecoderCursor<'a> {
+    fn new(data: &'a [u8], dictionary: &'a [u8], max_output: usize) -> Result<Self, BrotliError> {
+        let mut bit_reader = BitReader::new(data);
+        let window_bits = read_wbits(&mut bit_reader)?;
+        Ok(Self {
+            bit_reader,
+            output: GeneratedOutput::new(window_bits, max_output),
+            dictionary: Cow::Borrowed(dictionary),
+            meta_block: None,
+            member_is_last: false,
+            finished: false,
+        })
     }
 
-    let literal_codes = (0..=literal_context_map.iter().copied().max().unwrap_or(0))
-        .map(|_| decode_prefix_codes(br, 256))
-        .collect::<Result<Vec<_>, _>>()?;
-    let command_codes = (0..command_block_types)
-        .map(|_| decode_prefix_codes(br, 704))
-        .collect::<Result<Vec<_>, _>>()?;
-    let distance_codes = decode_prefix_codes(
-        br,
-        DistanceProfile { ndirect, npostfix }.distance_alphabet_size(),
-    )?;
-    let block_start = out.len();
-    let block_end = block_start
-        .checked_add(mlen)
-        .ok_or(BrotliError::OutputTooLarge)?;
-    if block_end > max_output {
-        return Err(BrotliError::OutputTooLarge);
+    fn new_streaming(data: &'a [u8], dictionary: &'a [u8]) -> Result<Self, BrotliError> {
+        Self::new(data, dictionary, usize::MAX)
     }
-    out.reserve(mlen);
-    let mut distance_cache = BrotliDistanceCache::new();
-    let mut command_tree = 0usize;
 
-    while out.len() < block_end {
+    fn new_owned_streaming(
+        data: Vec<u8>,
+        dictionary: Vec<u8>,
+    ) -> Result<GeneratedDecoderCursor<'static>, BrotliError> {
+        let mut bit_reader = BitReader::new_owned(data);
+        let window_bits = read_wbits(&mut bit_reader)?;
+        Ok(GeneratedDecoderCursor {
+            bit_reader,
+            output: GeneratedOutput::new(window_bits, usize::MAX),
+            dictionary: Cow::Owned(dictionary),
+            meta_block: None,
+            member_is_last: false,
+            finished: false,
+        })
+    }
+
+    fn begin_meta_block(&mut self) -> Result<bool, BrotliError> {
+        let is_last = self.bit_reader.read_bit()?;
+        self.member_is_last = is_last;
+        if is_last && self.bit_reader.read_bit()? {
+            return Ok(false);
+        }
+        self.meta_block = Some(GeneratedMetaBlockState::read(
+            &mut self.bit_reader,
+            &self.output,
+            is_last,
+        )?);
+        Ok(true)
+    }
+
+    fn begin_command(&mut self) -> Result<(), BrotliError> {
+        if self.meta_block.is_none() && !self.begin_meta_block()? {
+            return Err(BrotliError::InvalidStream);
+        }
+        self.meta_block
+            .as_mut()
+            .ok_or(BrotliError::InvalidStream)?
+            .begin_command(&mut self.bit_reader)
+    }
+
+    fn emit_literal_byte(
+        &mut self,
+        quota: &mut OutputQuota,
+    ) -> Result<GeneratedStepOutcome, BrotliError> {
+        if quota.remaining == 0 {
+            return Ok(GeneratedStepOutcome::NeedOutput);
+        }
+        let Self {
+            bit_reader,
+            output,
+            meta_block,
+            ..
+        } = self;
+        let state = meta_block.as_mut().ok_or(BrotliError::InvalidStream)?;
+        if state
+            .pending_command
+            .as_ref()
+            .ok_or(BrotliError::InvalidStream)?
+            .insert_remaining
+            == 0
+        {
+            return Err(BrotliError::InvalidStream);
+        }
+        let p1 = output.last().unwrap_or(0);
+        let p2 = output.distance(2).unwrap_or(0);
+        let literal_block_type = state.literal_blocks.next(bit_reader)?;
+        let mode = *state
+            .literal_context_modes
+            .get(literal_block_type)
+            .ok_or(BrotliError::InvalidStream)?;
+        let context = literal_context_id_for_mode(mode, p1, p2)?;
+        let map_index = literal_block_type * BROTLI_LITERAL_CONTEXTS + context;
+        let tree = *state
+            .literal_context_map
+            .get(map_index)
+            .ok_or(BrotliError::InvalidStream)? as usize;
+        let literal = read_canonical_symbol(
+            bit_reader,
+            state
+                .literal_codes
+                .get(tree)
+                .ok_or(BrotliError::InvalidStream)?,
+        )?;
+        let literal = u8::try_from(literal).map_err(|_| BrotliError::InvalidStream)?;
+        if output.push_step(literal, quota)?.is_some() {
+            return Ok(GeneratedStepOutcome::NeedOutput);
+        }
+        state
+            .pending_command
+            .as_mut()
+            .ok_or(BrotliError::InvalidStream)?
+            .consume_insert_byte()?;
+        Ok(GeneratedStepOutcome::EmittedByte)
+    }
+
+    fn emit_copy_byte(
+        &mut self,
+        quota: &mut OutputQuota,
+    ) -> Result<GeneratedStepOutcome, BrotliError> {
+        if quota.remaining == 0 {
+            return Ok(GeneratedStepOutcome::NeedOutput);
+        }
+
+        let Self {
+            bit_reader,
+            output,
+            dictionary,
+            meta_block,
+            ..
+        } = self;
+        let state = meta_block.as_mut().ok_or(BrotliError::InvalidStream)?;
+        let pending = state
+            .pending_command
+            .as_ref()
+            .ok_or(BrotliError::InvalidStream)?;
+        if pending.insert_remaining != 0
+            || pending.copy_remaining == 0
+            || output.len() >= state.block_end
+        {
+            return Err(BrotliError::InvalidStream);
+        }
+
+        let distance = state.resolve_pending_distance(bit_reader)?;
+        if distance == 0 {
+            return Err(BrotliError::InvalidStream);
+        }
+        let (copy_len, copy_remaining) = {
+            let pending = state
+                .pending_command
+                .as_ref()
+                .ok_or(BrotliError::InvalidStream)?;
+            (pending.copy_len, pending.copy_remaining)
+        };
+
+        let copy_source = {
+            let pending = state
+                .pending_command
+                .as_mut()
+                .ok_or(BrotliError::InvalidStream)?;
+            if pending.copy_source.is_none() {
+                pending.copy_source = Some(if distance > output.len() {
+                    if distance <= dictionary.len() + output.len() {
+                        GeneratedCopySource::SuppliedDictionary
+                    } else {
+                        GeneratedCopySource::StaticDictionary
+                    }
+                } else {
+                    GeneratedCopySource::History
+                });
+            }
+            pending.copy_source.ok_or(BrotliError::InvalidStream)?
+        };
+        let byte = match copy_source {
+            GeneratedCopySource::SuppliedDictionary => {
+                let source = dictionary
+                    .len()
+                    .checked_add(output.len())
+                    .and_then(|sum| sum.checked_sub(distance))
+                    .ok_or(BrotliError::InvalidStream)?;
+                if source < dictionary.len() {
+                    dictionary[source]
+                } else {
+                    output
+                        .distance(distance)
+                        .ok_or(BrotliError::InvalidStream)?
+                }
+            }
+            GeneratedCopySource::StaticDictionary => {
+
+                let copied = copy_len
+                    .checked_sub(copy_remaining)
+                    .ok_or(BrotliError::InvalidStream)?;
+                let command_start = output
+                    .len()
+                    .checked_sub(copied)
+                    .ok_or(BrotliError::InvalidStream)?;
+                let dict_ref = static_dictionary_ref(copy_len, distance, command_start)
+                    .ok_or(BrotliError::DictionaryRequired)?;
+                let word =
+                    normative_static_dictionary_word(dict_ref).ok_or(BrotliError::InvalidStream)?;
+                *word.get(copied).ok_or(BrotliError::InvalidStream)?
+            }
+            GeneratedCopySource::History => {
+                let committed = state
+                    .pending_command
+                    .as_ref()
+                    .ok_or(BrotliError::InvalidStream)?
+                    .distance_cache_committed;
+                if !committed {
+                    state.distance_cache.push(distance);
+                    state
+                        .pending_command
+                        .as_mut()
+                        .ok_or(BrotliError::InvalidStream)?
+                        .distance_cache_committed = true;
+                }
+                output
+                    .distance(distance)
+                    .ok_or(BrotliError::InvalidStream)?
+            }
+        };
+
+        if output.push_step(byte, quota)?.is_some() {
+            return Ok(GeneratedStepOutcome::NeedOutput);
+        }
+        state.consume_copy_byte()?;
+
+        if copy_source == GeneratedCopySource::SuppliedDictionary {
+            let pending = state
+                .pending_command
+                .as_ref()
+                .ok_or(BrotliError::InvalidStream)?;
+            if pending.copy_remaining == 0 {
+                state.distance_cache.push(distance);
+            }
+        }
+        Ok(GeneratedStepOutcome::EmittedByte)
+    }
+
+    fn step(&mut self, max_bytes: usize) -> Result<GeneratedStepOutcome, BrotliError> {
+        if self.finished {
+            return Ok(GeneratedStepOutcome::Complete);
+        }
+        let mut quota = OutputQuota::new(max_bytes);
+        loop {
+            if quota.remaining == 0 {
+                return Ok(GeneratedStepOutcome::NeedOutput);
+            }
+            if self.meta_block.is_none() {
+                if !self.begin_meta_block()? {
+                    self.bit_reader.terminal_member_end()?;
+                    self.finished = true;
+                    return Ok(GeneratedStepOutcome::Complete);
+                }
+            }
+
+            let (block_end, is_last, pending) = {
+                let state = self.meta_block.as_ref().ok_or(BrotliError::InvalidStream)?;
+                (state.block_end, self.member_is_last, state.pending_command)
+            };
+            if self.output.len() == block_end {
+                if pending.is_some() {
+                    return Err(BrotliError::InvalidStream);
+                }
+                self.meta_block = None;
+                if is_last {
+                    self.bit_reader.terminal_member_end()?;
+                    self.finished = true;
+                    return Ok(GeneratedStepOutcome::Complete);
+                }
+                continue;
+            }
+            if self.output.len() > block_end {
+                return Err(BrotliError::InvalidStream);
+            }
+
+            if pending.is_none() {
+                self.begin_command()?;
+                continue;
+            }
+            let pending = pending.ok_or(BrotliError::InvalidStream)?;
+            if pending.insert_remaining > 0 {
+                self.emit_literal_byte(&mut quota)?;
+                continue;
+            }
+            if pending.copy_remaining == 0 {
+                self.meta_block
+                    .as_mut()
+                    .ok_or(BrotliError::InvalidStream)?
+                    .pending_command = None;
+                continue;
+            }
+            self.emit_copy_byte(&mut quota)?;
+            let complete = self
+                .meta_block
+                .as_ref()
+                .and_then(|state| state.pending_command)
+                .ok_or(BrotliError::InvalidStream)?
+                .is_complete();
+            if complete {
+                self.meta_block
+                    .as_mut()
+                    .ok_or(BrotliError::InvalidStream)?
+                    .pending_command = None;
+            }
+        }
+    }
+}
+
+pub struct GeneratedBrotliStreamDecoder<'a> {
+    cursor: GeneratedDecoderCursor<'a>,
+}
+
+impl<'a> GeneratedBrotliStreamDecoder<'a> {
+    pub fn new(data: &'a [u8], dictionary: &'a [u8]) -> Result<Self, BrotliError> {
+        Ok(Self {
+            cursor: GeneratedDecoderCursor::new_streaming(data, dictionary)?,
+        })
+    }
+
+    pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, BrotliError> {
+        if max_bytes == 0 {
+            return Err(BrotliError::InvalidStream);
+        }
+        if self.cursor.finished {
+            return Ok(None);
+        }
+        self.cursor.step(max_bytes)?;
+        let chunk = self.cursor.output.drain_bytes();
+        if chunk.is_empty() && self.cursor.finished {
+            Ok(None)
+        } else {
+            Ok(Some(chunk))
+        }
+    }
+}
+
+pub struct OwnedGeneratedBrotliStreamDecoder {
+    cursor: GeneratedDecoderCursor<'static>,
+}
+
+impl OwnedGeneratedBrotliStreamDecoder {
+    pub fn new(data: Vec<u8>, dictionary: Vec<u8>) -> Result<Self, BrotliError> {
+        Ok(Self {
+            cursor: GeneratedDecoderCursor::new_owned_streaming(data, dictionary)?,
+        })
+    }
+
+    pub fn admit_generated_member(&mut self) -> Result<(), BrotliError> {
+        if self.cursor.finished {
+            return Ok(());
+        }
+        if self.cursor.meta_block.is_none() && !self.cursor.begin_meta_block()? {
+            self.cursor.finished = true;
+            return Ok(());
+        }
+        self.cursor.begin_command()
+    }
+
+    pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, BrotliError> {
+        if max_bytes == 0 {
+            return Err(BrotliError::InvalidStream);
+        }
+        if self.cursor.finished {
+            return Ok(None);
+        }
+        self.cursor.step(max_bytes)?;
+        let chunk = self.cursor.output.drain_bytes();
+        if chunk.is_empty() && self.cursor.finished {
+            Ok(None)
+        } else {
+            Ok(Some(chunk))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingGeneratedCommand {
+    insert_remaining: usize,
+    copy_remaining: usize,
+    copy_len: usize,
+    explicit_distance: bool,
+    distance: Option<usize>,
+    copy_source: Option<GeneratedCopySource>,
+    distance_cache_committed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeneratedCopySource {
+    SuppliedDictionary,
+    StaticDictionary,
+    History,
+}
+
+impl PendingGeneratedCommand {
+    fn new(insert_remaining: usize, copy_remaining: usize, explicit_distance: bool) -> Self {
+        Self {
+            insert_remaining,
+            copy_remaining,
+            copy_len: copy_remaining,
+            explicit_distance,
+            distance: None,
+            copy_source: None,
+            distance_cache_committed: false,
+        }
+    }
+
+    fn consume_insert_byte(&mut self) -> Result<(), BrotliError> {
+        self.insert_remaining = self
+            .insert_remaining
+            .checked_sub(1)
+            .ok_or(BrotliError::InvalidStream)?;
+        Ok(())
+    }
+
+    fn consume_copy_byte(&mut self) -> Result<(), BrotliError> {
+        self.copy_remaining = self
+            .copy_remaining
+            .checked_sub(1)
+            .ok_or(BrotliError::InvalidStream)?;
+        Ok(())
+    }
+
+    fn is_complete(self) -> bool {
+        self.insert_remaining == 0 && self.copy_remaining == 0
+    }
+}
+
+impl GeneratedMetaBlockState {
+    fn read(
+        br: &mut BitReader<'_>,
+        out: &GeneratedOutput,
+        is_last: bool,
+    ) -> Result<Self, BrotliError> {
+        let mlen = read_generated_meta_block_length(br)?;
+        let is_uncompressed = !is_last && br.read_bit()?;
+        if is_uncompressed {
+            return Err(BrotliError::UnsupportedStream);
+        }
+        let literal_block_types = decode_block_type_count(br)?;
+        let literal_blocks = BlockTypeState::read(br, literal_block_types)?;
+        let command_block_types = decode_block_type_count(br)?;
+        let command_blocks = BlockTypeState::read(br, command_block_types)?;
+        let distance_block_types = decode_block_type_count(br)?;
+        let distance_blocks = BlockTypeState::read(br, distance_block_types)?;
+        let npostfix = br.read_bits(2)? as u8;
+        let ndirect = (br.read_bits(4)? as u16) << npostfix;
+        let literal_context_modes = (0..literal_block_types)
+            .map(|_| br.read_bits(2))
+            .collect::<Result<Vec<_>, _>>()?;
+        let literal_context_map =
+            decode_context_map(br, literal_block_types * BROTLI_LITERAL_CONTEXTS)?;
+        let distance_context_map = decode_context_map(br, distance_block_types * 4)?;
+        let literal_codes = (0..=literal_context_map.iter().copied().max().unwrap_or(0))
+            .map(|_| decode_prefix_codes(br, 256))
+            .collect::<Result<Vec<_>, _>>()?;
+        let command_codes = (0..command_block_types)
+            .map(|_| decode_prefix_codes(br, 704))
+            .collect::<Result<Vec<_>, _>>()?;
+        let distance_codes = (0..=distance_context_map.iter().copied().max().unwrap_or(0))
+            .map(|_| {
+                decode_prefix_codes(
+                    br,
+                    DistanceProfile { ndirect, npostfix }.distance_alphabet_size(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let block_end = out
+            .len()
+            .checked_add(mlen)
+            .ok_or(BrotliError::OutputTooLarge)?;
+        if block_end > out.max_output {
+            return Err(BrotliError::OutputTooLarge);
+        }
+        Ok(Self {
+            block_end,
+            literal_blocks,
+            command_blocks,
+            distance_blocks,
+            npostfix,
+            ndirect,
+            literal_context_modes,
+            literal_context_map,
+            distance_context_map,
+            literal_codes,
+            command_codes,
+            distance_codes,
+            distance_cache: BrotliDistanceCache::new(),
+            pending_command: None,
+        })
+    }
+
+    fn consume_copy_byte(&mut self) -> Result<(), BrotliError> {
+        let pending = self
+            .pending_command
+            .as_mut()
+            .ok_or(BrotliError::InvalidStream)?;
+        pending.consume_copy_byte()
+    }
+
+    fn begin_command(&mut self, br: &mut BitReader<'_>) -> Result<(), BrotliError> {
+        if self.pending_command.is_some() {
+            return Err(BrotliError::InvalidStream);
+        }
+        let command_tree = self.command_blocks.next(br)?;
         let command_symbol = read_canonical_symbol(
             br,
-            command_codes
+            self.command_codes
                 .get(command_tree)
                 .ok_or(BrotliError::InvalidStream)?,
         )?;
         let (insert_code, copy_code, explicit_distance) =
             decode_insert_copy_symbol(command_symbol)?;
-        if command_block_remaining == 0 {
-            return Err(BrotliError::InvalidStream);
-        }
-        command_block_remaining = command_block_remaining.saturating_sub(1);
         let insert_len = decode_length(br, insert_code, INSERT_LENGTH_RANGES)?;
         let copy_len = decode_length(br, copy_code, COPY_LENGTH_RANGES)?;
-        for _ in 0..insert_len {
-            if out.len() >= block_end {
+        self.pending_command = Some(PendingGeneratedCommand::new(
+            insert_len,
+            copy_len,
+            explicit_distance,
+        ));
+        Ok(())
+    }
+
+    fn resolve_pending_distance(&mut self, br: &mut BitReader<'_>) -> Result<usize, BrotliError> {
+        let pending = self
+            .pending_command
+            .as_ref()
+            .ok_or(BrotliError::InvalidStream)?;
+        if let Some(distance) = pending.distance {
+            return Ok(distance);
+        }
+        let distance = if pending.explicit_distance {
+            let distance_block_type = self.distance_blocks.next(br)?;
+            let map_index = distance_block_type * 4 + distance_context_id(pending.copy_len);
+            let tree = *self
+                .distance_context_map
+                .get(map_index)
+                .ok_or(BrotliError::InvalidStream)? as usize;
+            let distance_symbol = read_canonical_symbol(
+                br,
+                self.distance_codes
+                    .get(tree)
+                    .ok_or(BrotliError::InvalidStream)?,
+            )?;
+            decode_distance_with_cache(
+                br,
+                distance_symbol,
+                self.ndirect,
+                self.npostfix,
+                &self.distance_cache,
+            )?
+        } else {
+            self.distance_cache
+                .front()
+                .ok_or(BrotliError::InvalidStream)?
+        };
+        self.pending_command
+            .as_mut()
+            .ok_or(BrotliError::InvalidStream)?
+            .distance = Some(distance);
+        Ok(distance)
+    }
+}
+
+fn decode_generated_meta_block(
+    br: &mut BitReader<'_>,
+    out: &mut GeneratedOutput,
+    dictionary: &[u8],
+    is_last: bool,
+) -> Result<(), BrotliError> {
+    let mut state = GeneratedMetaBlockState::read(br, out, is_last)?;
+
+    while out.len() < state.block_end {
+        state.begin_command(br)?;
+        while state
+            .pending_command
+            .as_ref()
+            .ok_or(BrotliError::InvalidStream)?
+            .insert_remaining
+            > 0
+        {
+            if out.len() >= state.block_end {
                 return Err(BrotliError::InvalidStream);
             }
-            let prev = out.last().copied().unwrap_or(0);
-            let tree = literal_context_map[literal_context_id(prev)] as usize;
+            let p1 = out.last().unwrap_or(0);
+            let p2 = out.distance(2).unwrap_or(0);
+            let literal_block_type = state.literal_blocks.next(br)?;
+            let mode = *state
+                .literal_context_modes
+                .get(literal_block_type)
+                .ok_or(BrotliError::InvalidStream)?;
+            let context = literal_context_id_for_mode(mode, p1, p2)?;
+            let map_index = literal_block_type * BROTLI_LITERAL_CONTEXTS + context;
+            let tree = *state
+                .literal_context_map
+                .get(map_index)
+                .ok_or(BrotliError::InvalidStream)? as usize;
             let literal = read_canonical_symbol(
                 br,
-                literal_codes.get(tree).ok_or(BrotliError::InvalidStream)?,
+                state
+                    .literal_codes
+                    .get(tree)
+                    .ok_or(BrotliError::InvalidStream)?,
             )?;
             if literal > u8::MAX as u16 {
                 return Err(BrotliError::InvalidStream);
             }
-            out.push(literal as u8);
+            out.push(literal as u8)?;
+            let pending = state
+                .pending_command
+                .as_mut()
+                .ok_or(BrotliError::InvalidStream)?;
+            pending.consume_insert_byte()?;
         }
-        if out.len() == block_end {
-            break;
+        if out.len() == state.block_end {
+            return Ok(());
         }
-        let distance = if explicit_distance {
-            let distance_symbol = read_canonical_symbol(br, &distance_codes)?;
-            decode_distance_with_cache(br, distance_symbol, ndirect, npostfix, &distance_cache)?
-        } else {
-            distance_cache.front().ok_or(BrotliError::InvalidStream)?
-        };
+        let distance = state.resolve_pending_distance(br)?;
         if distance == 0 {
             return Err(BrotliError::InvalidStream);
         }
-        if distance > out.len() {
-            let dict_ref = static_dictionary_ref(copy_len, distance, out.len())
-                .ok_or(BrotliError::InvalidStream)?;
-            let word = exact_static_dictionary_word(
-                dict_ref.length,
-                dict_ref.index,
-                dict_ref.transform_id,
-            )
-            .ok_or(BrotliError::InvalidStream)?;
-            if out.len() + word.len() > block_end {
-                return Err(BrotliError::InvalidStream);
-            }
-            out.extend_from_slice(word);
-        } else {
-            distance_cache.push(distance);
-            for _ in 0..copy_len {
-                if out.len() >= block_end {
+        if distance > out.len() && distance <= dictionary.len() + out.len() {
+            while state
+                .pending_command
+                .as_ref()
+                .ok_or(BrotliError::InvalidStream)?
+                .copy_remaining
+                > 0
+            {
+                if out.len() >= state.block_end {
                     return Err(BrotliError::InvalidStream);
                 }
-                let b = out[out.len() - distance];
-                out.push(b);
+                let source = dictionary.len() + out.len() - distance;
+                let byte = if source < dictionary.len() {
+                    dictionary[source]
+                } else {
+                    out.distance(distance).ok_or(BrotliError::InvalidStream)?
+                };
+                out.push(byte)?;
+                state.consume_copy_byte()?;
+            }
+            state.distance_cache.push(distance);
+        } else if distance > out.len() {
+            let copy_len = state
+                .pending_command
+                .as_ref()
+                .ok_or(BrotliError::InvalidStream)?
+                .copy_len;
+            let dict_ref = static_dictionary_ref(copy_len, distance, out.len())
+                .ok_or(BrotliError::DictionaryRequired)?;
+            let word =
+                normative_static_dictionary_word(dict_ref).ok_or(BrotliError::InvalidStream)?;
+            if out.len() + word.len() > state.block_end {
+                return Err(BrotliError::InvalidStream);
+            }
+            for byte in word {
+                out.push(byte)?;
+                state.consume_copy_byte()?;
+            }
+        } else {
+            state.distance_cache.push(distance);
+            while state
+                .pending_command
+                .as_ref()
+                .ok_or(BrotliError::InvalidStream)?
+                .copy_remaining
+                > 0
+            {
+                if out.len() >= state.block_end {
+                    return Err(BrotliError::InvalidStream);
+                }
+                let b = out.distance(distance).ok_or(BrotliError::InvalidStream)?;
+                out.push(b)?;
+                state.consume_copy_byte()?;
             }
         }
-        if command_block_remaining == 0 && command_block_types == 2 && out.len() < block_end {
-            let block_type_symbol = read_canonical_symbol(
-                br,
-                command_block_type_codes
-                    .as_ref()
-                    .ok_or(BrotliError::InvalidStream)?,
-            )?;
-            if block_type_symbol != 1 {
-                return Err(BrotliError::UnsupportedStream);
-            }
-            command_tree = 1;
-            let length_symbol = read_canonical_symbol(
-                br,
-                command_block_length_codes
-                    .as_ref()
-                    .ok_or(BrotliError::InvalidStream)?,
-            )?;
-            command_block_remaining = decode_length(br, length_symbol, BLOCK_LENGTH_RANGES)?;
+        if !state
+            .pending_command
+            .ok_or(BrotliError::InvalidStream)?
+            .is_complete()
+        {
+            return Err(BrotliError::InvalidStream);
         }
+        state.pending_command = None;
     }
     Ok(())
 }
 
-fn decode_block_type_count(br: &mut BitReader<'_>) -> Result<usize, BrotliError> {
-    if !br.read_bit()? {
-        return Ok(1);
-    }
-    Ok(br.read_bits(3)? as usize + 2)
-}
+fn read_generated_meta_block_length(br: &mut BitReader<'_>) -> Result<usize, BrotliError> {
+    let mnibbles_code = br.read_bits(2)?;
 
-fn decode_context_map(
-    br: &mut BitReader<'_>,
-    size: usize,
-) -> Result<[u8; BROTLI_LITERAL_CONTEXTS], BrotliError> {
-    if size != BROTLI_LITERAL_CONTEXTS {
+    if mnibbles_code == 3 {
         return Err(BrotliError::UnsupportedStream);
     }
+    let mlen_bits = (mnibbles_code as u8 + 4) * 4;
+    Ok(br.read_bits(mlen_bits)? as usize + 1)
+}
+
+fn decode_block_type_count(br: &mut BitReader<'_>) -> Result<usize, BrotliError> {
+    Ok(usize::from(read_var_len_uint8(br)?) + 1)
+}
+
+fn decode_context_map(br: &mut BitReader<'_>, size: usize) -> Result<Vec<u8>, BrotliError> {
+    if size == 0 {
+        return Err(BrotliError::InvalidStream);
+    }
     let num_trees = read_var_len_uint8(br)? + 1;
-    let mut map = [0u8; BROTLI_LITERAL_CONTEXTS];
+    let mut map = vec![0u8; size];
     if num_trees == 1 {
         return Ok(map);
     }
@@ -5729,19 +6873,36 @@ fn decode_context_map(
     } else {
         0
     };
-    if max_run_length_prefix != 0 {
-        return Err(BrotliError::UnsupportedStream);
-    }
-    let map_codes = decode_prefix_codes(br, num_trees as u16)?;
-    for slot in map.iter_mut() {
+    let map_codes = decode_prefix_codes(br, u16::from(num_trees + max_run_length_prefix))?;
+    let mut index = 0usize;
+    while index < map.len() {
         let symbol = read_canonical_symbol(br, &map_codes)?;
-        if symbol >= num_trees as u16 {
+        if symbol == 0 {
+            map[index] = 0;
+            index += 1;
+        } else if symbol <= u16::from(max_run_length_prefix) {
+            let run = (1usize << symbol) + br.read_bits(symbol as u8)? as usize;
+            let end = index.checked_add(run).ok_or(BrotliError::InvalidStream)?;
+            if end > map.len() {
+                return Err(BrotliError::InvalidStream);
+            }
+            index = end;
+        } else if symbol < u16::from(num_trees + max_run_length_prefix) {
+            map[index] = (symbol - u16::from(max_run_length_prefix)) as u8;
+            index += 1;
+        } else {
             return Err(BrotliError::InvalidStream);
         }
-        *slot = symbol as u8;
     }
     if br.read_bit()? {
-        return Err(BrotliError::UnsupportedStream);
+        let mut mtf = (0..num_trees).collect::<Vec<_>>();
+        for value in &mut map {
+            let position = usize::from(*value);
+            let selected = *mtf.get(position).ok_or(BrotliError::InvalidStream)?;
+            *value = selected;
+            mtf.copy_within(0..position, 1);
+            mtf[0] = selected;
+        }
     }
     Ok(map)
 }
@@ -5772,12 +6933,12 @@ fn decode_prefix_codes(
         .enumerate()
         .filter_map(|(symbol, &len)| (len != 0).then_some((symbol as u16, len)))
         .collect();
-    canonical_codes(&ComplexPrefixCode {
+    let codes = canonical_codes(&ComplexPrefixCode {
         alphabet_size,
         max_bits: 15,
         code_lengths,
-    })
-    .ok_or(BrotliError::InvalidStream)
+    });
+    codes.ok_or(BrotliError::InvalidStream)
 }
 
 fn decode_simple_prefix_codes(
@@ -5820,44 +6981,45 @@ fn decode_complex_prefix_lengths(
     alphabet_size: u16,
     hskip: u32,
 ) -> Result<Vec<u8>, BrotliError> {
-    if hskip != 0 {
+    if !matches!(hskip, 0 | 2 | 3) {
         return Err(BrotliError::UnsupportedStream);
     }
     let mut code_length_lengths = vec![0u8; 18];
     let mut kraft = 0u32;
-    let mut read_any = false;
-    for &symbol in &BROTLI_CODE_LENGTH_CODE_ORDER {
+    let mut nonzero = 0usize;
+    for &symbol in BROTLI_CODE_LENGTH_CODE_ORDER.iter().skip(hskip as usize) {
         let len = read_code_length_code_length(br)?;
         code_length_lengths[symbol as usize] = len;
         if len != 0 {
             kraft += 32u32 >> len;
-            read_any = true;
+            nonzero += 1;
             if kraft == 32 {
-                break;
+                if nonzero >= 2 {
+                    break;
+                }
             }
             if kraft > 32 {
                 return Err(BrotliError::InvalidStream);
             }
-        } else if read_any && kraft == 32 {
-            break;
         }
     }
-    if kraft != 32 {
+    if nonzero == 0 || (nonzero >= 2 && kraft != 32) {
         return Err(BrotliError::InvalidStream);
     }
-    let code_length_codes = canonical_codes(&ComplexPrefixCode {
-        alphabet_size: 18,
-        max_bits: 5,
-        code_lengths: code_length_lengths
+    let code_length_codes = canonical_codes_allowing_single_zero(
+        18,
+        code_length_lengths
             .iter()
             .enumerate()
             .filter_map(|(symbol, &len)| (len != 0).then_some((symbol as u16, len)))
             .collect(),
-    })
+    )
     .ok_or(BrotliError::InvalidStream)?;
 
     let mut lengths = Vec::with_capacity(alphabet_size as usize);
     let mut target_kraft = 0u32;
+    let mut previous_length = 8u8;
+    let mut repeated: Option<(u16, usize)> = None;
     while target_kraft < (1u32 << 15) {
         let symbol = read_canonical_symbol(br, &code_length_codes)?;
         match symbol {
@@ -5866,22 +7028,49 @@ fn decode_complex_prefix_lengths(
                 lengths.push(len);
                 if len != 0 {
                     target_kraft += 1u32 << (15 - len);
+                    previous_length = len;
                 }
+                repeated = None;
             }
             16 => {
-                let prev = *lengths.last().ok_or(BrotliError::InvalidStream)?;
-                if prev == 0 {
-                    return Err(BrotliError::InvalidStream);
+                let base = 3 + br.read_bits(2)? as usize;
+                let repeat = match repeated {
+                    Some((16, prior)) => 4 * (prior - 2) + base,
+                    _ => base,
+                };
+                if let Some((16, prior)) = repeated {
+                    lengths.truncate(
+                        lengths
+                            .len()
+                            .checked_sub(prior)
+                            .ok_or(BrotliError::InvalidStream)?,
+                    );
+                    target_kraft = target_kraft
+                        .checked_sub((prior as u32) * (1u32 << (15 - previous_length)))
+                        .ok_or(BrotliError::InvalidStream)?;
                 }
-                let repeat = 3 + br.read_bits(2)? as usize;
                 for _ in 0..repeat {
-                    lengths.push(prev);
-                    target_kraft += 1u32 << (15 - prev);
+                    lengths.push(previous_length);
+                    target_kraft += 1u32 << (15 - previous_length);
                 }
+                repeated = Some((16, repeat));
             }
             17 => {
-                let repeat = 3 + br.read_bits(3)? as usize;
+                let base = 3 + br.read_bits(3)? as usize;
+                let repeat = match repeated {
+                    Some((17, prior)) => 8 * (prior - 2) + base,
+                    _ => base,
+                };
+                if let Some((17, prior)) = repeated {
+                    lengths.truncate(
+                        lengths
+                            .len()
+                            .checked_sub(prior)
+                            .ok_or(BrotliError::InvalidStream)?,
+                    );
+                }
                 lengths.resize(lengths.len() + repeat, 0);
+                repeated = Some((17, repeat));
             }
             _ => return Err(BrotliError::InvalidStream),
         }
@@ -6085,8 +7274,9 @@ impl BitWriter {
     }
 }
 
+#[derive(Clone)]
 struct BitReader<'a> {
-    data: &'a [u8],
+    data: Cow<'a, [u8]>,
     byte: usize,
     bit: u8,
 }
@@ -6094,7 +7284,15 @@ struct BitReader<'a> {
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self {
-            data,
+            data: Cow::Borrowed(data),
+            byte: 0,
+            bit: 0,
+        }
+    }
+
+    fn new_owned(data: Vec<u8>) -> BitReader<'static> {
+        BitReader {
+            data: Cow::Owned(data),
             byte: 0,
             bit: 0,
         }
@@ -6130,7 +7328,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn read_aligned_bytes(&mut self, len: usize) -> Result<&'a [u8], BrotliError> {
+    fn read_aligned_bytes(&mut self, len: usize) -> Result<Vec<u8>, BrotliError> {
         if self.bit != 0 {
             return Err(BrotliError::InvalidStream);
         }
@@ -6141,7 +7339,7 @@ impl<'a> BitReader<'a> {
         if end > self.data.len() {
             return Err(BrotliError::UnexpectedEnd);
         }
-        let bytes = &self.data[self.byte..end];
+        let bytes = self.data[self.byte..end].to_vec();
         self.byte = end;
         Ok(bytes)
     }
@@ -6160,11 +7358,235 @@ impl<'a> BitReader<'a> {
         }
         self.data[self.byte + 1..].iter().all(|&b| b == 0)
     }
+
+    fn terminal_member_end(&self) -> Result<usize, BrotliError> {
+        if self.byte >= self.data.len() {
+            return Ok(self.data.len());
+        }
+        if self.bit != 0 {
+            let mask = !((1u8 << self.bit) - 1);
+            if self.data[self.byte] & mask != 0 {
+                return Err(BrotliError::InvalidStream);
+            }
+            return Ok(self.byte + 1);
+        }
+        Ok(self.byte)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_retains_only_the_bounded_copy_window() {
+        let mut history = BrotliHistory::new(3);
+        for byte in b"abcd" {
+            history.push(*byte);
+        }
+        assert_eq!(history.produced, 4);
+        assert_eq!(history.distance(1), Some(b'd'));
+        assert_eq!(history.distance(3), Some(b'b'));
+        assert_eq!(history.distance(4), None);
+    }
+
+    #[test]
+    fn generated_output_uses_window_history_for_backward_copies() {
+        let mut output = GeneratedOutput::new(1, 4);
+        output.push(b'a').unwrap();
+        output.push(b'b').unwrap();
+        output.push(b'c').unwrap();
+
+        assert_eq!(output.len(), 3);
+        assert_eq!(output.distance(1), Some(b'c'));
+        assert_eq!(output.distance(2), Some(b'b'));
+        assert_eq!(output.distance(3), None);
+        assert_eq!(output.into_bytes(), b"abc");
+    }
+
+    #[test]
+    fn generated_output_enforces_its_declared_one_shot_ceiling() {
+        let mut output = GeneratedOutput::new(16, 2);
+        output.push(b'a').unwrap();
+        output.push(b'b').unwrap();
+        assert_eq!(output.push(b'c'), Err(BrotliError::OutputTooLarge));
+        assert_eq!(output.into_bytes(), b"ab");
+    }
+
+    #[test]
+    fn generated_output_quota_yields_without_consuming_or_emitting() {
+        let mut output = GeneratedOutput::new(16, 4);
+        let mut quota = OutputQuota::new(1);
+        assert_eq!(output.push_with_quota(b'a', &mut quota), Ok(true));
+        assert_eq!(output.push_with_quota(b'b', &mut quota), Ok(false));
+        assert_eq!(output.into_bytes(), b"a");
+    }
+
+    #[test]
+    fn generated_output_reports_quota_exhaustion_as_need_output() {
+        let mut output = GeneratedOutput::new(16, 4);
+        let mut quota = OutputQuota::new(0);
+        assert_eq!(
+            output.push_step(b'a', &mut quota),
+            Ok(Some(GeneratedStepOutcome::NeedOutput))
+        );
+        assert_eq!(output.into_bytes(), b"");
+    }
+
+    #[test]
+    fn generated_cursor_owns_window_and_dictionary_at_construction() {
+        let cursor = GeneratedDecoderCursor::new(&[0x3b], b"prefix", 32).unwrap();
+        assert_eq!(cursor.output.max_output, 32);
+        assert_eq!(cursor.dictionary.as_ref(), b"prefix");
+        assert!(cursor.meta_block.is_none());
+        assert!(!cursor.member_is_last);
+        assert!(cursor.bit_reader.byte <= 1);
+    }
+
+    #[test]
+    fn generated_cursor_records_empty_final_member_before_padding_validation() {
+        let mut cursor = GeneratedDecoderCursor::new(&[0x3b], &[], 32).unwrap();
+        assert_eq!(cursor.begin_meta_block(), Ok(false));
+        assert!(cursor.member_is_last);
+        assert!(cursor.meta_block.is_none());
+        assert!(cursor.bit_reader.remaining_fill_bits_are_zero());
+    }
+
+    #[test]
+    fn generated_cursor_refuses_command_admission_after_empty_final_member() {
+        let mut cursor = GeneratedDecoderCursor::new(&[0x3b], &[], 32).unwrap();
+        assert_eq!(cursor.begin_command(), Err(BrotliError::InvalidStream));
+        assert!(cursor.member_is_last);
+        assert!(cursor.meta_block.is_none());
+    }
+
+    #[test]
+    fn generated_cursor_yields_before_literal_state_is_touched() {
+        let mut cursor = GeneratedDecoderCursor::new(&[0x3b], &[], 32).unwrap();
+        let before = cursor.bit_reader.clone();
+        let mut quota = OutputQuota::new(0);
+        assert_eq!(
+            cursor.emit_literal_byte(&mut quota),
+            Ok(GeneratedStepOutcome::NeedOutput)
+        );
+        assert_eq!(cursor.bit_reader.byte, before.byte);
+        assert_eq!(cursor.bit_reader.bit, before.bit);
+        assert!(cursor.meta_block.is_none());
+    }
+
+    #[test]
+    fn generated_cursor_yields_before_copy_state_is_touched() {
+        let mut cursor = GeneratedDecoderCursor::new(&[0x3b], &[], 32).unwrap();
+        let before = cursor.bit_reader.clone();
+        let mut quota = OutputQuota::new(0);
+        assert_eq!(
+            cursor.emit_copy_byte(&mut quota),
+            Ok(GeneratedStepOutcome::NeedOutput)
+        );
+        assert_eq!(cursor.bit_reader.byte, before.byte);
+        assert_eq!(cursor.bit_reader.bit, before.bit);
+        assert!(cursor.meta_block.is_none());
+    }
+
+    #[test]
+    fn generated_cursor_resumes_one_byte_at_a_time_to_member_completion() {
+        let expected = b"alpha alpha alpha alpha alpha alpha alpha alpha ";
+        let commands = lower_lz77_commands(expected, 0, 0);
+        let profile = single_block_complex_prefix_profile(expected, &commands).unwrap();
+        let plan = single_block_compressed_stream_plan_with_header(
+            expected, &commands, &profile, true, true,
+        )
+        .unwrap();
+        let mut bw = BitWriter::new();
+        bw.write_spans(&plan.header_spans);
+        bw.write_spans(&plan.body.prefix_spans);
+        bw.write_spans(&plan.body.payload_spans);
+        let encoded = bw.finish();
+
+        let mut cursor = GeneratedDecoderCursor::new(&encoded, &[], expected.len()).unwrap();
+        while cursor.step(1).unwrap() == GeneratedStepOutcome::NeedOutput {}
+        assert!(cursor.finished);
+        assert_eq!(cursor.output.into_bytes(), expected);
+    }
+
+    #[test]
+    fn generated_stream_decoder_drains_bounded_chunks_without_losing_history() {
+        let expected = b"alpha alpha alpha alpha alpha alpha alpha alpha ";
+        let commands = lower_lz77_commands(expected, 0, 0);
+        let profile = single_block_complex_prefix_profile(expected, &commands).unwrap();
+        let plan = single_block_compressed_stream_plan_with_header(
+            expected, &commands, &profile, true, true,
+        )
+        .unwrap();
+        let mut bw = BitWriter::new();
+        bw.write_spans(&plan.header_spans);
+        bw.write_spans(&plan.body.prefix_spans);
+        bw.write_spans(&plan.body.payload_spans);
+        let encoded = bw.finish();
+
+        let mut decoder = GeneratedBrotliStreamDecoder::new(&encoded, &[]).unwrap();
+        let mut actual = Vec::new();
+        while let Some(chunk) = decoder.next_chunk(3).unwrap() {
+            assert!(!chunk.is_empty());
+            assert!(chunk.len() <= 3);
+            actual.extend(chunk);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn owned_generated_stream_decoder_retains_input_across_chunk_turns() {
+        let expected = b"alpha alpha alpha alpha alpha alpha alpha alpha ";
+        let commands = lower_lz77_commands(expected, 0, 0);
+        let profile = single_block_complex_prefix_profile(expected, &commands).unwrap();
+        let plan = single_block_compressed_stream_plan_with_header(
+            expected, &commands, &profile, true, true,
+        )
+        .unwrap();
+        let mut bw = BitWriter::new();
+        bw.write_spans(&plan.header_spans);
+        bw.write_spans(&plan.body.prefix_spans);
+        bw.write_spans(&plan.body.payload_spans);
+
+        let mut decoder = OwnedGeneratedBrotliStreamDecoder::new(bw.finish(), Vec::new()).unwrap();
+        let mut actual = Vec::new();
+        while let Some(chunk) = decoder.next_chunk(2).unwrap() {
+            assert!(chunk.len() <= 2);
+            actual.extend(chunk);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn generated_meta_block_length_admits_all_non_metadata_widths() {
+        for (code, value) in [(0u32, 0x0abcu32), (1, 0xabcde), (2, 0xabcdef)] {
+            let mut bw = BitWriter::new();
+            bw.write_bits(code, 2);
+            bw.write_bits(value, (code as u8 + 4) * 4);
+            let bytes = bw.finish();
+            let mut br = BitReader::new(&bytes);
+            assert_eq!(
+                read_generated_meta_block_length(&mut br),
+                Ok(value as usize + 1),
+                "MNIBBLES code {code}"
+            );
+        }
+
+        let mut br = BitReader::new(&[0b0000_0011]);
+        assert_eq!(
+            read_generated_meta_block_length(&mut br),
+            Err(BrotliError::UnsupportedStream)
+        );
+    }
+
+    #[test]
+    fn bit_reader_snapshot_resumes_at_the_same_bit_boundary() {
+        let mut reader = BitReader::new(&[0b1011_0101, 0b0101_1010]);
+        assert_eq!(reader.read_bits(5), Ok(0b1_0101));
+        let mut snapshot = reader.clone();
+        assert_eq!(reader.read_bits(7), snapshot.read_bits(7));
+        assert_eq!(reader.read_bits(4), snapshot.read_bits(4));
+    }
 
     #[test]
     fn decodes_empty_kats() {
@@ -8864,6 +10286,36 @@ mod tests {
     }
 
     #[test]
+    fn normative_static_dictionary_resolves_any_valid_coordinate() {
+        let output_before_copy = 100usize;
+        let distance = output_before_copy + 1 + (8 << BROTLI_STATIC_NDBITS[5]) + 722;
+        let reference = static_dictionary_ref(5, distance, output_before_copy).unwrap();
+        assert_eq!(reference.index, 722);
+        assert_eq!(reference.transform_id, 8);
+        assert_eq!(
+            normative_static_dictionary_word(reference).unwrap(),
+            b" join of "
+        );
+    }
+
+    #[test]
+    fn signed_literal_context_matches_rfc_lut2_boundaries() {
+        assert_eq!(signed_context_bucket(0), 0);
+        assert_eq!(signed_context_bucket(15), 1);
+        assert_eq!(signed_context_bucket(16), 2);
+        assert_eq!(signed_context_bucket(63), 2);
+        assert_eq!(signed_context_bucket(64), 3);
+        assert_eq!(signed_context_bucket(127), 3);
+        assert_eq!(signed_context_bucket(128), 4);
+        assert_eq!(signed_context_bucket(191), 4);
+        assert_eq!(signed_context_bucket(192), 5);
+        assert_eq!(signed_context_bucket(239), 5);
+        assert_eq!(signed_context_bucket(240), 6);
+        assert_eq!(signed_context_bucket(254), 6);
+        assert_eq!(signed_context_bucket(255), 7);
+    }
+
+    #[test]
     fn static_dictionary_transforms_match_rfc_table_shapes() {
         assert_eq!(
             apply_dictionary_transform(b"payload", 0).unwrap(),
@@ -9274,6 +10726,11 @@ mod tests {
         expected.extend_from_slice(right);
         assert_eq!(decode(&encoded).unwrap(), expected);
 
+        let mut cursor = GeneratedDecoderCursor::new(&encoded, &[], expected.len()).unwrap();
+        while cursor.step(3).unwrap() == GeneratedStepOutcome::NeedOutput {}
+        assert!(cursor.finished);
+        assert_eq!(cursor.output.into_bytes(), expected);
+
         let mut child = match Command::new("node")
             .arg("-e")
             .arg(
@@ -9454,6 +10911,70 @@ mod tests {
         assert_eq!(
             decode(&[0xff, 0x00, 0x00, 0x00]),
             Err(BrotliError::UnsupportedStream)
+        );
+    }
+
+    #[test]
+    fn decodes_external_repeat_run_metablock() {
+        let encoded = [
+            0x1b, 0x7f, 0x00, 0xf8, 0x25, 0xc2, 0x22, 0xb1, 0x40, 0x20, 0x03,
+        ];
+        assert_eq!(decode(&encoded), Ok(vec![b'a'; 128]));
+    }
+
+    #[test]
+    fn external_repeat_run_metablock_uses_its_actual_header_alphabet() {
+        let encoded = [
+            0x1b, 0x7f, 0x00, 0xf8, 0x25, 0xc2, 0x22, 0xb1, 0x40, 0x20, 0x03,
+        ];
+        let mut br = BitReader::new(&encoded);
+        assert_eq!(read_wbits(&mut br), Ok(22));
+        assert_eq!(br.read_bit(), Ok(true));
+        assert_eq!(br.read_bit(), Ok(false));
+        assert_eq!(br.read_bits(2), Ok(0));
+        assert_eq!(br.read_bits(16), Ok(127));
+        assert_eq!(decode_block_type_count(&mut br), Ok(1));
+        let _literal_blocks = BlockTypeState::read(&mut br, 1).unwrap();
+        assert_eq!(decode_block_type_count(&mut br), Ok(1));
+        let _command_blocks = BlockTypeState::read(&mut br, 1).unwrap();
+        assert_eq!(decode_block_type_count(&mut br), Ok(1));
+        let _distance_blocks = BlockTypeState::read(&mut br, 1).unwrap();
+        assert_eq!(br.read_bits(2), Ok(3));
+        assert_eq!(br.read_bits(4), Ok(15));
+        assert_eq!(br.read_bits(2), Ok(2));
+    }
+
+    #[test]
+    fn high_entropy_admission_avoids_exhaustive_lz77_planning() {
+        let mut state = 0x6d2b_79f5u32;
+        let mut data = Vec::with_capacity(32 * 1024);
+        for _ in 0..32 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            data.push(state as u8);
+        }
+        assert!(is_likely_incompressible(&data));
+        let encoded = encode(&data, &BrotliParams::default()).unwrap();
+        assert_eq!(encoded, encode_uncompressed_blocks(&data));
+        assert_eq!(decode(&encoded).unwrap(), data);
+    }
+
+    #[test]
+    fn custom_dictionary_prefix_frame_requires_matching_history() {
+        let dictionary = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit. \n  Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. \n  Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.";
+        let input = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit. \n  Lorem ipsum dolor sit amet, consectetur adipiscing elit. \n  Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. \n  Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. \n  Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur.";
+        let params = BrotliParams::default();
+        let encoded = encode_with_dictionary(input, dictionary, &params).unwrap();
+
+        assert_eq!(
+            decode_with_dictionary_and_limit(&encoded, dictionary, MAX_OUTPUT).unwrap(),
+            input
+        );
+        assert!(encoded.len() <= encode(input, &params).unwrap().len());
+        assert!(decode_with_limit(&encoded, MAX_OUTPUT).is_err());
+        assert!(
+            decode_with_dictionary_and_limit(&encoded, b"wrong dictionary", MAX_OUTPUT).is_err()
         );
     }
 }

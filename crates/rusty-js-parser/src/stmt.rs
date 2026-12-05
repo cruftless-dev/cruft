@@ -21,7 +21,7 @@ fn using_dispose_stmt(name: &str, is_async: bool, sp: Span) -> Stmt {
         }),
         arguments: vec![
             Argument::Expr(Expr::Identifier {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 span: sp,
             }),
             Argument::Expr(Expr::BoolLiteral {
@@ -42,7 +42,7 @@ fn using_dispose_stmt(name: &str, is_async: bool, sp: Span) -> Stmt {
         call
     };
     using_var(
-        &format!("__using_dispose_result_{}_{}", sp.start, name),
+        &format!("__using_dispose_result_{}_{}", sp.start(), name),
         Some(expr),
         sp,
     )
@@ -50,7 +50,7 @@ fn using_dispose_stmt(name: &str, is_async: bool, sp: Span) -> Stmt {
 
 fn using_ident(name: &str, sp: Span) -> Expr {
     Expr::Identifier {
-        name: name.to_string(),
+        name: name.to_string().into(),
         span: sp,
     }
 }
@@ -102,7 +102,7 @@ fn using_dispose_with_suppression_stmt(
     error_name: &str,
     sp: Span,
 ) -> Stmt {
-    let dispose_error_name = format!("__using_dispose_error_{}_{}", sp.start, name);
+    let dispose_error_name = format!("__using_dispose_error_{}_{}", sp.start(), name);
     let throw_suppressed = Stmt::If {
         test: using_ident(has_error_name, sp),
         consequent: Box::new(Stmt::Throw {
@@ -142,9 +142,9 @@ fn using_dispose_with_suppression_stmt(
 }
 
 fn using_scope_try(body: Vec<Stmt>, finalizer_body: Vec<Stmt>, sp: Span, tag: &str) -> Vec<Stmt> {
-    let has_error_name = format!("__using_has_error_{}_{}", sp.start, tag);
-    let error_name = format!("__using_error_{}_{}", sp.start, tag);
-    let caught_name = format!("__using_caught_{}_{}", sp.start, tag);
+    let has_error_name = format!("__using_has_error_{}_{}", sp.start(), tag);
+    let error_name = format!("__using_error_{}_{}", sp.start(), tag);
+    let caught_name = format!("__using_caught_{}_{}", sp.start(), tag);
 
     vec![
         using_var(
@@ -245,8 +245,8 @@ pub(crate) fn desugar_using_block(body: Vec<Stmt>) -> Vec<Stmt> {
         .collect();
 
     let rest = desugar_using_block(body[i + 1..].to_vec());
-    let has_error_name = format!("__using_has_error_{}_block", sp.start);
-    let error_name = format!("__using_error_{}_block", sp.start);
+    let has_error_name = format!("__using_has_error_{}_block", sp.start());
+    let error_name = format!("__using_error_{}_block", sp.start());
     let finalizer_body: Vec<Stmt> = names
         .iter()
         .rev()
@@ -265,9 +265,9 @@ fn desugar_using_for_statement(
 ) -> Stmt {
     if !is_using_kind(init_vs.kind) {
         return Stmt::For {
-            init: Some(ForInit::Variable(init_vs)),
-            test,
-            update,
+            init: Some(Box::new(ForInit::Variable(init_vs))),
+            test: test.map(Box::new),
+            update: update.map(Box::new),
             body: Box::new(body),
             span,
         };
@@ -275,8 +275,8 @@ fn desugar_using_for_statement(
 
     let for_stmt = Stmt::For {
         init: None,
-        test,
-        update,
+        test: test.map(Box::new),
+        update: update.map(Box::new),
         body: Box::new(body),
         span,
     };
@@ -300,8 +300,8 @@ fn desugar_using_for_of_statement(
     } = left
     else {
         return Stmt::ForOf {
-            left,
-            right,
+            left: Box::new(left),
+            right: Box::new(right),
             body: Box::new(body),
             await_,
             span,
@@ -309,12 +309,12 @@ fn desugar_using_for_of_statement(
     };
     if !is_using_kind(kind) {
         return Stmt::ForOf {
-            left: ForBinding::Decl {
+            left: Box::new(ForBinding::Decl {
                 kind,
                 target,
                 span: left_span,
-            },
-            right,
+            }),
+            right: Box::new(right),
             body: Box::new(body),
             await_,
             span,
@@ -330,8 +330,8 @@ fn desugar_using_for_of_statement(
             .map(|id| id.name.clone())
             .collect(),
     };
-    let has_error_name = format!("__using_has_error_{}_forof", left_span.start);
-    let error_name = format!("__using_error_{}_forof", left_span.start);
+    let has_error_name = format!("__using_has_error_{}_forof", left_span.start());
+    let error_name = format!("__using_error_{}_forof", left_span.start());
     let finalizer_body: Vec<Stmt> = names
         .iter()
         .rev()
@@ -351,12 +351,12 @@ fn desugar_using_for_of_statement(
     };
 
     Stmt::ForOf {
-        left: ForBinding::Decl {
+        left: Box::new(ForBinding::Decl {
             kind: VariableKind::Const,
             target,
             span: left_span,
-        },
-        right,
+        }),
+        right: Box::new(right),
         body: Box::new(wrapped_body),
         await_,
         span,
@@ -365,9 +365,10 @@ fn desugar_using_for_of_statement(
 
 fn expr_to_binding_pattern(e: Expr) -> Option<BindingPattern> {
     match e {
-        Expr::Identifier { name, span } => {
-            Some(BindingPattern::Identifier(BindingIdentifier { name, span }))
-        }
+        Expr::Identifier { name, span } => Some(BindingPattern::Identifier(BindingIdentifier {
+            name: name.to_string(),
+            span,
+        })),
         Expr::Array {
             elements,
             trailing_comma_after_spread,
@@ -473,7 +474,10 @@ fn expr_to_binding_pattern(e: Expr) -> Option<BindingPattern> {
                             return None;
                         }
                         if let Expr::Identifier { name, span } = expr {
-                            rest = Some(Box::new(BindingIdentifier { name, span }));
+                            rest = Some(Box::new(BindingIdentifier {
+                                name: name.to_string(),
+                                span,
+                            }));
                         } else {
                             return None;
                         }
@@ -585,7 +589,7 @@ impl<'src> Parser<'src> {
         }
         if self.is_contextual_keyword("let") {
 
-            let pos = self.lookahead_span().end;
+            let pos = self.lookahead_span().end();
             let bytes = self.source().as_bytes();
             let (p, saw_lt) = Self::skip_ws_and_comments_track_lt(bytes, pos);
             if p < bytes.len() {
@@ -598,7 +602,7 @@ impl<'src> Parser<'src> {
             }
         }
 
-        if self.is_ident("using") && self.using_starts_declaration(self.lookahead_span().end) {
+        if self.is_ident("using") && self.using_starts_declaration(self.lookahead_span().end()) {
             return Err(
                 self.err_here("`using` declaration is not allowed as Statement body".into())
             );
@@ -616,7 +620,7 @@ impl<'src> Parser<'src> {
         if self.is_ident("function") {
             if self.allow_annex_b_function_in_substatement && !self.strict_mode {
 
-                let pos = self.lookahead_span().end;
+                let pos = self.lookahead_span().end();
                 let bytes = self.source().as_bytes();
                 let mut p = pos;
                 while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -631,7 +635,7 @@ impl<'src> Parser<'src> {
             );
         }
         if self.is_ident("async") {
-            let pos = self.lookahead_span().end;
+            let pos = self.lookahead_span().end();
             let bytes = self.source().as_bytes();
             let mut p = pos;
             while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -651,9 +655,16 @@ impl<'src> Parser<'src> {
     }
 
     pub fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
+
+        if crate::parse_deadline_exceeded() {
+            return Err(ParseError {
+                span: self.lookahead_span(),
+                message: crate::PARSE_DEADLINE_EXCEEDED.into(),
+            });
+        }
         let _profile =
             crate::parser::parse_profile::Guard::new(crate::parser::parse_profile::Kind::Statement);
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
 
         if self.is_ident("import") && !self.is_dynamic_import_call_after_import() {
             if self.next_token_text_is("typeof") {
@@ -686,7 +697,7 @@ impl<'src> Parser<'src> {
             return Ok(Stmt::Variable(v));
         }
 
-        if self.is_ident("using") && self.using_starts_declaration(self.lookahead_span().end) {
+        if self.is_ident("using") && self.using_starts_declaration(self.lookahead_span().end()) {
             let _stmt_profile = crate::parser::parse_profile::Guard::new(
                 crate::parser::parse_profile::Kind::StmtVar,
             );
@@ -735,8 +746,8 @@ impl<'src> Parser<'src> {
         }
         if self.is_ident("async") {
 
-            let async_start = self.lookahead_span().start;
-            let pos = self.lookahead_span().end;
+            let async_start = self.lookahead_span().start();
+            let pos = self.lookahead_span().end();
             let bytes = self.source().as_bytes();
             if let Some(p) = Self::skip_ws_and_comments_no_lt(bytes, pos) {
                 if Self::bytes_at_identifier_keyword(bytes, p, "function") {
@@ -1181,7 +1192,7 @@ impl<'src> Parser<'src> {
         }
 
         if let TokenKind::Ident(_) = self.current_kind() {
-            let peek_pos = self.lookahead_span().end;
+            let peek_pos = self.lookahead_span().end();
             let bytes = self.source().as_bytes();
             let mut p = peek_pos;
             while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -1232,7 +1243,7 @@ impl<'src> Parser<'src> {
                 let body = self.parse_substatement();
                 self.allow_annex_b_function_in_substatement = prev_allow;
                 let body = body?;
-                let end = body.span().start.max(self.last_span_end());
+                let end = body.span().start().max(self.last_span_end());
                 return Ok(Stmt::Labelled {
                     label: BindingIdentifier {
                         name,
@@ -1263,7 +1274,7 @@ impl<'src> Parser<'src> {
     }
 
     pub(crate) fn parse_variable_statement(&mut self) -> Result<VariableStatement, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         let kind = match self.current_kind() {
             TokenKind::Ident(s) if s == "var" => VariableKind::Var,
             TokenKind::Ident(s) if s == "let" && self.is_contextual_keyword("let") => {
@@ -1275,7 +1286,7 @@ impl<'src> Parser<'src> {
         self.bump()?;
         let mut declarators = Vec::new();
         loop {
-            let d_start = self.lookahead_span().start;
+            let d_start = self.lookahead_span().start();
             let target = {
                 let _top_profile =
                     crate::parser::parse_profile::FunctionBodyTopVariableDeclPhaseGuard::new(
@@ -1538,7 +1549,7 @@ impl<'src> Parser<'src> {
 
     pub(crate) fn await_using_starts_declaration(&self) -> bool {
         let bytes = self.source().as_bytes();
-        let mut p = self.lookahead_span().end;
+        let mut p = self.lookahead_span().end();
 
         while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
             p += 1;
@@ -1558,7 +1569,7 @@ impl<'src> Parser<'src> {
 
     fn await_using_starts_for_head_declaration(&self) -> bool {
         let bytes = self.source().as_bytes();
-        let mut p = self.lookahead_span().end;
+        let mut p = self.lookahead_span().end();
         while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
             p += 1;
         }
@@ -1617,7 +1628,7 @@ impl<'src> Parser<'src> {
         &mut self,
         is_await: bool,
     ) -> Result<VariableStatement, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         if is_await {
             self.bump()?;
         }
@@ -1631,7 +1642,7 @@ impl<'src> Parser<'src> {
         self.saw_using_declaration = true;
         let mut declarators = Vec::new();
         loop {
-            let d_start = self.lookahead_span().start;
+            let d_start = self.lookahead_span().start();
             let target = self.parse_binding_target()?;
 
             if !matches!(target, rusty_js_ast::BindingPattern::Identifier(_)) {
@@ -1678,7 +1689,7 @@ impl<'src> Parser<'src> {
             return false;
         }
         let bytes = self.source().as_bytes();
-        let p = Self::skip_ws_and_comments_allow_lt(bytes, self.lookahead_span().end);
+        let p = Self::skip_ws_and_comments_allow_lt(bytes, self.lookahead_span().end());
 
         let mut word_end = p;
         while bytes
@@ -1703,7 +1714,7 @@ impl<'src> Parser<'src> {
         is_async: bool,
         async_start: Option<usize>,
     ) -> Result<Stmt, ParseError> {
-        let start = async_start.unwrap_or_else(|| self.lookahead_span().start);
+        let start = async_start.unwrap_or_else(|| self.lookahead_span().start());
         let (is_generator, name) = {
             let _top_profile =
                 crate::parser::parse_profile::FunctionBodyTopFunctionDeclPhaseGuard::new(
@@ -2028,7 +2039,7 @@ impl<'src> Parser<'src> {
     ) -> Result<Vec<rusty_js_ast::Parameter>, ParseError> {
         let mut out = Vec::new();
         while !matches!(self.current_kind(), TokenKind::Punct(Punct::RParen)) {
-            let p_start = self.lookahead_span().start;
+            let p_start = self.lookahead_span().start();
             let rest = if matches!(self.current_kind(), TokenKind::Punct(Punct::Spread)) {
                 self.bump()?;
                 true
@@ -2052,7 +2063,7 @@ impl<'src> Parser<'src> {
             let p_end = self.last_span_end();
             out.push(rusty_js_ast::Parameter {
                 target,
-                default,
+                default: default.map(Box::new),
                 rest,
                 span: Span::new(p_start, p_end),
             });
@@ -2244,7 +2255,7 @@ impl<'src> Parser<'src> {
             self.in_disallowed = prior_in_disallowed;
         }
 
-        let out = if self.saw_using_declaration {
+        let mut out = if self.saw_using_declaration {
             let _nested_body_profile = crate::parser::parse_profile::nested_phase_guard(
                 crate::parser::parse_profile::Kind::NestedFnBodyDesugar,
             );
@@ -2255,6 +2266,7 @@ impl<'src> Parser<'src> {
         } else {
             out
         };
+        out.shrink_to_fit();
 
         self.last_body_became_strict = became_strict;
         Ok(out)
@@ -2268,28 +2280,9 @@ impl<'src> Parser<'src> {
         let mut decorators = Vec::new();
         while matches!(self.current_kind(), TokenKind::Punct(Punct::At)) {
             self.bump()?;
-
-            if let TokenKind::Ident(name) = self.current_kind().clone() {
-                if name == "cloneable" || name == "transferable" {
-                    self.bump()?;
-                    if matches!(self.current_kind(), TokenKind::Punct(Punct::LParen)) {
-                        self.bump()?;
-                        if !matches!(self.current_kind(), TokenKind::Punct(Punct::RParen)) {
-                            return Err(ParseError {
-                                span: self.lookahead_span(),
-                                message: "class decorator factory arguments are not supported"
-                                    .into(),
-                            });
-                        }
-                        self.expect_punct(Punct::RParen)?;
-                    }
-                    decorators.push(name);
-                    continue;
-                }
-            }
-
-            let _ = self.parse_left_hand_side_expression()?;
-            decorators.push("<decorator>".to_string());
+            let decorator = self.parse_left_hand_side_expression()?;
+            let span = decorator.span();
+            decorators.push(self.source()[span.start()..span.end()].trim().to_string());
         }
         Ok(decorators)
     }
@@ -2298,7 +2291,7 @@ impl<'src> Parser<'src> {
         &mut self,
         decorators: Vec<String>,
     ) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("class")?;
         let name = if let TokenKind::Ident(n) = self.current_kind().clone() {
             let _top_profile =
@@ -2379,7 +2372,7 @@ impl<'src> Parser<'src> {
         Ok(Stmt::ClassDecl {
             decorators,
             name,
-            super_class,
+            super_class: super_class.map(Box::new),
             members,
             span: Span::new(start, end),
         })
@@ -2426,10 +2419,12 @@ impl<'src> Parser<'src> {
             if matches!(self.current_kind(), TokenKind::Punct(Punct::At)) {
                 let _ = self.parse_class_decorators()?;
             }
-            let m_start = self.lookahead_span().start;
-            let is_static = if self.is_ident("static") {
+            let m_start = self.lookahead_span().start();
+            let is_static = if self.is_ident("static")
+                && !self.ident_source_has_escape(self.lookahead_span())
+            {
 
-                let pos = self.lookahead_span().end;
+                let pos = self.lookahead_span().end();
                 let bytes = self.source().as_bytes();
                 let mut p = pos;
                 while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -2478,7 +2473,10 @@ impl<'src> Parser<'src> {
                 false
             };
 
-            if self.is_ident("accessor") && !self.next_is_method_open_or_field_terminator() {
+            if self.is_ident("accessor")
+                && !self.ident_source_has_escape(self.lookahead_span())
+                && !self.next_is_method_open_or_field_terminator()
+            {
                 let _top_member_profile =
                     crate::parser::parse_profile::FunctionBodyTopClassMemberFamilyGuard::new(
                         crate::parser::parse_profile::ClassMemberFamily::Accessor,
@@ -2543,7 +2541,7 @@ impl<'src> Parser<'src> {
                     params: vec![rusty_js_ast::Parameter {
                         target: rusty_js_ast::BindingPattern::Identifier(
                             rusty_js_ast::BindingIdentifier {
-                                name: "value".to_string(),
+                                name: "value".into(),
                                 span: sp,
                             },
                         ),
@@ -2556,7 +2554,7 @@ impl<'src> Parser<'src> {
                             operator: rusty_js_ast::AssignOp::Assign,
                             target: Box::new(backing_member()),
                             value: Box::new(rusty_js_ast::Expr::Identifier {
-                                name: "value".to_string(),
+                                name: "value".into(),
                                 span: sp,
                             }),
                             span: sp,
@@ -2572,20 +2570,21 @@ impl<'src> Parser<'src> {
             let mut is_async = false;
             let mut is_generator = false;
 
-            if self.is_ident("get") {
+            if self.is_ident("get") && !self.ident_source_has_escape(self.lookahead_span()) {
 
                 if !self.next_is_method_open_or_field_terminator() {
                     self.reject_escaped_contextual_keyword("get")?;
                     self.bump()?;
                     kind = MethodKind::Getter;
                 }
-            } else if self.is_ident("set") {
+            } else if self.is_ident("set") && !self.ident_source_has_escape(self.lookahead_span()) {
                 if !self.next_is_method_open_or_field_terminator() {
                     self.reject_escaped_contextual_keyword("set")?;
                     self.bump()?;
                     kind = MethodKind::Setter;
                 }
-            } else if self.is_ident("async") {
+            } else if self.is_ident("async") && !self.ident_source_has_escape(self.lookahead_span())
+            {
                 if !self.next_is_method_open_or_field_terminator() {
                     self.reject_escaped_contextual_keyword("async")?;
                     self.bump()?;
@@ -2911,6 +2910,12 @@ impl<'src> Parser<'src> {
                         if self.expr_contains_arguments(init) {
                             return Err(ParseError {
                                 message: "class field initializer cannot contain arguments".into(),
+                                span: *span,
+                            });
+                        }
+                        if self.expr_contains_super_call(init) {
+                            return Err(ParseError {
+                                message: "class field initializer cannot contain super()".into(),
                                 span: *span,
                             });
                         }
@@ -3243,6 +3248,170 @@ impl<'src> Parser<'src> {
         self.stmts_contain_arguments(std::slice::from_ref(stmt))
     }
 
+    fn expr_contains_super_call(&self, expr: &rusty_js_ast::Expr) -> bool {
+        use rusty_js_ast::{Argument, ArrowBody, Expr, MemberProperty, ObjectKey, ObjectProperty};
+        match expr {
+            Expr::Array { elements, .. } => elements.iter().any(|e| match e {
+                rusty_js_ast::ArrayElement::Expr(e)
+                | rusty_js_ast::ArrayElement::Spread { expr: e, .. } => {
+                    self.expr_contains_super_call(e)
+                }
+                rusty_js_ast::ArrayElement::Elision { .. } => false,
+            }),
+            Expr::Object { properties, .. } => properties.iter().any(|p| match p {
+                ObjectProperty::Property { key, value, .. } => {
+                    matches!(key, ObjectKey::Computed { expr, .. } if self.expr_contains_super_call(expr))
+                        || self.expr_contains_super_call(value)
+                }
+                ObjectProperty::Spread { expr, .. } => self.expr_contains_super_call(expr),
+            }),
+            Expr::Parenthesized { expr, .. }
+            | Expr::Update { argument: expr, .. }
+            | Expr::Unary { argument: expr, .. } => self.expr_contains_super_call(expr),
+            Expr::Member {
+                object, property, ..
+            } => {
+                self.expr_contains_super_call(object)
+                    || matches!(
+                        property.as_ref(),
+                        MemberProperty::Computed { expr, .. } if self.expr_contains_super_call(expr)
+                    )
+            }
+            Expr::Call {
+                callee, arguments, ..
+            } => {
+                matches!(callee.as_ref(), Expr::Super { .. })
+                    || self.expr_contains_super_call(callee)
+                    || arguments.iter().any(|a| match a {
+                        Argument::Expr(e) | Argument::Spread { expr: e, .. } => {
+                            self.expr_contains_super_call(e)
+                        }
+                    })
+            }
+            Expr::New {
+                callee, arguments, ..
+            } => {
+                self.expr_contains_super_call(callee)
+                    || arguments.iter().any(|a| match a {
+                        Argument::Expr(e) | Argument::Spread { expr: e, .. } => {
+                            self.expr_contains_super_call(e)
+                        }
+                    })
+            }
+            Expr::Binary { left, right, .. } | Expr::Assign { target: left, value: right, .. } => {
+                self.expr_contains_super_call(left) || self.expr_contains_super_call(right)
+            }
+            Expr::Conditional {
+                test,
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.expr_contains_super_call(test)
+                    || self.expr_contains_super_call(consequent)
+                    || self.expr_contains_super_call(alternate)
+            }
+            Expr::Sequence { expressions, .. } => {
+                expressions.iter().any(|e| self.expr_contains_super_call(e))
+            }
+            Expr::Arrow { body, .. } => match body {
+                ArrowBody::Expression(e) => self.expr_contains_super_call(e),
+                ArrowBody::Block(stmts) => self.stmts_contain_super_call(stmts),
+            },
+            Expr::TemplateLiteral { expressions, .. } => {
+                expressions.iter().any(|e| self.expr_contains_super_call(e))
+            }
+            Expr::Class {
+                super_class,
+                members,
+                ..
+            } => {
+                super_class
+                    .as_deref()
+                    .is_some_and(|e| self.expr_contains_super_call(e))
+                    || members
+                        .iter()
+                        .any(|m| self.class_member_contains_super_call(m))
+            }
+            Expr::Function { .. }
+            | Expr::Identifier { .. }
+            | Expr::NullLiteral { .. }
+            | Expr::BoolLiteral { .. }
+            | Expr::NumberLiteral { .. }
+            | Expr::BigIntLiteral { .. }
+            | Expr::StringLiteral { .. }
+            | Expr::WtfStringLiteral { .. }
+            | Expr::This { .. }
+            | Expr::Super { .. }
+            | Expr::MetaProperty { .. }
+            | Expr::TemplateObject { .. }
+            | Expr::RegExp { .. }
+            | Expr::Opaque { .. } => false,
+        }
+    }
+
+    fn class_member_contains_super_call(&self, member: &rusty_js_ast::ClassMember) -> bool {
+        use rusty_js_ast::{ClassMember, ClassMemberName};
+        match member {
+            ClassMember::Field { name, init, .. } => {
+                matches!(name, ClassMemberName::Computed { expr, .. } if self.expr_contains_super_call(expr))
+                    || init
+                        .as_ref()
+                        .is_some_and(|expr| self.expr_contains_super_call(expr))
+            }
+            ClassMember::Method { name, .. } => {
+                matches!(name, ClassMemberName::Computed { expr, .. } if self.expr_contains_super_call(expr))
+            }
+            ClassMember::StaticBlock { .. } => false,
+        }
+    }
+
+    fn stmts_contain_super_call(&self, stmts: &[rusty_js_ast::Stmt]) -> bool {
+        use rusty_js_ast::Stmt;
+        stmts.iter().any(|s| match s {
+            Stmt::Variable(v) => v.declarators.iter().any(|d| {
+                d.init
+                    .as_ref()
+                    .is_some_and(|expr| self.expr_contains_super_call(expr))
+            }),
+            Stmt::Expression { expr, .. } => self.expr_contains_super_call(expr),
+            Stmt::Block { body, .. } => self.stmts_contain_super_call(body),
+            Stmt::ClassDecl {
+                super_class,
+                members,
+                ..
+            } => {
+                super_class
+                    .as_ref()
+                    .is_some_and(|e| self.expr_contains_super_call(e))
+                    || members
+                        .iter()
+                        .any(|m| self.class_member_contains_super_call(m))
+            }
+            Stmt::If {
+                test,
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.expr_contains_super_call(test)
+                    || self.stmt_contains_super_call(consequent)
+                    || alternate
+                        .as_deref()
+                        .is_some_and(|s| self.stmt_contains_super_call(s))
+            }
+            Stmt::Return { argument, .. } => argument
+                .as_ref()
+                .is_some_and(|e| self.expr_contains_super_call(e)),
+            Stmt::Throw { argument, .. } => self.expr_contains_super_call(argument),
+            _ => false,
+        })
+    }
+
+    fn stmt_contains_super_call(&self, stmt: &rusty_js_ast::Stmt) -> bool {
+        self.stmts_contain_super_call(std::slice::from_ref(stmt))
+    }
+
     fn expr_contains_await(&self, expr: &rusty_js_ast::Expr) -> bool {
         use rusty_js_ast::{Argument, Expr, MemberProperty, ObjectKey, ObjectProperty, UnaryOp};
         match expr {
@@ -3390,7 +3559,7 @@ impl<'src> Parser<'src> {
                 body,
                 ..
             } => {
-                init.as_ref().is_some_and(|init| match init {
+                init.as_ref().is_some_and(|init| match init.as_ref() {
                     ForInit::Variable(v) => v.declarators.iter().any(|d| {
                         self.binding_pattern_contains_name(&d.target, "await")
                             || d.init
@@ -3412,7 +3581,7 @@ impl<'src> Parser<'src> {
             | Stmt::ForOf {
                 left, right, body, ..
             } => {
-                (match left {
+                (match left.as_ref() {
                     ForBinding::Decl { target, .. } | ForBinding::Pattern(target) => {
                         self.binding_pattern_contains_name(target, "await")
                     }
@@ -3482,24 +3651,43 @@ impl<'src> Parser<'src> {
         labels: &mut std::collections::HashSet<String>,
     ) -> bool {
         use rusty_js_ast::Stmt;
-        stmts.iter().any(|stmt| match stmt {
-            Stmt::Labelled { label, body, .. } => {
-                !labels.insert(label.name.clone())
-                    || self.stmts_contain_duplicate_label(std::slice::from_ref(body), labels)
-            }
-            Stmt::Block { body, .. } => self.stmts_contain_duplicate_label(body, labels),
-            Stmt::If {
-                consequent,
-                alternate,
-                ..
-            } => {
-                self.stmts_contain_duplicate_label(std::slice::from_ref(consequent), labels)
-                    || alternate.as_deref().is_some_and(|stmt| {
-                        self.stmts_contain_duplicate_label(std::slice::from_ref(stmt), labels)
+        for stmt in stmts {
+
+            let mut local_labels = labels.clone();
+            let duplicate = match stmt {
+                Stmt::Labelled { label, body, .. } => {
+                    !local_labels.insert(label.name.clone())
+                        || self.stmts_contain_duplicate_label(
+                            std::slice::from_ref(body),
+                            &mut local_labels,
+                        )
+                }
+                Stmt::Block { body, .. } => {
+                    self.stmts_contain_duplicate_label(body, &mut local_labels)
+                }
+                Stmt::If {
+                    consequent,
+                    alternate,
+                    ..
+                } => {
+                    self.stmts_contain_duplicate_label(
+                        std::slice::from_ref(consequent),
+                        &mut local_labels,
+                    ) || alternate.as_deref().is_some_and(|stmt| {
+                        let mut alternate_labels = labels.clone();
+                        self.stmts_contain_duplicate_label(
+                            std::slice::from_ref(stmt),
+                            &mut alternate_labels,
+                        )
                     })
+                }
+                _ => false,
+            };
+            if duplicate {
+                return true;
             }
-            _ => false,
-        })
+        }
+        false
     }
 
     fn collect_static_block_declared_names(
@@ -3623,7 +3811,7 @@ impl<'src> Parser<'src> {
             for id in decl.target.collect_names() {
                 if let Some(first) = seen.get(id.name.as_str()) {
                     return Err(ParseError {
-                        span: Span::new(first.start, id.span.end),
+                        span: Span::new(first.start(), id.span.end()),
                         message: format!(
                             "duplicate lexical binding `{}` in for-statement head",
                             id.name
@@ -3883,7 +4071,7 @@ impl<'src> Parser<'src> {
                 self.expect_punct(Punct::RBracket)?;
                 Ok(ClassMemberName::Computed {
                     expr,
-                    span: Span::new(span.start, self.last_span_end()),
+                    span: Span::new(span.start(), self.last_span_end()),
                 })
             }
             _ => Err(self.err_here("expected class member name".into())),
@@ -3891,7 +4079,7 @@ impl<'src> Parser<'src> {
     }
 
     fn next_is_method_open_or_field_terminator(&self) -> bool {
-        let pos = self.lookahead_span().end;
+        let pos = self.lookahead_span().end();
         let bytes = self.source().as_bytes();
         let mut p = pos;
         while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
@@ -3992,7 +4180,7 @@ impl<'src> Parser<'src> {
 
     fn parse_block_statement(&mut self) -> Result<Stmt, ParseError> {
         self.enter_parse_depth()?;
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         if let Err(err) = self.expect_punct(Punct::LBrace) {
             self.leave_parse_depth();
             return Err(err);
@@ -4041,11 +4229,12 @@ impl<'src> Parser<'src> {
             return Err(err);
         }
 
-        let body = if self.saw_using_declaration {
+        let mut body = if self.saw_using_declaration {
             desugar_using_block(body)
         } else {
             body
         };
+        body.shrink_to_fit();
         let end = self.last_span_end();
         self.leave_parse_depth();
         Ok(Stmt::Block {
@@ -4055,7 +4244,7 @@ impl<'src> Parser<'src> {
     }
 
     fn skip_to_top_terminator(&mut self) -> Result<Span, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         let mut depth_paren = 0i32;
         let mut depth_brace = 0i32;
         let mut depth_bracket = 0i32;
@@ -4072,7 +4261,7 @@ impl<'src> Parser<'src> {
                     depth_brace -= 1;
 
                     if depth_brace == 0 && depth_paren == 0 && depth_bracket == 0 {
-                        let end = self.lookahead_span().end;
+                        let end = self.lookahead_span().end();
                         self.bump()?;
                         return Ok(Span::new(start, end));
                     }
@@ -4081,7 +4270,7 @@ impl<'src> Parser<'src> {
                 TokenKind::Punct(Punct::RBracket) => depth_bracket -= 1,
                 TokenKind::Punct(Punct::Semicolon) => {
                     if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 {
-                        let end = self.lookahead_span().end;
+                        let end = self.lookahead_span().end();
                         self.bump()?;
                         return Ok(Span::new(start, end));
                     }
@@ -4093,7 +4282,7 @@ impl<'src> Parser<'src> {
                 && depth_brace == 0
                 && depth_bracket == 0
                 && self.lookahead_preceded_by_lt()
-                && self.lookahead_span().start != start
+                && self.lookahead_span().start() != start
             {
                 break;
             }
@@ -4123,7 +4312,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_if_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("if")?;
         self.expect_punct(Punct::LParen)?;
         let test = {
@@ -4366,7 +4555,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_for_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("for")?;
 
         let await_form = if self.is_ident("await") {
@@ -4387,7 +4576,7 @@ impl<'src> Parser<'src> {
         self.expect_punct(Punct::LParen)?;
 
         let head_is_using = self.is_ident("using")
-            && self.using_starts_for_head_declaration(self.lookahead_span().end);
+            && self.using_starts_for_head_declaration(self.lookahead_span().end());
         let head_is_await_using =
             self.is_ident("await") && self.await_using_starts_for_head_declaration();
         let head_is_var = self.is_ident("var")
@@ -4398,7 +4587,7 @@ impl<'src> Parser<'src> {
         let head_is_empty = matches!(self.current_kind(), TokenKind::Punct(Punct::Semicolon));
         if await_form && head_is_empty {
             return Err(ParseError {
-                span: Span::new(start, self.lookahead_span().end),
+                span: Span::new(start, self.lookahead_span().end()),
                 message: "`for await` requires a for-of head".into(),
             });
         }
@@ -4427,7 +4616,7 @@ impl<'src> Parser<'src> {
                 self.current_kind(),
                 TokenKind::Punct(Punct::LBracket) | TokenKind::Punct(Punct::LBrace)
             ) {
-                let pat_start = self.lookahead_span().start;
+                let pat_start = self.lookahead_span().start();
                 let target = self.parse_binding_target()?;
 
                 Self::check_no_let_bound_name(kind, &target)?;
@@ -4476,8 +4665,8 @@ impl<'src> Parser<'src> {
                             });
                         }
                         Ok(Stmt::ForIn {
-                            left,
-                            right,
+                            left: Box::new(left),
+                            right: Box::new(right),
                             body: Box::new(body),
                             span: Span::new(start, end),
                         })
@@ -4497,7 +4686,7 @@ impl<'src> Parser<'src> {
                 }];
                 while matches!(self.current_kind(), TokenKind::Punct(Punct::Comma)) {
                     self.bump()?;
-                    let d_start = self.lookahead_span().start;
+                    let d_start = self.lookahead_span().start();
                     let dt = self.parse_binding_target()?;
                     Self::check_no_let_bound_name(kind, &dt)?;
                     let di = if matches!(self.current_kind(), TokenKind::Punct(Punct::Assign)) {
@@ -4558,7 +4747,7 @@ impl<'src> Parser<'src> {
                 let init_vs = VariableStatement {
                     kind,
                     declarators,
-                    span: Span::new(kw_span.start, kw_span.end),
+                    span: Span::new(kw_span.start(), kw_span.end()),
                 };
                 return Ok(desugar_using_for_statement(
                     init_vs,
@@ -4637,7 +4826,7 @@ impl<'src> Parser<'src> {
                             name: n,
                             span: id_span,
                         }),
-                        span: Span::new(kw_span.start, id_span.end),
+                        span: Span::new(kw_span.start(), id_span.end()),
                     };
                     return if is_of {
                         Ok(desugar_using_for_of_statement(
@@ -4662,8 +4851,8 @@ impl<'src> Parser<'src> {
                             });
                         }
                         Ok(Stmt::ForIn {
-                            left,
-                            right,
+                            left: Box::new(left),
+                            right: Box::new(right),
                             body: Box::new(body),
                             span: Span::new(start, end),
                         })
@@ -4712,7 +4901,7 @@ impl<'src> Parser<'src> {
                                 span: id_span,
                             }),
                             init,
-                            span: Span::new(id_span.start, id_span.end),
+                            span: Span::new(id_span.start(), id_span.end()),
                         }],
                         span: kw_span,
                     };
@@ -4721,8 +4910,8 @@ impl<'src> Parser<'src> {
                         span: id_span,
                     }));
                     let for_in = Stmt::ForIn {
-                        left,
-                        right,
+                        left: Box::new(left),
+                        right: Box::new(right),
                         body: Box::new(body),
                         span: Span::new(start, end),
                     };
@@ -4734,11 +4923,11 @@ impl<'src> Parser<'src> {
                 let mut declarators = vec![VariableDeclarator {
                     target,
                     init,
-                    span: Span::new(id_span.start, self.last_span_end()),
+                    span: Span::new(id_span.start(), self.last_span_end()),
                 }];
                 while matches!(self.current_kind(), TokenKind::Punct(Punct::Comma)) {
                     self.bump()?;
-                    let d_start = self.lookahead_span().start;
+                    let d_start = self.lookahead_span().start();
 
                     let target = if matches!(
                         self.current_kind(),
@@ -4840,7 +5029,7 @@ impl<'src> Parser<'src> {
                 let init_vs = VariableStatement {
                     kind,
                     declarators,
-                    span: Span::new(kw_span.start, kw_span.end),
+                    span: Span::new(kw_span.start(), kw_span.end()),
                 };
                 return Ok(desugar_using_for_statement(
                     init_vs,
@@ -4868,7 +5057,7 @@ impl<'src> Parser<'src> {
 
                 if is_of && !await_form {
                     if let Expr::Identifier { name, span } = &e {
-                        let raw = &self.source()[span.start..span.end];
+                        let raw = &self.source()[span.start()..span.end()];
                         if name == "async" && raw == "async" {
                             return Err(ParseError {
                                 span: *span,
@@ -4942,8 +5131,8 @@ impl<'src> Parser<'src> {
                 };
                 return if is_of {
                     Ok(Stmt::ForOf {
-                        left,
-                        right,
+                        left: Box::new(left),
+                        right: Box::new(right),
                         body: Box::new(body),
                         await_: await_form,
                         span: Span::new(start, end),
@@ -4956,8 +5145,8 @@ impl<'src> Parser<'src> {
                         });
                     }
                     Ok(Stmt::ForIn {
-                        left,
-                        right,
+                        left: Box::new(left),
+                        right: Box::new(right),
                         body: Box::new(body),
                         span: Span::new(start, end),
                     })
@@ -4989,18 +5178,18 @@ impl<'src> Parser<'src> {
         let body = self.parse_substatement()?;
         self.err_if_labelled_function(&body, "`for` statement")?;
         let end = self.last_span_end();
-        let init = init_expr.map(ForInit::Expression);
+        let init = init_expr.map(ForInit::Expression).map(Box::new);
         Ok(Stmt::For {
             init,
-            test,
-            update,
+            test: test.map(Box::new),
+            update: update.map(Box::new),
             body: Box::new(body),
             span: Span::new(start, end),
         })
     }
 
     fn parse_while_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("while")?;
         self.expect_punct(Punct::LParen)?;
         let test = self.parse_expression()?;
@@ -5016,7 +5205,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_with_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
 
         if self.strict_mode {
             return Err(self.err_here("`with` statements are not allowed in strict mode".into()));
@@ -5036,7 +5225,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_do_while_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("do")?;
         let body = self.parse_substatement()?;
         self.err_if_labelled_function(&body, "`do`-`while` statement")?;
@@ -5057,7 +5246,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_switch_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("switch")?;
         self.expect_punct(Punct::LParen)?;
         let discriminant = self.parse_expression()?;
@@ -5068,7 +5257,7 @@ impl<'src> Parser<'src> {
         while !matches!(self.current_kind(), TokenKind::Punct(Punct::RBrace))
             && !self.at_eof_internal()
         {
-            let case_start = self.lookahead_span().start;
+            let case_start = self.lookahead_span().start();
             let test = if self.is_ident("case") {
                 self.bump()?;
                 let t = self.parse_expression()?;
@@ -5088,7 +5277,7 @@ impl<'src> Parser<'src> {
                 && !self.at_eof_internal()
             {
                 if self.is_ident("using")
-                    && self.using_starts_declaration(self.lookahead_span().end)
+                    && self.using_starts_declaration(self.lookahead_span().end())
                 {
                     return Err(self
                         .err_here("`using` declaration is not allowed in switch clauses".into()));
@@ -5120,11 +5309,11 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_try_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("try")?;
         let block = self.parse_block_statement_public()?;
         let handler = if self.is_ident("catch") {
-            let h_start = self.lookahead_span().start;
+            let h_start = self.lookahead_span().start();
             self.bump()?;
             let param = if matches!(self.current_kind(), TokenKind::Punct(Punct::LParen)) {
                 self.bump()?;
@@ -5197,7 +5386,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_return_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         if self.function_body_depth == 0 {
             return Err(self.err_here("Illegal return statement".into()));
         }
@@ -5221,7 +5410,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_throw_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("throw")?;
         if self.lookahead_preceded_by_lt() {
             return Err(self
@@ -5237,7 +5426,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_break_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("break")?;
         let label = self.parse_optional_label()?;
         self.consume_semicolon_pub()?;
@@ -5249,7 +5438,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_continue_statement(&mut self) -> Result<Stmt, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_keyword("continue")?;
         let label = self.parse_optional_label()?;
         self.consume_semicolon_pub()?;

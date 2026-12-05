@@ -255,12 +255,19 @@ pub fn parse(input: &str, base: Option<&Url>) -> Result<Url, ()> {
                 }
                 None | Some('/') | Some('?') | Some('#') => {
 
+                    if at_sign_seen && buffer.is_empty() {
+                        return Err(());
+                    }
+
                     i -= buffer.chars().count();
                     buffer.clear();
                     state = State::Host;
                     continue;
                 }
                 Some('\\') if is_special(&url.scheme) => {
+                    if at_sign_seen && buffer.is_empty() {
+                        return Err(());
+                    }
                     i -= buffer.chars().count();
                     buffer.clear();
                     state = State::Host;
@@ -270,6 +277,10 @@ pub fn parse(input: &str, base: Option<&Url>) -> Result<Url, ()> {
             },
             State::Host => match c {
                 Some(':') if !inside_brackets => {
+
+                    if buffer.is_empty() {
+                        return Err(());
+                    }
                     url.host = Some(parse_host(&buffer, &url.scheme)?);
                     buffer.clear();
                     state = State::Port;
@@ -538,7 +549,18 @@ pub fn parse_host(input: &str, scheme: &str) -> Result<String, ()> {
             return Err(());
         }
 
+        if input.chars().any(char::is_whitespace) {
+            return Err(());
+        }
+
         let ascii = crate::host::domain_to_ascii(input)?;
+
+        if !input.is_empty() && ascii.is_empty() {
+            return Err(());
+        }
+        if ascii.bytes().any(is_forbidden_host_code_point) {
+            return Err(());
+        }
 
         if crate::host::ends_in_number(&ascii) {
             let v4 = crate::host::parse_ipv4(&ascii).ok_or(())?;

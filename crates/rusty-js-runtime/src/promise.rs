@@ -67,6 +67,101 @@ static PROMISE_ASYNC_AWAIT_CONTINUATION_CLONE_NS: AtomicU64 = AtomicU64::new(0);
 static PROMISE_ASYNC_AWAIT_CONTINUATION_RESUME_NS: AtomicU64 = AtomicU64::new(0);
 static PROMISE_ASYNC_AWAIT_CONTINUATION_SETTLE_NS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone)]
+pub struct PromiseHookRegistration {
+    pub id: u64,
+    pub init: Option<Value>,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+    pub settled: Option<Value>,
+}
+
+impl Runtime {
+    pub fn register_promise_hook(
+        &mut self,
+        init: Option<Value>,
+        before: Option<Value>,
+        after: Option<Value>,
+        settled: Option<Value>,
+    ) -> u64 {
+        let id = self.next_promise_hook_id;
+        self.next_promise_hook_id = self.next_promise_hook_id.saturating_add(1);
+        self.promise_hooks.push(PromiseHookRegistration {
+            id,
+            init,
+            before,
+            after,
+            settled,
+        });
+        id
+    }
+
+    pub fn unregister_promise_hook(&mut self, id: u64) {
+        self.promise_hooks
+            .retain(|registration| registration.id != id);
+    }
+
+    pub fn promise_hook_callback_is_async(&self, callback: &Value) -> bool {
+        let Value::Object(id) = callback else {
+            return false;
+        };
+        match &self.obj(*id).internal_kind {
+            InternalKind::Closure(closure) => closure.proto.is_async,
+            InternalKind::BoundFunction(bound) => {
+                self.promise_hook_callback_is_async(&Value::Object(bound.target))
+            }
+            InternalKind::Proxy(proxy) if !proxy.revoked => {
+                self.promise_hook_callback_is_async(&Value::Object(proxy.target))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PromiseHookPhase {
+    Init,
+    Before,
+    After,
+    Settled,
+}
+
+fn emit_promise_hook(
+    rt: &mut Runtime,
+    phase: PromiseHookPhase,
+    promise: ObjectRef,
+    parent: Option<ObjectRef>,
+) {
+    let callbacks: Vec<Value> = rt
+        .promise_hooks
+        .iter()
+        .filter_map(|registration| match phase {
+            PromiseHookPhase::Init => registration.init.clone(),
+            PromiseHookPhase::Before => registration.before.clone(),
+            PromiseHookPhase::After => registration.after.clone(),
+            PromiseHookPhase::Settled => registration.settled.clone(),
+        })
+        .collect();
+    for callback in callbacks {
+        if rt.call_admission_would_exhaust_stack() {
+            return;
+        }
+        let args = match phase {
+            PromiseHookPhase::Init => vec![
+                Value::Object(promise),
+                parent.map(Value::Object).unwrap_or(Value::Undefined),
+            ],
+            PromiseHookPhase::Before | PromiseHookPhase::After | PromiseHookPhase::Settled => {
+                vec![Value::Object(promise)]
+            }
+        };
+        if let Err(error) = rt.call_function(callback, Value::Undefined, args) {
+            rt.record_async_hook_fatal_exception(error);
+            return;
+        }
+    }
+}
+
 fn promise_resolve_counters_enabled() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -340,9 +435,13 @@ fn async_hooks_emit_promise_init(rt: &mut Runtime, promise: ObjectRef, trigger: 
         if !rt.is_callable(&cb) {
             continue;
         }
+
+        if rt.call_admission_would_exhaust_stack() {
+            return;
+        }
         if let Err(error) = rt.call_function(
             cb,
-            Value::Undefined,
+            Value::Object(hook),
             vec![
                 Value::Number(async_id),
                 Value::String(Rc::new(crate::value::JsString::from("PROMISE"))),
@@ -389,7 +488,11 @@ fn async_hooks_emit_promise_resolve(rt: &mut Runtime, promise: ObjectRef) {
         if !rt.is_callable(&cb) {
             continue;
         }
-        if let Err(error) = rt.call_function(cb, Value::Undefined, vec![Value::Number(async_id)]) {
+        if rt.call_admission_would_exhaust_stack() {
+            return;
+        }
+        if let Err(error) = rt.call_function(cb, Value::Object(hook), vec![Value::Number(async_id)])
+        {
             rt.record_async_hook_fatal_exception(error);
             return;
         }
@@ -429,7 +532,11 @@ fn async_hooks_emit_promise_destroy(rt: &mut Runtime, promise: ObjectRef) {
         if !rt.is_callable(&cb) {
             continue;
         }
-        if let Err(error) = rt.call_function(cb, Value::Undefined, vec![Value::Number(async_id)]) {
+        if rt.call_admission_would_exhaust_stack() {
+            return;
+        }
+        if let Err(error) = rt.call_function(cb, Value::Object(hook), vec![Value::Number(async_id)])
+        {
             rt.record_async_hook_fatal_exception(error);
             return;
         }
@@ -463,7 +570,11 @@ fn async_hooks_emit_promise_lifecycle(rt: &mut Runtime, ns: ObjectRef, slot: &st
         if !rt.is_callable(&cb) {
             continue;
         }
-        if let Err(error) = rt.call_function(cb, Value::Undefined, vec![Value::Number(async_id)]) {
+        if rt.call_admission_would_exhaust_stack() {
+            return;
+        }
+        if let Err(error) = rt.call_function(cb, Value::Object(hook), vec![Value::Number(async_id)])
+        {
             rt.record_async_hook_fatal_exception(error);
             return;
         }
@@ -1026,10 +1137,18 @@ impl Runtime {
 }
 
 pub fn new_promise(rt: &mut Runtime) -> ObjectRef {
-    new_promise_with_async_trigger(rt, None)
+    new_promise_with_async_trigger_and_parent(rt, None, None)
 }
 
 pub fn new_promise_with_async_trigger(rt: &mut Runtime, trigger: Option<Value>) -> ObjectRef {
+    new_promise_with_async_trigger_and_parent(rt, trigger, None)
+}
+
+pub(crate) fn new_promise_with_async_trigger_and_parent(
+    rt: &mut Runtime,
+    trigger: Option<Value>,
+    parent: Option<ObjectRef>,
+) -> ObjectRef {
     record_promise_alloc("promise");
 
     let proto = rt.promise_prototype;
@@ -1038,6 +1157,7 @@ pub fn new_promise_with_async_trigger(rt: &mut Runtime, trigger: Option<Value>) 
         extensible: true,
         properties: indexmap::IndexMap::new(),
         internal_kind: InternalKind::Promise(Box::new(PromiseState {
+            creation_realm: rt.current_realm,
             status: PromiseStatus::Pending,
             value: Value::Undefined,
             fulfill_reactions: Vec::new(),
@@ -1046,7 +1166,26 @@ pub fn new_promise_with_async_trigger(rt: &mut Runtime, trigger: Option<Value>) 
 
         ..Default::default()
     });
+
+    let process = match rt.engine_helpers.get("__cruft_host_process") {
+        Some(Value::Object(process)) => Some(*process),
+        _ => match rt.global_get("process") {
+            Value::Object(process) => Some(process),
+            _ => None,
+        },
+    };
+    if let Some(process) = process {
+        if let Value::Object(domain) = rt.object_get(process, "domain") {
+            if matches!(
+                rt.object_get(domain, "__domain_handle__"),
+                Value::Boolean(true)
+            ) {
+                rt.set_engine_sentinel(promise, "__cruft_promise_domain", Value::Object(domain));
+            }
+        }
+    }
     async_hooks_emit_promise_init(rt, promise, trigger);
+    emit_promise_hook(rt, PromiseHookPhase::Init, promise, parent);
     promise
 }
 
@@ -1134,22 +1273,28 @@ pub fn resolve_promise(rt: &mut Runtime, promise: ObjectRef, value: Value) {
         if let Some((status, settled_value)) = maybe_promise {
             match status {
                 PromiseStatus::Pending => {
+                    let fulfill = PromiseReaction {
+                        handler: None,
+                        chain: promise,
+                        cap_resolve: None,
+                        cap_reject: None,
+                        async_context: Default::default(),
+                    };
+                    let reject = PromiseReaction {
+                        handler: None,
+                        chain: promise,
+                        cap_resolve: None,
+                        cap_reject: None,
+                        async_context: Default::default(),
+                    };
+                    rt.remember_pending_promise_reaction_edges(value_id, &fulfill);
+                    rt.remember_pending_promise_reaction_edges(value_id, &reject);
                     let src = rt.obj_mut(value_id);
                     if let InternalKind::Promise(ps) = &mut src.internal_kind {
-                        ps.fulfill_reactions.push(PromiseReaction {
-                            handler: None,
-                            chain: promise,
-                            cap_resolve: None,
-                            cap_reject: None,
-                        });
-                        ps.reject_reactions.push(PromiseReaction {
-                            handler: None,
-                            chain: promise,
-                            cap_resolve: None,
-                            cap_reject: None,
-                        });
+                        ps.fulfill_reactions.push(fulfill);
+                        ps.reject_reactions.push(reject);
                     }
-                    rt.pending_unhandled.remove(&value_id);
+                    rt.mark_rejection_handled(value_id);
                     record_promise_resolve(timing, value_is_object, 0, true, false);
                     return;
                 }
@@ -1159,7 +1304,7 @@ pub fn resolve_promise(rt: &mut Runtime, promise: ObjectRef, value: Value) {
                     return;
                 }
                 PromiseStatus::Rejected => {
-                    rt.pending_unhandled.remove(&value_id);
+                    rt.mark_rejection_handled(value_id);
                     record_promise_resolve(timing, value_is_object, 0, true, false);
                     reject_promise(rt, promise, settled_value);
                     return;
@@ -1216,7 +1361,7 @@ pub fn resolve_promise(rt: &mut Runtime, promise: ObjectRef, value: Value) {
             return;
         }
     }
-    let reactions = {
+    let (reactions, creation_realm) = {
         let p = rt.obj_mut(promise);
         if let InternalKind::Promise(ps) = &mut p.internal_kind {
             if !matches!(ps.status, PromiseStatus::Pending) {
@@ -1225,7 +1370,7 @@ pub fn resolve_promise(rt: &mut Runtime, promise: ObjectRef, value: Value) {
             }
             ps.status = PromiseStatus::Fulfilled;
             ps.value = value;
-            std::mem::take(&mut ps.fulfill_reactions)
+            (std::mem::take(&mut ps.fulfill_reactions), ps.creation_realm)
         } else {
             record_promise_resolve(timing, value_is_object, 0, false, false);
             return;
@@ -1233,6 +1378,7 @@ pub fn resolve_promise(rt: &mut Runtime, promise: ObjectRef, value: Value) {
     };
     async_hooks_emit_promise_resolve(rt, promise);
     async_hooks_emit_promise_destroy(rt, promise);
+    emit_promise_hook(rt, PromiseHookPhase::Settled, promise, None);
     let reaction_count = reactions.len();
     let value = match &rt.obj(promise).internal_kind {
         InternalKind::Promise(ps) => ps.value.clone(),
@@ -1247,6 +1393,8 @@ pub fn resolve_promise(rt: &mut Runtime, promise: ObjectRef, value: Value) {
             reaction.cap_resolve,
             reaction.cap_reject,
             false,
+            creation_realm,
+            reaction.async_context,
         );
     }
     record_promise_resolve(timing, value_is_object, reaction_count, false, false);
@@ -1257,7 +1405,7 @@ pub(crate) fn fulfill_promise_non_object(rt: &mut Runtime, promise: ObjectRef, v
         !matches!(value, Value::Object(_)),
         "non-object fulfill fast path must not bypass thenable adoption"
     );
-    let reactions = {
+    let (reactions, creation_realm) = {
         let p = rt.obj_mut(promise);
         if let InternalKind::Promise(ps) = &mut p.internal_kind {
             if !matches!(ps.status, PromiseStatus::Pending) {
@@ -1265,13 +1413,14 @@ pub(crate) fn fulfill_promise_non_object(rt: &mut Runtime, promise: ObjectRef, v
             }
             ps.status = PromiseStatus::Fulfilled;
             ps.value = value.clone();
-            std::mem::take(&mut ps.fulfill_reactions)
+            (std::mem::take(&mut ps.fulfill_reactions), ps.creation_realm)
         } else {
             return;
         }
     };
     async_hooks_emit_promise_resolve(rt, promise);
     async_hooks_emit_promise_destroy(rt, promise);
+    emit_promise_hook(rt, PromiseHookPhase::Settled, promise, None);
     let reaction_count = reactions.len();
     for reaction in reactions {
         enqueue_reaction(
@@ -1282,13 +1431,15 @@ pub(crate) fn fulfill_promise_non_object(rt: &mut Runtime, promise: ObjectRef, v
             reaction.cap_resolve,
             reaction.cap_reject,
             false,
+            creation_realm,
+            reaction.async_context,
         );
     }
     record_promise_resolve(None, false, reaction_count, false, false);
 }
 
 pub fn reject_promise(rt: &mut Runtime, promise: ObjectRef, reason: Value) {
-    let reactions = {
+    let (reactions, creation_realm) = {
         let p = rt.obj_mut(promise);
         if let InternalKind::Promise(ps) = &mut p.internal_kind {
             if !matches!(ps.status, PromiseStatus::Pending) {
@@ -1296,19 +1447,56 @@ pub fn reject_promise(rt: &mut Runtime, promise: ObjectRef, reason: Value) {
             }
             ps.status = PromiseStatus::Rejected;
             ps.value = reason;
-            std::mem::take(&mut ps.reject_reactions)
+            (std::mem::take(&mut ps.reject_reactions), ps.creation_realm)
         } else {
             return;
         }
     };
     async_hooks_emit_promise_resolve(rt, promise);
     async_hooks_emit_promise_destroy(rt, promise);
+    emit_promise_hook(rt, PromiseHookPhase::Settled, promise, None);
 
     let host_report_suppressed = rt
         .obj(promise)
         .has_own_str("__cruft_suppress_unhandled_rejection");
     if reactions.is_empty() && !host_report_suppressed {
-        rt.pending_unhandled.insert(promise);
+        let domain = match rt.object_get(promise, "__cruft_promise_domain") {
+            Value::Object(domain)
+                if matches!(
+                    rt.object_get(domain, "__domain_handle__"),
+                    Value::Boolean(true)
+                ) =>
+            {
+                Some(domain)
+            }
+            _ => None,
+        };
+        if let Some(domain) = domain {
+
+            let reason = match &rt.obj(promise).internal_kind {
+                InternalKind::Promise(ps) => ps.value.clone(),
+                _ => Value::Undefined,
+            };
+            let mut roots = vec![domain];
+            if let Value::Object(reason) = &reason {
+                roots.push(*reason);
+            }
+            rt.enqueue_microtask_rooted("DomainUnhandledPromiseRejection", roots, move |rt| {
+                let run = rt.object_get(domain, "run");
+                if rt.is_callable(&run) {
+                    let thrower = crate::intrinsics::make_native(
+                        "domainUnhandledRejection",
+                        move |_rt, _| Err(RuntimeError::Thrown(reason.clone())),
+                    );
+                    let thrower = rt.alloc_object(thrower);
+                    let _ =
+                        rt.call_function(run, Value::Object(domain), vec![Value::Object(thrower)]);
+                }
+                Ok(())
+            });
+        } else {
+            rt.pending_unhandled.insert(promise);
+        }
     }
     let value = match &rt.obj(promise).internal_kind {
         InternalKind::Promise(ps) => ps.value.clone(),
@@ -1323,6 +1511,8 @@ pub fn reject_promise(rt: &mut Runtime, promise: ObjectRef, reason: Value) {
             reaction.cap_resolve,
             reaction.cap_reject,
             true,
+            creation_realm,
+            reaction.async_context,
         );
     }
 }
@@ -1335,6 +1525,8 @@ pub(crate) fn enqueue_reaction(
     cap_resolve: Option<Value>,
     cap_reject: Option<Value>,
     is_rejected: bool,
+    owner_realm: usize,
+    async_context: std::collections::HashMap<ObjectRef, Value>,
 ) {
     let enqueue_timing = promise_reaction_enqueue_counters_enabled().then(std::time::Instant::now);
     let handler_kind = match &handler {
@@ -1438,17 +1630,25 @@ pub(crate) fn enqueue_reaction(
         .unwrap_or(0);
     let root_count = roots.len();
     if !structured_promise_reaction_job_enabled() {
-        rt.enqueue_microtask_rooted("PromiseReactionJob", roots, move |rt| {
-            run_reaction_job(
-                rt,
-                handler,
-                value,
-                chain,
-                cap_resolve,
-                cap_reject,
-                is_rejected,
-            )
-        });
+        let job = crate::job_queue::Job {
+            label: "PromiseReactionJob",
+            kind: crate::job_queue::JobKind::Closure(Box::new(move |rt| {
+                run_reaction_job(
+                    rt,
+                    handler,
+                    value,
+                    chain,
+                    cap_resolve,
+                    cap_reject,
+                    is_rejected,
+                )
+            })),
+            async_context: async_context.clone(),
+            diagnostic_label: None,
+            host_phase: None,
+            roots,
+        };
+        rt.enqueue_realm_owned_microtask(owner_realm, job);
         record_promise_reaction_enqueue(handler_kind, root_ns, enqueue_timing, root_count);
         return;
     }
@@ -1478,8 +1678,17 @@ pub(crate) fn enqueue_reaction(
         cap_resolve,
         cap_reject,
         is_rejected,
+        owner_realm,
+        async_context,
     );
     record_promise_reaction_enqueue(handler_kind, root_ns, enqueue_timing, root_count);
+}
+
+pub(crate) fn promise_creation_realm(rt: &Runtime, promise: ObjectRef) -> usize {
+    match &rt.obj(promise).internal_kind {
+        InternalKind::Promise(state) => state.creation_realm,
+        _ => rt.current_realm,
+    }
 }
 
 fn structured_promise_reaction_job_enabled() -> bool {
@@ -1513,6 +1722,7 @@ pub(crate) fn run_reaction_job(
     let total_start = promise_reaction_total_counters_enabled().then(std::time::Instant::now);
     let reaction_result_counters = promise_reaction_result_counters_enabled();
     let async_hooks_state = async_hooks_enter_promise_reaction(rt, chain);
+    emit_promise_hook(rt, PromiseHookPhase::Before, chain, None);
     if let Some(PromiseReactionHandler::AsyncAwaitContinuation { promise, snapshot }) = handler {
         let handler_start = reaction_result_counters.then(std::time::Instant::now);
         let resume = if is_rejected {
@@ -1549,6 +1759,7 @@ pub(crate) fn run_reaction_job(
             is_rejected,
         );
         let result = Ok(());
+        emit_promise_hook(rt, PromiseHookPhase::After, chain, None);
         async_hooks_exit_promise_reaction(rt, async_hooks_state, chain);
         record_promise_reaction_total(handler_kind, total_start, false);
         let drop_start =
@@ -1777,6 +1988,7 @@ pub(crate) fn run_reaction_job(
             }
         }
     };
+    emit_promise_hook(rt, PromiseHookPhase::After, chain, None);
     async_hooks_exit_promise_reaction(rt, async_hooks_state, chain);
     record_promise_reaction_total(handler_kind, total_start, result.is_err());
     let drop_start = promise_reaction_tail_drop_counters_enabled().then(std::time::Instant::now);
@@ -1912,6 +2124,7 @@ where
             name: name.to_string(),
             length: 0,
             native,
+            call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: false,
             creation_realm: 0,
             roots: Vec::new(),

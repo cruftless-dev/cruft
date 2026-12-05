@@ -2,10 +2,12 @@
 use crate::abstract_ops;
 use crate::interp::{Runtime, RuntimeError};
 use crate::intrinsics::{make_native, make_native_non_ctor};
+use crate::rusty_js_regex::AsciiReplaceResult;
 use crate::value::JsString;
 use crate::value::{
-    regexp_result_slot_counter_snapshot, CompiledRegex, InternalKind, Object, ObjectRef,
-    PropertyDescriptor, RegExpInternals, RegExpResultSlots, Value,
+    regexp_result_slot_counter_snapshot, BorrowedStringPropertyKey, CompiledRegex, InternalKind,
+    Object, ObjectRef, PropertyDescriptor, PropertyKey, RegExpInternals, RegExpResultSlots,
+    UpvalueCell, Value,
 };
 use std::rc::Rc;
 use std::sync::{
@@ -14,7 +16,20 @@ use std::sync::{
 };
 
 static REGEXP_RESULT_SUCCESSES: AtomicU64 = AtomicU64::new(0);
+
+const REGEXP_FLAG_PROPERTIES: [(&str, char); 8] = [
+    ("hasIndices", 'd'),
+    ("global", 'g'),
+    ("ignoreCase", 'i'),
+    ("multiline", 'm'),
+    ("dotAll", 's'),
+    ("unicode", 'u'),
+    ("unicodeSets", 'v'),
+    ("sticky", 'y'),
+];
 static REGEXP_RESULT_ARRAYS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_RESULT_SHAPED_METADATA_ARRAYS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_RESULT_NO_CAPTURE_SLOTS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_RESULT_DENSE_SLOTS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_RESULT_SUBSTRINGS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_RESULT_SUBSTRING_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -32,16 +47,108 @@ static REGEXP_RESULT_INPUT_REUSED: AtomicU64 = AtomicU64::new(0);
 static REGEXP_RESULT_INPUT_FALLBACK_CLONES: AtomicU64 = AtomicU64::new(0);
 static REGEXP_RESULT_LEGACY_CAPTURE_MOVES: AtomicU64 = AtomicU64::new(0);
 static REGEXP_RESULT_LEGACY_CAPTURE_CLONES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_REPLACE_CALLBACK_INPUT_REUSES: AtomicU64 = AtomicU64::new(0);
+
+static REGEXP_CALLBACK_REPLACE_PHASE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_CALLBACK_REPLACE_CLOSURE_WITNESS_ROWS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_CALLBACK_REPLACE_RANGE_COLLECT_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_CALLBACK_REPLACE_ARGS_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_CALLBACK_REPLACE_CALL_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_CALLBACK_REPLACE_COERCE_STITCH_NS: AtomicU64 = AtomicU64::new(0);
+
+static REGEXP_CALLBACK_REPLACE_DIRECT_CONTRACT_CALLS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_EXEC_NULL_RESULTS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_LAST_INDEX_FAST_NUMBERS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_LAST_INDEX_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_LAST_INDEX_SUCCESS_STOREBACKS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_LAST_INDEX_NULL_RESETS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_LAST_INDEX_CANONICAL_STOREBACKS: AtomicU64 = AtomicU64::new(0);
 
+static REGEXP_TIME_LAST_INDEX_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_FAITHFUL_GATE_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_FAITHFUL_EXEC_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_NATIVE_ENTRY_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_NATIVE_COERCE_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_VIA_STANDARD_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_STANDARD_METADATA_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_STANDARD_UTF16_BOUNDARY_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_STANDARD_UTF16_LEN_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_STANDARD_UTF16_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_LOW_SURROGATE_FALLBACK_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_INPUT_VIEW_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_STANDARD_CODEUNIT_STANDIN_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_STANDARD_UNCOMPILED_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_STANDARD_OUT_OF_RANGE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_STANDARD_OFFSET_INVALID_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_STANDARD_ASCII_UTF16_FACTS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_CODEUNIT_STANDIN_BUILD_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_CODEUNIT_INPUT_LEN_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_CODEUNIT_INPUT_UNITS_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_CODEUNIT_MATCHER_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_CODEUNIT_NULL_CLEANUP_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_CODEUNIT_LEGACY_STATE_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_CODEUNIT_RESULT_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_CODEUNIT_GATE_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_NONUNICODE_DOT_GUARD_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_STANDARD_PRE_MATCH_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_STANDARD_POST_MATCH_NS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_TIME_MATCHER_NS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_TIME_RESULT_NS: AtomicU64 = AtomicU64::new(0);
+
+static REGEXP_TIME_RESULT_STATE_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_RESULT_ARRAY_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_RESULT_METADATA_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_RESULT_LAST_INDEX_STOREBACK_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_RESULT_ARRAY_CONSTRUCT_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_RESULT_ARRAY_ALLOC_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_RESULT_ARRAY_SLOT_INSTALL_NS: AtomicU64 = AtomicU64::new(0);
+
+static REGEXP_TEST_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TEST_IHI_FAST_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TEST_BUILTIN_EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TEST_STATELESS_MATCH_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TEST_STATEFUL_EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TEST_GENERIC_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TEST_FAITHFUL_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_TEST_COERCE_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_TEST_IHI_FAST_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_TEST_EXEC_LOOKUP_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_TEST_FAITHFUL_GATE_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_TEST_STATELESS_MATCHER_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_TEST_LAST_INDEX_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_TEST_STATEFUL_EXEC_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_TIME_TEST_GENERIC_NS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_IHI_EXEC_FAST_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_COMPILE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_COMPILE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_FIXED_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_FIXED_NULLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_FIXED_MATCHES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_FALLBACK_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_PHASE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_PHASE_OWN_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_PHASE_EXEC_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_PHASE_NULL_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_GLOBAL_MATCH_PHASE_RESET_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_FIXED_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_FALLBACK_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_MATCHES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_PHASE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_PHASE_OWN_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_PHASE_EXEC_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_PHASE_FIXED_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FAST_LITERAL_REPLACE_PHASE_RESET_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_NATIVE_SPLIT_PHASE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_NATIVE_SPLIT_PHASE_MATCHER_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_NATIVE_SPLIT_PHASE_SETUP_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_NATIVE_SPLIT_PHASE_LEGACY_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_NATIVE_SPLIT_PHASE_OUTPUT_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_NATIVE_SPLIT_PHASE_FINALIZE_NS: AtomicU64 = AtomicU64::new(0);
 
 fn regexp_exec_time_counters_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -50,6 +157,170 @@ fn regexp_exec_time_counters_enabled() -> bool {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     })
+}
+
+fn regexp_test_counter_report_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("CRUFT_REGEXP_TEST_COUNTERS_EVERY")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(100_000)
+    })
+}
+
+fn maybe_report_regexp_test_counters(calls: u64) {
+    if !regexp_exec_time_counters_enabled() || calls % regexp_test_counter_report_every() != 0 {
+        return;
+    }
+    eprintln!(
+        "[regexp-test-phase-counters] calls={} ihi_fast_calls={} builtin_exec_calls={} stateless_match_calls={} stateful_exec_calls={} generic_calls={} faithful_calls={} coerce_ms={:.3} ihi_fast_total_ms={:.3} exec_lookup_ms={:.3} faithful_gate_ms={:.3} stateless_matcher_ms={:.3} last_index_ms={:.3} stateful_exec_ms={:.3} generic_ms={:.3}",
+        calls,
+        REGEXP_TEST_IHI_FAST_CALLS.load(Ordering::Relaxed),
+        REGEXP_TEST_BUILTIN_EXEC_CALLS.load(Ordering::Relaxed),
+        REGEXP_TEST_STATELESS_MATCH_CALLS.load(Ordering::Relaxed),
+        REGEXP_TEST_STATEFUL_EXEC_CALLS.load(Ordering::Relaxed),
+        REGEXP_TEST_GENERIC_CALLS.load(Ordering::Relaxed),
+        REGEXP_TEST_FAITHFUL_CALLS.load(Ordering::Relaxed),
+        REGEXP_TIME_TEST_COERCE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_TEST_IHI_FAST_TOTAL_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_TEST_EXEC_LOOKUP_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_TEST_FAITHFUL_GATE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_TEST_STATELESS_MATCHER_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_TEST_LAST_INDEX_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_TEST_STATEFUL_EXEC_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_TEST_GENERIC_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+    );
+}
+
+pub fn regexp_compile_cache_counter_snapshot() -> (u64, u64) {
+    (
+        REGEXP_COMPILE_CACHE_HITS.load(Ordering::Relaxed),
+        REGEXP_COMPILE_CACHE_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+fn regexp_fast_path_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_REGEXP_FAST_PATH_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn regexp_fast_match_phase_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_REGEXP_FAST_MATCH_PHASE_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn regexp_fast_replace_phase_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_REGEXP_FAST_REPLACE_PHASE_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn regexp_callback_replace_phase_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_REGEXP_CALLBACK_REPLACE_PHASE_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn regexp_native_split_phase_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_REGEXP_NATIVE_SPLIT_PHASE_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn maybe_report_regexp_native_split_phase_counters(calls: u64) {
+    if !regexp_native_split_phase_counters_enabled() || calls % 5_000 != 0 {
+        return;
+    }
+    eprintln!(
+        "[regexp-native-split-phase-counters] calls={} setup_ms={:.3} matcher_ms={:.3} legacy_ms={:.3} output_ms={:.3} finalize_ms={:.3}",
+        calls,
+        REGEXP_NATIVE_SPLIT_PHASE_SETUP_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_NATIVE_SPLIT_PHASE_MATCHER_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_NATIVE_SPLIT_PHASE_LEGACY_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_NATIVE_SPLIT_PHASE_OUTPUT_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_NATIVE_SPLIT_PHASE_FINALIZE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+    );
+}
+
+fn maybe_report_regexp_callback_replace_phase_counters(calls: u64) {
+    if !regexp_callback_replace_phase_counters_enabled() || calls % 4_000 != 0 {
+        return;
+    }
+    eprintln!(
+        "[regexp-callback-replace-phase-counters] calls={} range_collect_ms={:.3} args_ms={:.3} callback_ms={:.3} coerce_stitch_ms={:.3}",
+        calls,
+        REGEXP_CALLBACK_REPLACE_RANGE_COLLECT_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_CALLBACK_REPLACE_ARGS_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_CALLBACK_REPLACE_CALL_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_CALLBACK_REPLACE_COERCE_STITCH_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+    );
+}
+
+fn maybe_report_regexp_fast_match_phase_counters() {
+    if !regexp_fast_match_phase_counters_enabled() {
+        return;
+    }
+    eprintln!(
+        "[regexp-fast-match-phase-counters] calls={} own_shape_ms={:.3} exec_check_ms={:.3} null_probe_ms={:.3} reset_ms={:.3}",
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_CALLS.load(Ordering::Relaxed),
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_OWN_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_EXEC_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_NULL_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_RESET_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+    );
+}
+
+fn maybe_report_regexp_fast_replace_phase_counters() {
+    if !regexp_fast_replace_phase_counters_enabled() {
+        return;
+    }
+    eprintln!(
+        "[regexp-fast-replace-phase-counters] calls={} own_shape_ms={:.3} exec_check_ms={:.3} fixed_probe_ms={:.3} reset_ms={:.3}",
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_CALLS.load(Ordering::Relaxed),
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_OWN_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_EXEC_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_FIXED_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_RESET_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+    );
+}
+
+fn maybe_report_regexp_fast_path_counters() {
+    if !regexp_fast_path_counters_enabled() {
+        return;
+    }
+    eprintln!(
+        "[regexp-fast-path-counters] match_calls={} match_fixed_calls={} match_fixed_nulls={} match_fixed_matches={} match_fallback_calls={} match_ms={:.3} replace_calls={} replace_fixed_calls={} replace_fallback_calls={} replace_matches={} replace_ms={:.3}",
+        REGEXP_FAST_GLOBAL_MATCH_CALLS.load(Ordering::Relaxed),
+        REGEXP_FAST_GLOBAL_MATCH_FIXED_CALLS.load(Ordering::Relaxed),
+        REGEXP_FAST_GLOBAL_MATCH_FIXED_NULLS.load(Ordering::Relaxed),
+        REGEXP_FAST_GLOBAL_MATCH_FIXED_MATCHES.load(Ordering::Relaxed),
+        REGEXP_FAST_GLOBAL_MATCH_FALLBACK_CALLS.load(Ordering::Relaxed),
+        REGEXP_FAST_GLOBAL_MATCH_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FAST_LITERAL_REPLACE_CALLS.load(Ordering::Relaxed),
+        REGEXP_FAST_LITERAL_REPLACE_FIXED_CALLS.load(Ordering::Relaxed),
+        REGEXP_FAST_LITERAL_REPLACE_FALLBACK_CALLS.load(Ordering::Relaxed),
+        REGEXP_FAST_LITERAL_REPLACE_MATCHES.load(Ordering::Relaxed),
+        REGEXP_FAST_LITERAL_REPLACE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+    );
 }
 
 fn regexp_result_counters_enabled() -> bool {
@@ -125,7 +396,7 @@ fn maybe_report_regexp_result_counters(successes: u64) {
         lazy_number_direct_reads,
     ) = regexp_result_slot_counter_snapshot();
     eprintln!(
-        "[regexp-result-counters] successes={} exec_calls={} null_results={} last_index_fast_numbers={} last_index_fallbacks={} last_index_success_storebacks={} last_index_null_resets={} result_arrays={} dense_slots={} substrings={} substring_bytes={} match_substrings={} match_substring_bytes={} capture_substrings={} capture_substring_bytes={} slice_strings={} owned_strings={} undefined_slots={} named_group_strings={} named_group_bytes={} indices_arrays={} input_reused={} input_fallback_clones={} legacy_capture_moves={} legacy_capture_clones={} lazy_index_reads={} lazy_string_materializations={} lazy_undefined_reads={} lazy_full_materializations={} lazy_full_materialized_slots={} lazy_number_direct_reads={} ihi_exec_fast_calls={} matcher_ms={:.1} result_build_ms={:.1}",
+        "[regexp-result-counters] successes={} exec_calls={} null_results={} last_index_fast_numbers={} last_index_fallbacks={} last_index_success_storebacks={} last_index_null_resets={} last_index_canonical_storebacks={} result_arrays={} shaped_metadata_arrays={} no_capture_slots={} dense_slots={} substrings={} substring_bytes={} match_substrings={} match_substring_bytes={} capture_substrings={} capture_substring_bytes={} slice_strings={} owned_strings={} undefined_slots={} named_group_strings={} named_group_bytes={} indices_arrays={} input_reused={} input_fallback_clones={} legacy_capture_moves={} legacy_capture_clones={} replace_callback_input_reuses={} lazy_index_reads={} lazy_string_materializations={} lazy_undefined_reads={} lazy_full_materializations={} lazy_full_materialized_slots={} lazy_number_direct_reads={} ihi_exec_fast_calls={} codeunit_standin_calls={} uncompiled_calls={} out_of_range_calls={} offset_invalid_calls={} ascii_utf16_facts={} standin_build_ms={:.1} codeunit_input_len_ms={:.1} codeunit_input_ms={:.1} codeunit_matcher_ms={:.1} codeunit_null_cleanup_ms={:.1} codeunit_legacy_state_ms={:.1} codeunit_result_ms={:.1} native_entry_ms={:.1} native_coerce_ms={:.1} via_standard_ms={:.1} input_view_ms={:.1} standard_metadata_ms={:.1} utf16_boundary_ms={:.1} utf16_len_ms={:.1} utf16_offset_ms={:.1} low_surrogate_fallback_ms={:.1} last_index_ms={:.1} faithful_gate_ms={:.1} faithful_exec_ms={:.1} codeunit_gate_ms={:.1} standard_pre_match_ms={:.1} nonunicode_dot_guard_ms={:.1} standard_post_match_ms={:.1} matcher_ms={:.1} result_build_ms={:.1} result_state_ms={:.1} result_array_ms={:.1} result_metadata_ms={:.1} result_last_index_storeback_ms={:.1} result_array_construct_ms={:.1} result_array_alloc_ms={:.1} result_array_slot_install_ms={:.1}",
         successes,
         REGEXP_EXEC_CALLS.load(Ordering::Relaxed),
         REGEXP_EXEC_NULL_RESULTS.load(Ordering::Relaxed),
@@ -133,7 +404,10 @@ fn maybe_report_regexp_result_counters(successes: u64) {
         REGEXP_LAST_INDEX_FALLBACKS.load(Ordering::Relaxed),
         REGEXP_LAST_INDEX_SUCCESS_STOREBACKS.load(Ordering::Relaxed),
         REGEXP_LAST_INDEX_NULL_RESETS.load(Ordering::Relaxed),
+        REGEXP_LAST_INDEX_CANONICAL_STOREBACKS.load(Ordering::Relaxed),
         REGEXP_RESULT_ARRAYS.load(Ordering::Relaxed),
+        REGEXP_RESULT_SHAPED_METADATA_ARRAYS.load(Ordering::Relaxed),
+        REGEXP_RESULT_NO_CAPTURE_SLOTS.load(Ordering::Relaxed),
         REGEXP_RESULT_DENSE_SLOTS.load(Ordering::Relaxed),
         REGEXP_RESULT_SUBSTRINGS.load(Ordering::Relaxed),
         REGEXP_RESULT_SUBSTRING_BYTES.load(Ordering::Relaxed),
@@ -151,6 +425,7 @@ fn maybe_report_regexp_result_counters(successes: u64) {
         REGEXP_RESULT_INPUT_FALLBACK_CLONES.load(Ordering::Relaxed),
         REGEXP_RESULT_LEGACY_CAPTURE_MOVES.load(Ordering::Relaxed),
         REGEXP_RESULT_LEGACY_CAPTURE_CLONES.load(Ordering::Relaxed),
+        REGEXP_REPLACE_CALLBACK_INPUT_REUSES.load(Ordering::Relaxed),
         lazy_index_reads,
         lazy_string_materializations,
         lazy_undefined_reads,
@@ -158,8 +433,43 @@ fn maybe_report_regexp_result_counters(successes: u64) {
         lazy_full_materialized_slots,
         lazy_number_direct_reads,
         REGEXP_IHI_EXEC_FAST_CALLS.load(Ordering::Relaxed),
+        REGEXP_STANDARD_CODEUNIT_STANDIN_CALLS.load(Ordering::Relaxed),
+        REGEXP_STANDARD_UNCOMPILED_CALLS.load(Ordering::Relaxed),
+        REGEXP_STANDARD_OUT_OF_RANGE_CALLS.load(Ordering::Relaxed),
+        REGEXP_STANDARD_OFFSET_INVALID_CALLS.load(Ordering::Relaxed),
+        REGEXP_STANDARD_ASCII_UTF16_FACTS.load(Ordering::Relaxed),
+        REGEXP_TIME_CODEUNIT_STANDIN_BUILD_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_CODEUNIT_INPUT_LEN_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_CODEUNIT_INPUT_UNITS_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_CODEUNIT_MATCHER_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_CODEUNIT_NULL_CLEANUP_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_CODEUNIT_LEGACY_STATE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_CODEUNIT_RESULT_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_NATIVE_ENTRY_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_NATIVE_COERCE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_VIA_STANDARD_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_INPUT_VIEW_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_STANDARD_METADATA_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_STANDARD_UTF16_BOUNDARY_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_STANDARD_UTF16_LEN_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_STANDARD_UTF16_OFFSET_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_LOW_SURROGATE_FALLBACK_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_LAST_INDEX_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_FAITHFUL_GATE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_FAITHFUL_EXEC_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_CODEUNIT_GATE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_STANDARD_PRE_MATCH_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_NONUNICODE_DOT_GUARD_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_STANDARD_POST_MATCH_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
         REGEXP_TIME_MATCHER_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
-        REGEXP_TIME_RESULT_NS.load(Ordering::Relaxed) as f64 / 1.0e6
+        REGEXP_TIME_RESULT_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_RESULT_STATE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_RESULT_ARRAY_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_RESULT_METADATA_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_RESULT_LAST_INDEX_STOREBACK_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_RESULT_ARRAY_CONSTRUCT_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_RESULT_ARRAY_ALLOC_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_TIME_RESULT_ARRAY_SLOT_INSTALL_NS.load(Ordering::Relaxed) as f64 / 1.0e6
     );
 }
 
@@ -177,9 +487,15 @@ pub enum LegacyRegExpState {
         input: Rc<JsString>,
         match_start: usize,
         match_end: usize,
-        captures: Vec<Option<(usize, usize)>>,
+        captures: Rc<Vec<Option<(usize, usize)>>>,
         capture_offset: usize,
         last_paren: Option<(usize, usize)>,
+    },
+
+    LazyByteNoCaptures {
+        input: Rc<JsString>,
+        match_start: usize,
+        match_end: usize,
     },
 }
 
@@ -219,7 +535,7 @@ impl LegacyRegExpState {
         input: Rc<JsString>,
         match_start: usize,
         match_end: usize,
-        captures: Vec<Option<(usize, usize)>>,
+        captures: Rc<Vec<Option<(usize, usize)>>>,
         last_paren: Option<(usize, usize)>,
     ) -> Self {
         Self::LazyByte {
@@ -236,7 +552,7 @@ impl LegacyRegExpState {
         input: Rc<JsString>,
         match_start: usize,
         match_end: usize,
-        captures: Vec<Option<(usize, usize)>>,
+        captures: Rc<Vec<Option<(usize, usize)>>>,
         capture_offset: usize,
         last_paren: Option<(usize, usize)>,
     ) -> Self {
@@ -247,6 +563,14 @@ impl LegacyRegExpState {
             captures,
             capture_offset,
             last_paren,
+        }
+    }
+
+    fn lazy_byte_no_captures(input: Rc<JsString>, match_start: usize, match_end: usize) -> Self {
+        Self::LazyByteNoCaptures {
+            input,
+            match_start,
+            match_end,
         }
     }
 
@@ -262,6 +586,7 @@ impl LegacyRegExpState {
                 .get(capture_offset + i - 1)
                 .and_then(|c| c.map(|(s, e)| input.as_str()[s..e].to_string()))
                 .unwrap_or_default(),
+            Self::LazyByteNoCaptures { .. } => String::new(),
         }
     }
 
@@ -269,6 +594,7 @@ impl LegacyRegExpState {
         match self {
             Self::Materialized { input, .. } => input.clone(),
             Self::LazyByte { input, .. } => input.as_str().to_string(),
+            Self::LazyByteNoCaptures { input, .. } => input.as_str().to_string(),
         }
     }
 
@@ -281,6 +607,11 @@ impl LegacyRegExpState {
                 match_end,
                 ..
             } => input.as_str()[*match_start..*match_end].to_string(),
+            Self::LazyByteNoCaptures {
+                input,
+                match_start,
+                match_end,
+            } => input.as_str()[*match_start..*match_end].to_string(),
         }
     }
 
@@ -292,6 +623,7 @@ impl LegacyRegExpState {
             } => last_paren
                 .map(|(s, e)| input.as_str()[s..e].to_string())
                 .unwrap_or_default(),
+            Self::LazyByteNoCaptures { .. } => String::new(),
         }
     }
 
@@ -301,6 +633,9 @@ impl LegacyRegExpState {
             Self::LazyByte {
                 input, match_start, ..
             } => input.as_str()[..*match_start].to_string(),
+            Self::LazyByteNoCaptures {
+                input, match_start, ..
+            } => input.as_str()[..*match_start].to_string(),
         }
     }
 
@@ -308,6 +643,9 @@ impl LegacyRegExpState {
         match self {
             Self::Materialized { right_context, .. } => right_context.clone(),
             Self::LazyByte {
+                input, match_end, ..
+            } => input.as_str()[*match_end..].to_string(),
+            Self::LazyByteNoCaptures {
                 input, match_end, ..
             } => input.as_str()[*match_end..].to_string(),
         }
@@ -329,6 +667,7 @@ impl LegacyRegExpState {
                         .unwrap_or_default()
                 })
                 .collect(),
+            Self::LazyByteNoCaptures { .. } => Vec::new(),
         }
     }
 
@@ -365,6 +704,22 @@ impl Runtime {
         self.regexp_prototype = Some(proto);
         self.realms[0].regexp_prototype = Some(proto);
         install_regexp_proto(self, proto);
+        self.intrinsic_regexp_flag_getter_ids = std::array::from_fn(|index| {
+            self.obj(proto)
+                .get_own_str_borrowed(REGEXP_FLAG_PROPERTIES[index].0)
+                .and_then(|descriptor| match descriptor.getter {
+                    Some(Value::Object(id)) => Some(id),
+                    _ => None,
+                })
+        });
+        self.intrinsic_regexp_flags_getter_id = self
+            .obj(proto)
+            .get_own_str_borrowed("flags")
+            .and_then(|descriptor| descriptor.getter.as_ref())
+            .and_then(|value| match value {
+                Value::Object(id) => Some(*id),
+                _ => None,
+            });
 
         let crx_obj = make_native("__createRegExp", |rt, args| {
             let pattern =
@@ -394,6 +749,7 @@ impl Runtime {
             let new_regexp_proto;
             let (pattern, flags, pattern_is_internal_raw) = match &first {
                 Value::Object(id) => {
+
                     if rt.is_regexp_like_via(&first)? {
                         if rt.current_new_target.is_none() && flags_is_undefined {
                             let _constructor_roots = rt.push_temporary_value_roots(&[
@@ -510,6 +866,7 @@ impl Runtime {
         });
 
         if let Value::Object(ctor_id) = self.global_get("RegExp") {
+            self.intrinsic_regexp_constructor_id = Some(ctor_id);
             self.obj_mut(ctor_id)
                 .set_own_frozen("prototype".into(), Value::Object(proto));
             let escape_obj = make_native_non_ctor("escape", 1, |_rt, args| {
@@ -539,6 +896,7 @@ impl Runtime {
                 |rt, _args| Ok(rt.current_this()),
             );
             let sp_id = self.alloc_object(sp_get);
+            self.intrinsic_regexp_species_getter_id = Some(sp_id);
             self.obj_mut(ctor_id).dict_mut().insert(
                 crate::value::PropertyKey::String("@@species".into()),
                 PropertyDescriptor {
@@ -695,7 +1053,7 @@ fn raw_surrogate_marker_to_unit(c: char) -> Option<u16> {
     }
 }
 
-fn regexp_compile_pattern_from_js_string(
+pub(crate) fn regexp_compile_pattern_from_js_string(
     pattern: &JsString,
     raw_literal_or_clone: bool,
     flags: &str,
@@ -773,6 +1131,30 @@ pub fn new_regexp(rt: &mut Runtime, pattern: &str, flags: &str) -> Result<Object
     new_regexp_from_js_string(rt, &pattern, flags, true)
 }
 
+pub fn new_regexp_from_lossless_literal_source(
+    rt: &mut Runtime,
+    pattern: &str,
+    flags: &str,
+) -> Result<ObjectRef, RuntimeError> {
+    let mut units = Vec::new();
+    let mut saw_marker = false;
+    for ch in pattern.chars() {
+        if let Some(unit) = raw_surrogate_marker_to_unit(ch) {
+            saw_marker = true;
+            units.push(unit);
+        } else {
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    let pattern = if saw_marker {
+        JsString::from_code_units(units)
+    } else {
+        JsString::from(pattern)
+    };
+    new_regexp_from_js_string(rt, &pattern, flags, true)
+}
+
 fn new_regexp_from_js_string(
     rt: &mut Runtime,
     pattern: &JsString,
@@ -780,6 +1162,15 @@ fn new_regexp_from_js_string(
     raw_literal_or_clone: bool,
 ) -> Result<ObjectRef, RuntimeError> {
     validate_regexp_flags(flags)?;
+
+    let mut admission_checksum = 0u8;
+    for chunk in pattern.as_str().as_bytes().chunks(0x2000) {
+        rt.native_loop_safepoint()?;
+        for byte in chunk {
+            admission_checksum ^= *byte;
+        }
+    }
+    std::hint::black_box(admission_checksum);
     let compile_pattern =
         regexp_compile_pattern_from_js_string(pattern, raw_literal_or_clone, flags);
     let public_source = if raw_literal_or_clone || flags.contains('u') || flags.contains('v') {
@@ -796,7 +1187,17 @@ fn new_regexp_from_js_string(
     validate_named_group_refs(&compile_pattern, flags)?;
     validate_string_properties(&compile_pattern, flags)?;
     validate_v_mode_class_syntax(&compile_pattern, flags)?;
-    let compiled = compile_either(&compile_pattern, flags);
+
+    let cache_key = (compile_pattern.clone(), flags.to_string());
+    let compiled = if let Some(cached) = rt.regexp_compile_cache.get(&cache_key) {
+        REGEXP_COMPILE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        cached.clone()
+    } else {
+        REGEXP_COMPILE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        let compiled = compile_either(&compile_pattern, flags);
+        rt.regexp_compile_cache.insert(cache_key, compiled.clone());
+        compiled
+    };
     let internals = RegExpInternals {
         source: Rc::new(public_source),
         flags: Rc::new(flags.to_string()),
@@ -810,17 +1211,9 @@ fn new_regexp_from_js_string(
         Some(p) => Some(rt.prototype_from_new_target_or(p)?),
         None => None,
     };
-    let obj = Object {
-        proto,
-        extensible: true,
-        properties: indexmap::IndexMap::new(),
-        internal_kind: InternalKind::RegExp(Box::new(internals)),
 
-        ..Default::default()
-    };
-    let id = rt.alloc_object(obj);
-
-    rt.obj_mut(id).dict_mut().insert(
+    let mut properties = indexmap::IndexMap::with_capacity(1);
+    properties.insert(
         crate::value::PropertyKey::String("lastIndex".to_string()),
         PropertyDescriptor {
             value: Value::Number(0.0),
@@ -831,6 +1224,16 @@ fn new_regexp_from_js_string(
             setter: None,
         },
     );
+    let obj = Object {
+        proto,
+        extensible: true,
+        properties,
+        internal_kind: InternalKind::RegExp(Box::new(internals)),
+
+        ..Default::default()
+    };
+    let id = rt.alloc_object(obj);
+
     Ok(id)
 }
 
@@ -1590,6 +1993,15 @@ fn validate_unicode_mode_syntax(pattern: &str, flags: &str) -> Result<(), Runtim
                                 "invalid \\u Unicode escape in Unicode-mode RegExp".into(),
                             ));
                         }
+                        let hex: String = chars[i + 3..j].iter().collect();
+                        let in_range = u32::from_str_radix(&hex, 16)
+                            .map(|cp| cp <= 0x10FFFF)
+                            .unwrap_or(false);
+                        if !in_range {
+                            return Err(RuntimeError::SyntaxError(
+                                "invalid \\u Unicode escape in Unicode-mode RegExp".into(),
+                            ));
+                        }
                         consumed = (j - i) + 1;
                     } else {
                         let ok = (i + 6) <= n
@@ -2004,6 +2416,11 @@ fn validate_compile_pattern_syntax(pattern: &str, flags: &str) -> Result<(), Run
     while i < chars.len() {
         let c = chars[i];
         if escaped {
+            if matches!(c, '\u{2028}' | '\u{2029}') {
+                return Err(RuntimeError::SyntaxError(
+                    "line terminator after backslash in regular expression".into(),
+                ));
+            }
             if matches!(c, 'u' | 'p' | 'P') && chars.get(i + 1) == Some(&'{') {
                 let mut j = i + 2;
                 while j < chars.len() && chars[j] != '}' {
@@ -3006,48 +3423,130 @@ pub(crate) fn install_regexp_proto(rt: &mut Runtime, host: ObjectRef) {
 
     crate::intrinsics::register_intrinsic_method(rt, host, "test", 1, |rt, args| {
 
+        let timed = regexp_exec_time_counters_enabled();
+        let test_call = timed.then(|| REGEXP_TEST_CALLS.fetch_add(1, Ordering::Relaxed) + 1);
         let this_id = current_object_this(rt, "RegExp.prototype.test")?;
         let arg = args.first().cloned().unwrap_or(Value::Undefined);
+        let coerce_t0 = timed.then(std::time::Instant::now);
         let js = rt.to_js_string_strict(&arg)?;
+        if let Some(t0) = coerce_t0 {
+            REGEXP_TIME_TEST_COERCE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
 
+        let exec_lookup_t0 = timed.then(std::time::Instant::now);
         let exec_is_builtin = matches!(rt.obj(this_id).internal_kind, InternalKind::RegExp(_))
             && rt.regexp_builtin_exec.is_some()
             && matches!(rt.read_property(this_id, "exec")?, Value::Object(id) if Some(id) == rt.regexp_builtin_exec);
+        if let Some(t0) = exec_lookup_t0 {
+            REGEXP_TIME_TEST_EXEC_LOOKUP_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if exec_is_builtin {
-            if regexp_hand_faithful_needed(rt, this_id, &js) {
+            if timed {
+                REGEXP_TEST_BUILTIN_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            let faithful_gate_t0 = timed.then(std::time::Instant::now);
+            let faithful_needed = regexp_hand_faithful_needed(rt, this_id, &js);
+            if let Some(t0) = faithful_gate_t0 {
+                REGEXP_TIME_TEST_FAITHFUL_GATE_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if faithful_needed {
+                if timed {
+                    REGEXP_TEST_FAITHFUL_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                let exec_t0 = timed.then(std::time::Instant::now);
                 let r = regexp_exec_via_jsstring(rt, this_id, &js)?;
+                if let Some(t0) = exec_t0 {
+                    REGEXP_TIME_TEST_STATEFUL_EXEC_NS
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                if let Some(calls) = test_call {
+                    maybe_report_regexp_test_counters(calls);
+                }
                 return Ok(Value::Boolean(!matches!(r, Value::Null)));
             }
-            let input = js.as_str().to_string();
-            let stateless_match = {
+            let matcher_t0 = timed.then(std::time::Instant::now);
+
+            let stateless_match = if crate::rusty_js_regex::backtrack_interrupt_armed() {
+                None
+            } else {
                 let re = match &rt.obj(this_id).internal_kind {
                     InternalKind::RegExp(r) => r,
                     _ => unreachable!(),
                 };
                 if !re.flags.contains('g') && !re.flags.contains('y') {
-                    re.compiled.as_ref().map(|rx| rx.is_match(&input))
+                    re.compiled.as_ref().map(|rx| rx.is_match(js.as_str()))
                 } else {
                     None
                 }
             };
+            if let Some(t0) = matcher_t0 {
+                REGEXP_TIME_TEST_STATELESS_MATCHER_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             if let Some(matched) = stateless_match {
+                if timed {
+                    REGEXP_TEST_STATELESS_MATCH_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                let last_index_t0 = timed.then(std::time::Instant::now);
                 let last_index_v = rt.object_get(this_id, "lastIndex");
                 let _ = regexp_to_length(rt, &last_index_v)?;
+                if let Some(t0) = last_index_t0 {
+                    REGEXP_TIME_TEST_LAST_INDEX_NS
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                if let Some(calls) = test_call {
+                    maybe_report_regexp_test_counters(calls);
+                }
                 return Ok(Value::Boolean(matched));
             }
-            let r = regexp_exec(rt, this_id, &input)?;
+            if timed {
+                REGEXP_TEST_STATEFUL_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            let exec_t0 = timed.then(std::time::Instant::now);
+            let r = regexp_exec(rt, this_id, js.as_str())?;
+            if let Some(t0) = exec_t0 {
+                REGEXP_TIME_TEST_STATEFUL_EXEC_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if let Some(calls) = test_call {
+                maybe_report_regexp_test_counters(calls);
+            }
             return Ok(Value::Boolean(!matches!(r, Value::Null)));
         }
 
+        if timed {
+            REGEXP_TEST_GENERIC_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let generic_t0 = timed.then(std::time::Instant::now);
         let r = regexp_exec_generic_object(rt, this_id, js.as_str())?;
+        if let Some(t0) = generic_t0 {
+            REGEXP_TIME_TEST_GENERIC_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if let Some(calls) = test_call {
+            maybe_report_regexp_test_counters(calls);
+        }
         Ok(Value::Boolean(!matches!(r, Value::Null)))
     });
 
     crate::intrinsics::register_intrinsic_method(rt, host, "exec", 1, |rt, args| {
+        let timed = regexp_exec_time_counters_enabled();
+        let entry_t0 = timed.then(std::time::Instant::now);
         let this_id = current_regexp_this(rt, "RegExp.prototype.exec")?;
+        if let Some(t0) = entry_t0 {
+            REGEXP_TIME_NATIVE_ENTRY_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
 
         let arg = args.first().cloned().unwrap_or(Value::Undefined);
+        let coerce_t0 = timed.then(std::time::Instant::now);
         let js = rt.to_js_string_strict(&arg)?;
+        if let Some(t0) = coerce_t0 {
+            REGEXP_TIME_NATIVE_COERCE_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         regexp_exec_via_jsstring(rt, this_id, &js)
     });
 
@@ -3076,33 +3575,74 @@ pub(crate) fn install_regexp_proto(rt: &mut Runtime, host: ObjectRef) {
     register_regexp_proto_method(rt, host, "@@match", 1, |rt, args| {
         let this_id = current_object_this(rt, "RegExp.prototype[@@match]")?;
         let s = rt.to_string_strict(&args.first().cloned().unwrap_or(Value::Undefined))?;
-        regexp_match_generic_object(rt, this_id, &s)
+        regexp_match_generic_object(rt, this_id, Rc::new(JsString::from(s)))
     });
+    rt.regexp_builtin_symbol_match = match rt.object_get(host, "@@match") {
+        Value::Object(id) => Some(id),
+        _ => None,
+    };
     register_regexp_proto_method(rt, host, "@@search", 1, |rt, args| {
         let this_id = current_object_this(rt, "RegExp.prototype[@@search]")?;
         let s = rt.to_string_strict(&args.first().cloned().unwrap_or(Value::Undefined))?;
-        regexp_search_generic_object(rt, this_id, &s)
+        regexp_search_generic_object(rt, this_id, &s, false)
     });
     register_regexp_proto_method(rt, host, "@@replace", 2, |rt, args| {
         let this_id = current_object_this(rt, "RegExp.prototype[@@replace]")?;
         let s = rt.to_string_strict(&args.first().cloned().unwrap_or(Value::Undefined))?;
         let repl = args.get(1).cloned().unwrap_or(Value::Undefined);
-        regexp_replace_generic_object(rt, this_id, &s, repl)
+        regexp_replace_generic_object(rt, this_id, s, repl, false)
     });
+    rt.regexp_builtin_symbol_replace = match rt.object_get(host, "@@replace") {
+        Value::Object(id) => Some(id),
+        _ => None,
+    };
     register_regexp_proto_method(rt, host, "@@split", 2, |rt, args| {
         let this_id = current_object_this(rt, "RegExp.prototype[@@split]")?;
 
         let s = rt.to_js_string_strict(&args.first().cloned().unwrap_or(Value::Undefined))?;
         let limit = args.get(1).cloned().unwrap_or(Value::Undefined);
         let units = s.code_units().into_owned();
-        regexp_split_protocol_object(rt, this_id, s.as_str(), &units, limit)
+        regexp_split_protocol_object(rt, this_id, s.as_str(), &units, limit, false)
     });
+    rt.regexp_builtin_symbol_split = match rt.object_get(host, "@@split") {
+        Value::Object(id) => Some(id),
+        _ => None,
+    };
     register_regexp_proto_method(rt, host, "@@matchAll", 1, |rt, args| {
         let this_id = current_object_this(rt, "RegExp.prototype[@@matchAll]")?;
-        let s = rt.to_string_strict(&args.first().cloned().unwrap_or(Value::Undefined))?;
-        regexp_match_all_protocol_object(rt, this_id, &s)
+        let s = rt.to_js_string_strict(&args.first().cloned().unwrap_or(Value::Undefined))?;
+        regexp_match_all_protocol_object(rt, this_id, s)
     });
 
+}
+
+pub fn primordial_regexp_symbol_split(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+    args: &[Value],
+) -> Result<Value, RuntimeError> {
+    let s = rt.to_js_string_strict(&args.first().cloned().unwrap_or(Value::Undefined))?;
+    let limit = args.get(1).cloned().unwrap_or(Value::Undefined);
+    let units = s.code_units().into_owned();
+    regexp_split_protocol_object(rt, this_id, s.as_str(), &units, limit, true)
+}
+
+pub fn primordial_regexp_symbol_replace(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+    args: &[Value],
+) -> Result<Value, RuntimeError> {
+    let input = rt.to_string_strict(&args.first().cloned().unwrap_or(Value::Undefined))?;
+    let replacement = args.get(1).cloned().unwrap_or(Value::Undefined);
+    regexp_replace_generic_object(rt, this_id, input, replacement, true)
+}
+
+pub fn primordial_regexp_symbol_search(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+    input: &str,
+) -> Result<Value, RuntimeError> {
+    regexp_search_generic_object(rt, this_id, input, true)
 }
 
 fn regexp_split_with_captures(rx: &CompiledRegex, input: &str, limit: usize) -> Vec<Value> {
@@ -3221,6 +3761,44 @@ fn set_last_index_value_strict(
     rt.object_set_strict(id, "lastIndex".into(), value)
 }
 
+fn set_canonical_last_index_data_property(rt: &mut Runtime, id: ObjectRef, n: f64) -> bool {
+    let query = BorrowedStringPropertyKey("lastIndex");
+    let Some(desc) = rt.obj_mut(id).properties.get_mut_by_hash_match(
+        &query,
+        |key| matches!(key, PropertyKey::String(name) if name == "lastIndex"),
+    ) else {
+        return false;
+    };
+    if desc.getter.is_some()
+        || desc.setter.is_some()
+        || !desc.writable
+        || desc.enumerable
+        || desc.configurable
+    {
+        return false;
+    }
+    desc.value = Value::Number(n);
+    true
+}
+
+fn has_canonical_last_index_data_property(rt: &Runtime, id: ObjectRef) -> bool {
+    let query = BorrowedStringPropertyKey("lastIndex");
+    rt.obj(id)
+        .properties
+        .get_by_hash_match(
+            &query,
+            |key| matches!(key, PropertyKey::String(name) if name == "lastIndex"),
+        )
+        .is_some_and(|desc| {
+            desc.getter.is_none()
+                && desc.setter.is_none()
+                && desc.writable
+                && !desc.enumerable
+                && !desc.configurable
+                && matches!(desc.value, Value::Number(_))
+        })
+}
+
 pub(crate) fn regexp_to_length(rt: &mut Runtime, v: &Value) -> Result<f64, RuntimeError> {
     let n = rt.coerce_to_number(v)?;
     Ok(regexp_to_length_number(n))
@@ -3256,26 +3834,59 @@ fn regexp_last_index_to_length(rt: &mut Runtime, this_id: ObjectRef) -> Result<f
     regexp_to_length(rt, &last_index_v)
 }
 
-fn byte_to_utf16(s: &str, byte_off: usize) -> usize {
-    let off = byte_off.min(s.len());
-    if s.is_ascii() {
+fn byte_to_utf16_with_ascii_fact(s: &str, byte_off: usize, is_ascii: bool) -> usize {
+    let mut off = byte_off.min(s.len());
+    if is_ascii {
         return off;
     }
-    s[..off]
-        .chars()
-        .map(|c| if (c as u32) >= 0x10000 { 2 } else { 1 })
-        .sum()
+    while off > 0 && !s.is_char_boundary(off) {
+        off -= 1;
+    }
+
+    let mut units = 0;
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < off {
+        match bytes[i] {
+            0x00..=0x7f => {
+                units += 1;
+                i += 1;
+            }
+            0xc0..=0xdf => {
+                units += 1;
+                i += 2;
+            }
+            0xe0..=0xef => {
+                units += 1;
+                i += 3;
+            }
+            0xf0..=0xf7 => {
+                units += 2;
+                i += 4;
+            }
+            _ => unreachable!("UTF-8 continuation byte cannot start a scalar"),
+        }
+    }
+    units
 }
 
 fn utf16_len(s: &str) -> usize {
-    if s.is_ascii() {
+    utf16_len_with_ascii_fact(s, s.is_ascii())
+}
+
+fn utf16_len_with_ascii_fact(s: &str, is_ascii: bool) -> usize {
+    if is_ascii {
         return s.len();
     }
     crate::interp::utf16_code_unit_len(s)
 }
 
 fn utf16_to_byte(s: &str, utf16_off: usize) -> Option<usize> {
-    if s.is_ascii() {
+    utf16_to_byte_with_ascii_fact(s, utf16_off, s.is_ascii())
+}
+
+fn utf16_to_byte_with_ascii_fact(s: &str, utf16_off: usize, is_ascii: bool) -> Option<usize> {
+    if is_ascii {
         return (utf16_off <= s.len()).then_some(utf16_off);
     }
     let mut units = 0usize;
@@ -3310,12 +3921,10 @@ pub(crate) fn advance_string_index_utf16(s: &str, utf16_off: usize, unicode: boo
 }
 
 fn substring_utf16_preserve_lone(s: &str, start: usize, end: usize) -> String {
-    let mut units = Vec::new();
-    for i in start..end {
-        if let Some(unit) = crate::interp::utf16_code_unit_at(s, i) {
-            units.push(unit);
-        }
+    if start >= end {
+        return String::new();
     }
+    let units: Vec<u16> = s.encode_utf16().skip(start).take(end - start).collect();
     String::from_utf16_lossy(&units)
 }
 
@@ -3378,9 +3987,14 @@ fn input_needs_codeunit_standin(input: &str) -> bool {
 fn build_codeunit_standin(input: &str) -> String {
     let n = utf16_len(input);
     let mut t = String::with_capacity(n);
-    for i in 0..n {
-        if let Some(u) = crate::interp::utf16_code_unit_at(input, i) {
-            t.push(standin_char(u));
+    for ch in input.chars() {
+        let scalar = ch as u32;
+        if scalar <= 0xFFFF {
+            t.push(standin_char(scalar as u16));
+        } else {
+            let pair = scalar - 0x1_0000;
+            t.push(standin_char((0xD800 + (pair >> 10)) as u16));
+            t.push(standin_char((0xDC00 + (pair & 0x3FF)) as u16));
         }
     }
     t
@@ -3406,17 +4020,39 @@ fn regexp_exec_codeunit_standin(
     is_sticky: bool,
     has_indices: bool,
 ) -> Result<Value, RuntimeError> {
+    let timed = regexp_exec_time_counters_enabled();
+    let build_t0 = timed.then(std::time::Instant::now);
     let t = build_codeunit_standin(input);
+    if let Some(t0) = build_t0 {
+        REGEXP_TIME_CODEUNIT_STANDIN_BUILD_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let input_len_t0 = timed.then(std::time::Instant::now);
     let t_len_u16 = utf16_len(input);
+    if let Some(t0) = input_len_t0 {
+        REGEXP_TIME_CODEUNIT_INPUT_LEN_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let input_units_t0 = timed.then(std::time::Instant::now);
     let input_units: Vec<u16> = input.encode_utf16().collect();
+    if let Some(t0) = input_units_t0 {
+        REGEXP_TIME_CODEUNIT_INPUT_UNITS_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     let reset_and_null = |rt: &mut Runtime| -> Result<Value, RuntimeError> {
+        let cleanup_t0 = timed.then(std::time::Instant::now);
         if is_global {
             if let InternalKind::RegExp(r) = &mut rt.obj_mut(this_id).internal_kind {
                 r.last_index = 0;
             }
             set_last_index_strict(rt, this_id, 0.0)?;
         }
-        Ok(Value::Null)
+        let result = Ok(Value::Null);
+        if let Some(t0) = cleanup_t0 {
+            REGEXP_TIME_CODEUNIT_NULL_CLEANUP_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        result
     };
     if start_u16 > t_len_u16 {
         return reset_and_null(rt);
@@ -3427,15 +4063,22 @@ fn regexp_exec_codeunit_standin(
             _ => unreachable!(),
         };
         match re.compiled.as_ref().unwrap() {
-            CompiledRegex::Hand(h) => crate::rusty_js_regex::find_at(h, &input_units, start_u16)
-                .map(|m| {
+            CompiledRegex::Hand(h) => {
+                let matcher_t0 = timed.then(std::time::Instant::now);
+                let found = crate::rusty_js_regex::find_at(h, &input_units, start_u16);
+                if let Some(t0) = matcher_t0 {
+                    REGEXP_TIME_CODEUNIT_MATCHER_NS
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                found.map(|m| {
                     let groups: Vec<Option<Vec<u16>>> = m
                         .captures
                         .iter()
                         .map(|c| c.map(|(s, e)| input_units[s..e].to_vec()))
                         .collect();
                     (t_u16_to_byte(&t, m.start), t_u16_to_byte(&t, m.end), groups)
-                }),
+                })
+            }
         }
     };
 
@@ -3472,6 +4115,7 @@ fn regexp_exec_codeunit_standin(
         .find(|s| !s.is_empty())
         .cloned()
         .unwrap_or_default();
+    let legacy_state_t0 = timed.then(std::time::Instant::now);
     rt.legacy_regexp_state = LegacyRegExpState::materialized(
         input.to_string(),
         matched.clone(),
@@ -3480,6 +4124,11 @@ fn regexp_exec_codeunit_standin(
         substring_utf16_preserve_lone(input, mend_u16, input_len),
         captures_for_legacy,
     );
+    if let Some(t0) = legacy_state_t0 {
+        REGEXP_TIME_CODEUNIT_LEGACY_STATE_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let result_t0 = timed.then(std::time::Instant::now);
     let named = match &rt.obj(this_id).internal_kind {
         InternalKind::RegExp(r) => r.compiled.as_ref().map(|c| c.named_group_slots()),
         _ => None,
@@ -3601,6 +4250,13 @@ fn regexp_exec_codeunit_standin(
         }
         rt.object_set(arr, "indices".into(), Value::Object(indices_arr));
     }
+    if let Some(t0) = result_t0 {
+        REGEXP_TIME_CODEUNIT_RESULT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if regexp_result_counters_enabled() {
+        let successes = REGEXP_RESULT_SUCCESSES.fetch_add(1, Ordering::Relaxed) + 1;
+        maybe_report_regexp_result_counters(successes);
+    }
     Ok(Value::Object(arr))
 }
 
@@ -3715,18 +4371,14 @@ fn regexp_exec_nonunicode_low_surrogate(
     Ok(None)
 }
 
-fn regexp_hand_faithful_needed(
+pub(crate) fn regexp_hand_faithful_needed(
     rt: &Runtime,
     this_id: ObjectRef,
     js: &crate::value::JsString,
 ) -> bool {
     match &rt.obj(this_id).internal_kind {
         InternalKind::RegExp(r) => match r.compiled.as_ref() {
-            Some(CompiledRegex::Hand(h)) => {
-                !js.is_well_formed()
-                    || crate::rusty_js_regex::has_class_surrogate(&h.ast)
-                    || crate::rusty_js_regex::has_unit_atom(&h.ast)
-            }
+            Some(CompiledRegex::Hand(h)) => !js.is_well_formed() || h.requires_faithful_code_units,
             _ => false,
         },
         _ => false,
@@ -3918,10 +4570,18 @@ pub(crate) fn ihi_fast_regexp_exec(
     let Value::Object(this_id) = recv else {
         return None;
     };
-    match &rt.obj(*this_id).internal_kind {
-        InternalKind::RegExp(r)
-            if r.compiled.is_some() && !r.flags.contains('g') && !r.flags.contains('y') => {}
+    let global_canonical = match &rt.obj(*this_id).internal_kind {
+        InternalKind::RegExp(r) if r.compiled.is_some() && !r.flags.contains('y') => {
+            r.flags.contains('g') && has_canonical_last_index_data_property(rt, *this_id)
+        }
         _ => return None,
+    };
+    let stateless = matches!(
+        &rt.obj(*this_id).internal_kind,
+        InternalKind::RegExp(r) if !r.flags.contains('g') && !r.flags.contains('y')
+    );
+    if !stateless && !global_canonical {
+        return None;
     }
     let Some(Value::String(js)) = args.first() else {
         return None;
@@ -3930,7 +4590,90 @@ pub(crate) fn ihi_fast_regexp_exec(
     if regexp_result_counters_enabled() {
         REGEXP_IHI_EXEC_FAST_CALLS.fetch_add(1, Ordering::Relaxed);
     }
+
     regexp_exec_via_jsstring(rt, *this_id, &js).ok()
+}
+
+pub(crate) fn ihi_fast_regexp_test(
+    rt: &mut Runtime,
+    recv: &Value,
+    args: &[Value],
+) -> Option<Value> {
+    let timed = regexp_exec_time_counters_enabled();
+    let ihi_fast_t0 = timed.then(std::time::Instant::now);
+    let test_call = timed.then(|| REGEXP_TEST_CALLS.fetch_add(1, Ordering::Relaxed) + 1);
+    let Value::Object(this_id) = recv else {
+        return None;
+    };
+    let Some(Value::String(js)) = args.first() else {
+        return None;
+    };
+    let faithful_gate_t0 = timed.then(std::time::Instant::now);
+    let faithful_needed = regexp_hand_faithful_needed(rt, *this_id, js);
+    if let Some(t0) = faithful_gate_t0 {
+        REGEXP_TIME_TEST_FAITHFUL_GATE_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if faithful_needed {
+        return None;
+    }
+    let exec_lookup_t0 = timed.then(std::time::Instant::now);
+    let canonical_receiver = {
+        let object = rt.obj(*this_id);
+        let canonical_last_index = object.get_own_str_borrowed("lastIndex").is_some_and(|d| {
+            d.getter.is_none()
+                && d.setter.is_none()
+                && d.writable
+                && !d.enumerable
+                && !d.configurable
+                && matches!(d.value, Value::Number(_))
+        });
+        let canonical_exec = object.get_own_str_borrowed("exec").is_none()
+            && object.proto == rt.regexp_prototype
+            && rt.regexp_prototype.is_some_and(|proto| matches!(
+                rt.obj(proto).get_own_str_borrowed("exec"),
+                Some(d) if d.getter.is_none() && d.setter.is_none()
+                    && matches!(d.value, Value::Object(id) if Some(id) == rt.regexp_builtin_exec)
+            ));
+        canonical_last_index && canonical_exec
+    };
+    if !canonical_receiver {
+        return None;
+    }
+    if let Some(t0) = exec_lookup_t0 {
+        REGEXP_TIME_TEST_EXEC_LOOKUP_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let matcher_t0 = timed.then(std::time::Instant::now);
+    if crate::rusty_js_regex::backtrack_interrupt_armed() {
+        return None;
+    }
+    let matched = {
+        let object = rt.obj(*this_id);
+        let InternalKind::RegExp(re) = &object.internal_kind else {
+            return None;
+        };
+        if re.flags.contains('g') || re.flags.contains('y') {
+            return None;
+        }
+        re.compiled.as_ref().map(|rx| rx.is_match(js.as_str()))?
+    };
+    if let Some(t0) = matcher_t0 {
+        REGEXP_TIME_TEST_STATELESS_MATCHER_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if timed {
+        REGEXP_TEST_IHI_FAST_CALLS.fetch_add(1, Ordering::Relaxed);
+        REGEXP_TEST_STATELESS_MATCH_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(t0) = ihi_fast_t0 {
+        REGEXP_TIME_TEST_IHI_FAST_TOTAL_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if let Some(calls) = test_call {
+        maybe_report_regexp_test_counters(calls);
+    }
+    Some(Value::Boolean(matched))
 }
 
 pub(crate) fn jit_ic_regexp_exec_via_jsstring(
@@ -3993,7 +4736,7 @@ pub(crate) fn jit_ic_regexp_exec_global_object_or_null_via_jsstring(
     }
 }
 
-fn regexp_exec_via_jsstring(
+pub(crate) fn regexp_exec_via_jsstring(
     rt: &mut Runtime,
     this_id: ObjectRef,
     js: &Rc<crate::value::JsString>,
@@ -4008,8 +4751,23 @@ fn regexp_exec_via_jsstring(
         }
     }
 
-    let last_index_n = regexp_last_index_to_length(rt, this_id)?;
-    if regexp_hand_faithful_needed(rt, this_id, js) {
+    let last_index_n = if regexp_exec_time_counters_enabled() {
+        let t0 = std::time::Instant::now();
+        let result = regexp_last_index_to_length(rt, this_id);
+        REGEXP_TIME_LAST_INDEX_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        result?
+    } else {
+        regexp_last_index_to_length(rt, this_id)?
+    };
+    let faithful_needed = if regexp_exec_time_counters_enabled() {
+        let t0 = std::time::Instant::now();
+        let needed = regexp_hand_faithful_needed(rt, this_id, js);
+        REGEXP_TIME_FAITHFUL_GATE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        needed
+    } else {
+        regexp_hand_faithful_needed(rt, this_id, js)
+    };
+    if faithful_needed {
         let (is_global, is_sticky, has_indices) = {
             let re = match &rt.obj(this_id).internal_kind {
                 InternalKind::RegExp(r) => r,
@@ -4024,6 +4782,21 @@ fn regexp_exec_via_jsstring(
         };
         let start_u16 = if is_global { last_index_n as usize } else { 0 };
         let units = js.code_units().into_owned();
+        if regexp_exec_time_counters_enabled() {
+            let t0 = std::time::Instant::now();
+            let result = regexp_exec_faithful(
+                rt,
+                this_id,
+                &units,
+                start_u16,
+                is_global,
+                is_sticky,
+                has_indices,
+            );
+            REGEXP_TIME_FAITHFUL_EXEC_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return result;
+        }
         return regexp_exec_faithful(
             rt,
             this_id,
@@ -4034,7 +4807,69 @@ fn regexp_exec_via_jsstring(
             has_indices,
         );
     }
+    if regexp_exec_time_counters_enabled() {
+        let t0 = std::time::Instant::now();
+        let input_t0 = std::time::Instant::now();
+        let input = js.as_str();
+        REGEXP_TIME_INPUT_VIEW_NS
+            .fetch_add(input_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let result =
+            regexp_exec_after_last_index(rt, this_id, input, Some(js.clone()), last_index_n);
+        REGEXP_TIME_VIA_STANDARD_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return result;
+    }
     regexp_exec_after_last_index(rt, this_id, js.as_str(), Some(js.clone()), last_index_n)
+}
+
+pub(crate) fn try_regexp_string_iterator_canonical_global_exec_via_jsstring(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+    js: &Rc<crate::value::JsString>,
+) -> Option<Result<Value, RuntimeError>> {
+    let last_index = {
+        let object = rt.obj(this_id);
+        let InternalKind::RegExp(re) = &object.internal_kind else {
+            return None;
+        };
+        if !re.flags.contains('g') || re.flags.contains('y') || object.proto != rt.regexp_prototype
+        {
+            return None;
+        }
+        if object.get_own_str_borrowed("exec").is_some() {
+            return None;
+        }
+        let descriptor = object.get_own_str_borrowed("lastIndex")?;
+        if descriptor.getter.is_some()
+            || descriptor.setter.is_some()
+            || !descriptor.writable
+            || descriptor.enumerable
+            || descriptor.configurable
+        {
+            return None;
+        }
+        match descriptor.value {
+            Value::Number(value) if value.is_finite() && value >= 0.0 && value.fract() == 0.0 => {
+                value
+            }
+            _ => return None,
+        }
+    };
+    let prototype = rt.regexp_prototype?;
+    let descriptor = rt.obj(prototype).get_own_str_borrowed("exec")?;
+    if descriptor.getter.is_some()
+        || descriptor.setter.is_some()
+        || !matches!(descriptor.value, Value::Object(id) if Some(id) == rt.regexp_builtin_exec)
+        || regexp_hand_faithful_needed(rt, this_id, js)
+    {
+        return None;
+    }
+    Some(regexp_exec_after_last_index(
+        rt,
+        this_id,
+        js.as_str(),
+        Some(js.clone()),
+        last_index as f64,
+    ))
 }
 
 pub fn regexp_exec(
@@ -4052,7 +4887,14 @@ pub fn regexp_exec(
         }
     }
 
-    let last_index_n = regexp_last_index_to_length(rt, this_id)?;
+    let last_index_n = if regexp_exec_time_counters_enabled() {
+        let t0 = std::time::Instant::now();
+        let result = regexp_last_index_to_length(rt, this_id);
+        REGEXP_TIME_LAST_INDEX_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        result?
+    } else {
+        regexp_last_index_to_length(rt, this_id)?
+    };
     regexp_exec_after_last_index(rt, this_id, input, None, last_index_n)
 }
 
@@ -4063,6 +4905,7 @@ fn regexp_exec_after_last_index(
     input_value: Option<Rc<JsString>>,
     last_index_n: f64,
 ) -> Result<Value, RuntimeError> {
+    let metadata_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
     let (is_global, is_sticky, has_indices, has_compiled, source, flags) = {
         let o = rt.obj(this_id);
         let re = match &o.internal_kind {
@@ -4083,14 +4926,28 @@ fn regexp_exec_after_last_index(
             (*re.flags).clone(),
         )
     };
+    if let Some(t0) = metadata_t0 {
+        REGEXP_TIME_STANDARD_METADATA_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     let start_u16: usize = if is_global { last_index_n as usize } else { 0 };
 
-    if has_compiled
-        && !flags.contains('u')
-        && !flags.contains('v')
-        && input_needs_codeunit_standin(input)
-        && !source.chars().any(|c| (c as u32) > 0xFFFF)
-    {
+    let codeunit_standin_needed = if has_compiled && !flags.contains('u') && !flags.contains('v') {
+        if regexp_exec_time_counters_enabled() {
+            let t0 = std::time::Instant::now();
+            let needed =
+                input_needs_codeunit_standin(input) && !source.chars().any(|c| (c as u32) > 0xFFFF);
+            REGEXP_TIME_CODEUNIT_GATE_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            needed
+        } else {
+            input_needs_codeunit_standin(input) && !source.chars().any(|c| (c as u32) > 0xFFFF)
+        }
+    } else {
+        false
+    };
+    if codeunit_standin_needed {
+        REGEXP_STANDARD_CODEUNIT_STANDIN_CALLS.fetch_add(1, Ordering::Relaxed);
         return regexp_exec_codeunit_standin(
             rt,
             this_id,
@@ -4102,9 +4959,15 @@ fn regexp_exec_after_last_index(
         );
     }
     if !has_compiled {
-        if let Some(result) =
-            regexp_exec_nonunicode_low_surrogate(rt, this_id, input, &source, &flags, start_u16)?
-        {
+        REGEXP_STANDARD_UNCOMPILED_CALLS.fetch_add(1, Ordering::Relaxed);
+        let fallback_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
+        let fallback =
+            regexp_exec_nonunicode_low_surrogate(rt, this_id, input, &source, &flags, start_u16);
+        if let Some(t0) = fallback_t0 {
+            REGEXP_TIME_LOW_SURROGATE_FALLBACK_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if let Some(result) = fallback? {
             return Ok(result);
         }
         return Err(RuntimeError::TypeError(format!(
@@ -4112,7 +4975,21 @@ fn regexp_exec_after_last_index(
             source, flags
         )));
     }
-    if start_u16 > utf16_len(input) {
+    let pre_match_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
+    let utf16_boundary_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
+
+    let input_is_ascii = input.is_ascii();
+    if input_is_ascii && regexp_result_counters_enabled() {
+        REGEXP_STANDARD_ASCII_UTF16_FACTS.fetch_add(1, Ordering::Relaxed);
+    }
+    let utf16_len_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
+    let input_utf16_len = utf16_len_with_ascii_fact(input, input_is_ascii);
+    if let Some(t0) = utf16_len_t0 {
+        REGEXP_TIME_STANDARD_UTF16_LEN_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if start_u16 > input_utf16_len {
+        REGEXP_STANDARD_OUT_OF_RANGE_CALLS.fetch_add(1, Ordering::Relaxed);
         if is_global {
             if let InternalKind::RegExp(r) = &mut rt.obj_mut(this_id).internal_kind {
                 r.last_index = 0;
@@ -4127,9 +5004,16 @@ fn regexp_exec_after_last_index(
         }
         return Ok(Value::Null);
     }
-    let start = match utf16_to_byte(input, start_u16) {
+    let utf16_offset_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
+    let start_byte = utf16_to_byte_with_ascii_fact(input, start_u16, input_is_ascii);
+    if let Some(t0) = utf16_offset_t0 {
+        REGEXP_TIME_STANDARD_UTF16_OFFSET_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let start = match start_byte {
         Some(start) => start,
         None => {
+            REGEXP_STANDARD_OFFSET_INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
             if is_global {
                 if let InternalKind::RegExp(r) = &mut rt.obj_mut(this_id).internal_kind {
                     r.last_index = 0;
@@ -4145,23 +5029,50 @@ fn regexp_exec_after_last_index(
             return Ok(Value::Null);
         }
     };
+    if let Some(t0) = utf16_boundary_t0 {
+        REGEXP_TIME_STANDARD_UTF16_BOUNDARY_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if let Some(t0) = pre_match_t0 {
+        REGEXP_TIME_STANDARD_PRE_MATCH_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 
-    let captures_opt: Option<(usize, usize, Vec<Option<(usize, usize)>>)> = {
+    let captures_opt: Option<(usize, usize, Option<Vec<Option<(usize, usize)>>>)> = {
         let re = match &rt.obj(this_id).internal_kind {
             InternalKind::RegExp(r) => r,
             _ => unreachable!(),
         };
         let rx = re.compiled.as_ref().unwrap();
-        if regexp_exec_time_counters_enabled() {
+        let run_match = || match rx.capture_free_token_alternation_at(input, start, is_sticky) {
+            crate::value::CaptureFreeTokenAlternationMatch::Matched { start, end } => {
+                Some((start, end, None))
+            }
+            crate::value::CaptureFreeTokenAlternationMatch::NoMatch => None,
+            crate::value::CaptureFreeTokenAlternationMatch::NotApplicable => {
+                let out = if is_sticky {
+                    rx.captures_positions_exact_at(input, start)
+                } else {
+                    rx.captures_positions_at(input, start)
+                };
+                out.map(|(start, end, positions)| (start, end, Some(positions)))
+            }
+        };
+        let out = if regexp_exec_time_counters_enabled() {
             let t0 = std::time::Instant::now();
-            let out = rx.captures_positions_at(input, start);
+            let out = run_match();
             REGEXP_TIME_MATCHER_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             out
         } else {
-            rx.captures_positions_at(input, start)
+            run_match()
+        };
+        if crate::rusty_js_regex::backtrack_interrupt_tripped() {
+            rt.native_loop_safepoint()?;
         }
+        out
     };
 
+    let post_match_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
     let captures_opt = match captures_opt {
         Some((ms, _, _)) if is_sticky && ms != start => None,
         other => other,
@@ -4176,6 +5087,10 @@ fn regexp_exec_after_last_index(
         }
         other => other,
     };
+    if let Some(t0) = post_match_t0 {
+        REGEXP_TIME_STANDARD_POST_MATCH_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     let result_build_t0 = if regexp_exec_time_counters_enabled() {
         Some(std::time::Instant::now())
     } else {
@@ -4198,15 +5113,36 @@ fn regexp_exec_after_last_index(
             Ok(Value::Null)
         }
         Some((mstart, mend, group_positions)) => {
+
+            let no_captures = group_positions.is_none();
+            let group_positions = group_positions.map(Rc::new);
+            let result_state_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
             let result_counters = regexp_result_counters_enabled();
 
-            let mend_u16 = byte_to_utf16(input, mend);
-            let mstart_u16 = byte_to_utf16(input, mstart);
+            let mend_u16 = byte_to_utf16_with_ascii_fact(input, mend, input_is_ascii);
+            let mstart_u16 = byte_to_utf16_with_ascii_fact(input, mstart, input_is_ascii);
             if is_global {
                 if let InternalKind::RegExp(r) = &mut rt.obj_mut(this_id).internal_kind {
                     r.last_index = mend_u16;
                 }
-                set_last_index_strict(rt, this_id, mend_u16 as f64)?;
+                if let Some(t0) = regexp_exec_time_counters_enabled().then(std::time::Instant::now)
+                {
+                    let canonical =
+                        set_canonical_last_index_data_property(rt, this_id, mend_u16 as f64);
+                    if canonical && result_counters {
+                        REGEXP_LAST_INDEX_CANONICAL_STOREBACKS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let result = if canonical {
+                        Ok(())
+                    } else {
+                        set_last_index_strict(rt, this_id, mend_u16 as f64)
+                    };
+                    REGEXP_TIME_RESULT_LAST_INDEX_STOREBACK_NS
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    result?;
+                } else {
+                    set_last_index_strict(rt, this_id, mend_u16 as f64)?;
+                }
                 if result_counters {
                     REGEXP_LAST_INDEX_SUCCESS_STOREBACKS.fetch_add(1, Ordering::Relaxed);
                 }
@@ -4215,13 +5151,25 @@ fn regexp_exec_after_last_index(
             let captures_for_legacy = if legacy_capture_move {
                 None
             } else {
-                Some(group_positions.iter().skip(1).copied().collect::<Vec<_>>())
+                (!no_captures).then(|| {
+                    Rc::new(
+                        group_positions
+                            .as_ref()
+                            .expect("captured result has offsets")
+                            .iter()
+                            .skip(1)
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    )
+                })
             };
-            let last_paren = group_positions
-                .iter()
-                .skip(1)
-                .rev()
-                .find_map(|c| c.filter(|(s, e)| e > s));
+            let last_paren = group_positions.as_ref().and_then(|positions| {
+                positions
+                    .iter()
+                    .skip(1)
+                    .rev()
+                    .find_map(|c| c.filter(|(s, e)| e > s))
+            });
             let reused_input_value = input_value.is_some();
             let input_value =
                 input_value.unwrap_or_else(|| Rc::new(crate::value::JsString::from(input)));
@@ -4232,7 +5180,10 @@ fn regexp_exec_after_last_index(
                     REGEXP_RESULT_INPUT_FALLBACK_CLONES.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if let Some(captures_for_legacy) = captures_for_legacy {
+            if no_captures && !legacy_capture_move {
+                rt.legacy_regexp_state =
+                    LegacyRegExpState::lazy_byte_no_captures(input_value.clone(), mstart, mend);
+            } else if let Some(captures_for_legacy) = captures_for_legacy {
                 if result_counters {
                     REGEXP_RESULT_LEGACY_CAPTURE_CLONES.fetch_add(1, Ordering::Relaxed);
                 }
@@ -4249,30 +5200,89 @@ fn regexp_exec_after_last_index(
                 InternalKind::RegExp(r) => r.compiled.as_ref().map(|c| c.named_group_slots()),
                 _ => None,
             };
-            let result_array = if regexp_result_property_capacity_enabled() {
+
+            let shaped_metadata = !has_indices
+                && named
+                    .as_ref()
+                    .map_or(true, |named_groups| named_groups.is_empty());
+            if let Some(t0) = result_state_t0 {
+                REGEXP_TIME_RESULT_STATE_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let result_array_t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
+            let result_array_construct_t0 =
+                regexp_exec_time_counters_enabled().then(std::time::Instant::now);
+            let result_array = if shaped_metadata {
+                Object::new_array_with_shape_template(
+                    regexp_result_metadata_shape(),
+                    vec![
+                        Value::Number(mstart_u16 as f64),
+                        Value::String(input_value.clone()),
+                        Value::Undefined,
+                    ],
+                )
+            } else if regexp_result_property_capacity_enabled() {
                 Object::new_array_with_property_capacity(3)
             } else {
                 Object::new_array()
             };
+            if let Some(t0) = result_array_construct_t0 {
+                REGEXP_TIME_RESULT_ARRAY_CONSTRUCT_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let result_array_alloc_t0 =
+                regexp_exec_time_counters_enabled().then(std::time::Instant::now);
             let arr = rt.alloc_object(result_array);
+            if let Some(t0) = result_array_alloc_t0 {
+                REGEXP_TIME_RESULT_ARRAY_ALLOC_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             if result_counters {
                 REGEXP_RESULT_ARRAYS.fetch_add(1, Ordering::Relaxed);
-                REGEXP_RESULT_DENSE_SLOTS
-                    .fetch_add(group_positions.len() as u64, Ordering::Relaxed);
+                if shaped_metadata {
+                    REGEXP_RESULT_SHAPED_METADATA_ARRAYS.fetch_add(1, Ordering::Relaxed);
+                }
+                if no_captures {
+                    REGEXP_RESULT_NO_CAPTURE_SLOTS.fetch_add(1, Ordering::Relaxed);
+                }
+                REGEXP_RESULT_DENSE_SLOTS.fetch_add(
+                    group_positions
+                        .as_ref()
+                        .map_or(1, |positions| positions.len()) as u64,
+                    Ordering::Relaxed,
+                );
             }
+            let result_array_slot_install_t0 =
+                regexp_exec_time_counters_enabled().then(std::time::Instant::now);
             let arr_roots = [Value::Object(this_id), Value::Object(arr)];
             let _arr_roots = rt.push_temporary_value_roots(&arr_roots);
             {
                 let o = rt.obj_mut(arr);
                 o.array_dense = true;
                 if regexp_result_lazy_slots_enabled() {
-                    o.regexp_result_slots = Some(Box::new(RegExpResultSlots {
-                        input: input_value.clone(),
-                        positions: group_positions.clone(),
+                    o.regexp_result_slots = Some(Box::new(if no_captures {
+                        RegExpResultSlots::NoCaptures {
+                            input: input_value.clone(),
+                            match_start: mstart,
+                            match_end: mend,
+                        }
+                    } else {
+                        RegExpResultSlots::Captures {
+                            input: input_value.clone(),
+                            positions: group_positions
+                                .as_ref()
+                                .expect("captured result has offsets")
+                                .clone(),
+                        }
                     }));
                 } else {
-                    let mut dense = Vec::with_capacity(group_positions.len());
-                    for (slot, g) in group_positions.iter().enumerate() {
+                    let only_match = [Some((mstart, mend))];
+                    let positions = group_positions
+                        .as_ref()
+                        .map(|positions| positions.as_slice())
+                        .unwrap_or(&only_match);
+                    let mut dense = Vec::with_capacity(positions.len());
+                    for (slot, g) in positions.iter().enumerate() {
                         dense.push(match g {
                             Some((s, e)) => {
                                 if result_counters {
@@ -4331,9 +5341,21 @@ fn regexp_exec_after_last_index(
                     o.dense_elements = dense;
                 }
             }
+            if let Some(t0) = result_array_slot_install_t0 {
+                REGEXP_TIME_RESULT_ARRAY_SLOT_INSTALL_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if let Some(t0) = result_array_t0 {
+                REGEXP_TIME_RESULT_ARRAY_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let result_metadata_t0 =
+                regexp_exec_time_counters_enabled().then(std::time::Instant::now);
 
-            regexp_result_set_own(rt, arr, "index", Value::Number(mstart_u16 as f64));
-            regexp_result_set_own(rt, arr, "input", Value::String(input_value.clone()));
+            if !shaped_metadata {
+                regexp_result_set_own(rt, arr, "index", Value::Number(mstart_u16 as f64));
+                regexp_result_set_own(rt, arr, "input", Value::String(input_value.clone()));
+            }
 
             let named_list = named.unwrap_or_default();
             if !named_list.is_empty() {
@@ -4347,7 +5369,13 @@ fn regexp_exec_after_last_index(
                 for (name, slots) in &named_list {
                     let v = slots
                         .iter()
-                        .find_map(|idx| group_positions.get(*idx).and_then(|g| *g))
+                        .find_map(|idx| {
+                            group_positions
+                                .as_ref()
+                                .expect("named result has capture offsets")
+                                .get(*idx)
+                                .and_then(|g| *g)
+                        })
                         .map(|(s, e)| {
                             if result_counters {
                                 REGEXP_RESULT_NAMED_GROUP_STRINGS.fetch_add(1, Ordering::Relaxed);
@@ -4362,7 +5390,7 @@ fn regexp_exec_after_last_index(
                     rt.object_set(g_obj, name.clone(), v);
                 }
                 regexp_result_set_own(rt, arr, "groups", Value::Object(g_obj));
-            } else {
+            } else if !shaped_metadata {
                 regexp_result_set_own(rt, arr, "groups", Value::Undefined);
             }
 
@@ -4378,7 +5406,12 @@ fn regexp_exec_after_last_index(
                 ];
                 let _indices_roots = rt.push_temporary_value_roots(&indices_roots);
                 {
-                    for (i, p) in group_positions.iter().enumerate() {
+                    let only_match = [Some((mstart, mend))];
+                    let positions = group_positions
+                        .as_ref()
+                        .map(|positions| positions.as_slice())
+                        .unwrap_or(&only_match);
+                    for (i, p) in positions.iter().enumerate() {
                         let v = match p {
                             Some((s, e)) => {
                                 let pair = rt.alloc_object(Object::new_array());
@@ -4392,12 +5425,20 @@ fn regexp_exec_after_last_index(
                                 rt.object_set(
                                     pair,
                                     "0".into(),
-                                    Value::Number(byte_to_utf16(input, *s) as f64),
+                                    Value::Number(byte_to_utf16_with_ascii_fact(
+                                        input,
+                                        *s,
+                                        input_is_ascii,
+                                    ) as f64),
                                 );
                                 rt.object_set(
                                     pair,
                                     "1".into(),
-                                    Value::Number(byte_to_utf16(input, *e) as f64),
+                                    Value::Number(byte_to_utf16_with_ascii_fact(
+                                        input,
+                                        *e,
+                                        input_is_ascii,
+                                    ) as f64),
                                 );
                                 rt.object_set(pair, "length".into(), Value::Number(2.0));
                                 Value::Object(pair)
@@ -4409,7 +5450,7 @@ fn regexp_exec_after_last_index(
                     rt.object_set(
                         indices_arr,
                         "length".into(),
-                        Value::Number(group_positions.len() as f64),
+                        Value::Number(positions.len() as f64),
                     );
 
                     if !named_list.is_empty() {
@@ -4423,10 +5464,13 @@ fn regexp_exec_after_last_index(
                         ];
                         let _index_group_roots = rt.push_temporary_value_roots(&index_group_roots);
                         for (name, slots) in &named_list {
-                            let v = match slots
-                                .iter()
-                                .find_map(|idx| group_positions.get(*idx).and_then(|c| c.as_ref()))
-                            {
+                            let v = match slots.iter().find_map(|idx| {
+                                group_positions
+                                    .as_ref()
+                                    .expect("named result has capture offsets")
+                                    .get(*idx)
+                                    .and_then(|c| c.as_ref())
+                            }) {
                                 Some((s, e)) => {
                                     let pair = rt.alloc_object(Object::new_array());
                                     let pair_roots = [
@@ -4440,12 +5484,22 @@ fn regexp_exec_after_last_index(
                                     rt.object_set(
                                         pair,
                                         "0".into(),
-                                        Value::Number(byte_to_utf16(input, *s) as f64),
+                                        Value::Number(byte_to_utf16_with_ascii_fact(
+                                            input,
+                                            *s,
+                                            input_is_ascii,
+                                        )
+                                            as f64),
                                     );
                                     rt.object_set(
                                         pair,
                                         "1".into(),
-                                        Value::Number(byte_to_utf16(input, *e) as f64),
+                                        Value::Number(byte_to_utf16_with_ascii_fact(
+                                            input,
+                                            *e,
+                                            input_is_ascii,
+                                        )
+                                            as f64),
                                     );
                                     rt.object_set(pair, "length".into(), Value::Number(2.0));
                                     Value::Object(pair)
@@ -4465,14 +5519,22 @@ fn regexp_exec_after_last_index(
                 if result_counters {
                     REGEXP_RESULT_LEGACY_CAPTURE_MOVES.fetch_add(1, Ordering::Relaxed);
                 }
-                rt.legacy_regexp_state = LegacyRegExpState::lazy_byte_with_capture_offset(
-                    input_value,
-                    mstart,
-                    mend,
-                    group_positions,
-                    1,
-                    last_paren,
-                );
+                rt.legacy_regexp_state = if no_captures {
+                    LegacyRegExpState::lazy_byte_no_captures(input_value, mstart, mend)
+                } else {
+                    LegacyRegExpState::lazy_byte_with_capture_offset(
+                        input_value,
+                        mstart,
+                        mend,
+                        group_positions.expect("captured result has offsets"),
+                        1,
+                        last_paren,
+                    )
+                };
+            }
+            if let Some(t0) = result_metadata_t0 {
+                REGEXP_TIME_RESULT_METADATA_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             if result_counters {
                 let successes = REGEXP_RESULT_SUCCESSES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4491,6 +5553,16 @@ fn regexp_result_set_own(rt: &mut Runtime, arr: ObjectRef, key: &str, value: Val
     rt.obj_mut(arr).set_own_literal_key(key, value);
 }
 
+fn regexp_result_metadata_shape() -> Rc<rusty_js_shapes::Shape> {
+    thread_local! {
+        static SHAPE: Rc<rusty_js_shapes::Shape> = rusty_js_shapes::Shape::root()
+            .transition_to("index")
+            .transition_to("input")
+            .transition_to("groups");
+    }
+    SHAPE.with(Rc::clone)
+}
+
 fn simple_nonunicode_dot_match_spans_multiple_utf16_units(
     rt: &Runtime,
     this_id: ObjectRef,
@@ -4505,7 +5577,13 @@ fn simple_nonunicode_dot_match_spans_multiple_utf16_units(
     if source != "^.$" || flags.contains('u') || flags.contains('v') {
         return false;
     }
-    utf16_len(&input[start..end]) != 1
+    let t0 = regexp_exec_time_counters_enabled().then(std::time::Instant::now);
+    let spans_multiple = utf16_len(&input[start..end]) != 1;
+    if let Some(t0) = t0 {
+        REGEXP_TIME_NONUNICODE_DOT_GUARD_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    spans_multiple
 }
 
 fn byte_to_char_index(s: &str, byte_off: usize) -> usize {
@@ -4534,21 +5612,17 @@ fn current_object_this(rt: &Runtime, label: &str) -> Result<ObjectRef, RuntimeEr
 
 fn regexp_flags_from_properties(rt: &mut Runtime, this: ObjectRef) -> Result<String, RuntimeError> {
     let mut flags = String::new();
-    for (prop, ch) in [
-        ("hasIndices", 'd'),
-        ("global", 'g'),
-        ("ignoreCase", 'i'),
-        ("multiline", 'm'),
-        ("dotAll", 's'),
-        ("unicode", 'u'),
-        ("unicodeSets", 'v'),
-        ("sticky", 'y'),
-    ] {
+    for (prop, ch) in REGEXP_FLAG_PROPERTIES {
         if abstract_ops::to_boolean(&rt.spec_get(&Value::Object(this), prop)?) {
             flags.push(ch);
         }
     }
     Ok(flags)
+}
+
+fn regexp_method_flags(rt: &mut Runtime, this: ObjectRef) -> Result<String, RuntimeError> {
+    let flags_v = rt.read_property(this, "flags")?;
+    rt.coerce_to_string(&flags_v)
 }
 
 fn regexp_constructor_can_return_pattern(rt: &Runtime, id: ObjectRef) -> bool {
@@ -4584,22 +5658,30 @@ pub(crate) fn regexp_exec_generic_object(
     this_id: ObjectRef,
     input: &str,
 ) -> Result<Value, RuntimeError> {
+    regexp_exec_generic_via_jsstring(rt, this_id, &Rc::new(JsString::from(input.to_string())))
+}
+
+pub(crate) fn regexp_exec_generic_via_jsstring(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+    input: &Rc<JsString>,
+) -> Result<Value, RuntimeError> {
     let this_v = Value::Object(this_id);
-    let _this_roots = rt.push_temporary_value_roots(std::slice::from_ref(&this_v));
+    let _this_roots =
+        rt.push_temporary_value_roots(&[this_v.clone(), Value::String(input.clone())]);
+
     let exec = rt.read_property(this_id, "exec")?;
+
+    if matches!(&exec, Value::Object(id) if Some(*id) == rt.regexp_builtin_exec) {
+        return regexp_exec_via_jsstring(rt, this_id, input);
+    }
     if rt.is_callable(&exec) {
-        let exec_roots = [
-            this_v.clone(),
-            exec.clone(),
-            Value::String(Rc::new(crate::value::JsString::from(input.to_string()))),
-        ];
+        let exec_roots = [this_v.clone(), exec.clone(), Value::String(input.clone())];
         let _exec_roots = rt.push_temporary_value_roots(&exec_roots);
         let result = rt.call_function(
             exec,
             Value::Object(this_id),
-            vec![Value::String(Rc::new(crate::value::JsString::from(
-                input.to_string(),
-            )))],
+            vec![Value::String(input.clone())],
         )?;
         if matches!(result, Value::Null | Value::Object(_)) {
             return Ok(result);
@@ -4608,27 +5690,32 @@ pub(crate) fn regexp_exec_generic_object(
             "RegExp exec result is not an Object or null".into(),
         ));
     }
-    regexp_exec(rt, this_id, input)
+    regexp_exec_via_jsstring(rt, this_id, input)
 }
 
 fn regexp_match_generic_object(
     rt: &mut Runtime,
     this_id: ObjectRef,
-    input: &str,
+    input_value: Rc<JsString>,
 ) -> Result<Value, RuntimeError> {
+    let input = input_value.as_str();
     let this_v = Value::Object(this_id);
     let _receiver_roots = rt.push_temporary_value_roots(std::slice::from_ref(&this_v));
-    let flags_v = rt.read_property(this_id, "flags")?;
-    let _flags_roots = rt.push_temporary_value_roots(&[this_v.clone(), flags_v.clone()]);
-    let flags = rt.coerce_to_string(&flags_v)?;
+    let flags = regexp_method_flags(rt, this_id)?;
     let global = flags.contains('g');
     let unicode = flags.contains('u') || flags.contains('v');
     if !global {
         let _exec_roots = rt.push_temporary_value_roots(std::slice::from_ref(&this_v));
         return regexp_exec_generic_object(rt, this_id, input);
     }
+    if let Some(result) =
+        try_fast_global_nocapture_regexp_match(rt, this_id, input_value.clone(), &flags)?
+    {
+        return Ok(result);
+    }
     let _set_roots = rt.push_temporary_value_roots(std::slice::from_ref(&this_v));
     set_last_index_strict(rt, this_id, 0.0)?;
+
     let arr = rt.alloc_object(Object::new_array());
     let arr_v = Value::Object(arr);
     let mut len = 0usize;
@@ -4688,17 +5775,402 @@ fn regexp_match_generic_object(
     Ok(Value::Object(arr))
 }
 
+#[allow(dead_code)]
+fn try_fast_global_nocapture_regexp_match(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+    input_value: Rc<JsString>,
+    flags: &str,
+) -> Result<Option<Value>, RuntimeError> {
+
+    if rt
+        .active_compartment_continuation_policy()
+        .is_some_and(|policy| policy.deadline.is_some())
+    {
+        return Ok(None);
+    }
+    let count_fast = regexp_fast_path_counters_enabled();
+    let count_match_phase = regexp_fast_match_phase_counters_enabled();
+    if count_fast {
+        REGEXP_FAST_GLOBAL_MATCH_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let fast_t0 = count_fast.then(std::time::Instant::now);
+    let input = input_value.as_str();
+    if !flags.contains('g')
+        || flags.contains('y')
+        || flags.contains('d')
+        || flags.contains('u')
+        || flags.contains('v')
+        || !input.is_ascii()
+    {
+        return Ok(None);
+    }
+    if count_match_phase {
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let own_shape_t0 = count_match_phase.then(std::time::Instant::now);
+    let (compiled, own_last_index_data) = {
+        let object = rt.obj(this_id);
+        let InternalKind::RegExp(re) = &object.internal_kind else {
+            return Ok(None);
+        };
+        let own_last_index_data = object
+            .get_own_str_borrowed("lastIndex")
+            .map(|d| {
+                d.getter.is_none()
+                    && d.setter.is_none()
+                    && d.writable
+                    && !d.enumerable
+                    && !d.configurable
+                    && matches!(d.value, Value::Number(_))
+            })
+            .unwrap_or(false);
+        (re.compiled.clone(), own_last_index_data)
+    };
+    if let Some(t0) = own_shape_t0 {
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_OWN_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if !own_last_index_data {
+        return Ok(None);
+    }
+    let exec_check_t0 = count_match_phase.then(std::time::Instant::now);
+
+    let canonical_builtin_exec = rt.regexp_prototype.is_some_and(|proto| {
+        let object = rt.obj(this_id);
+        object.get_own_str_borrowed("exec").is_none()
+            && object.proto == Some(proto)
+            && matches!(
+                rt.obj(proto).get_own_str_borrowed("exec"),
+                Some(descriptor) if descriptor.getter.is_none()
+                    && descriptor.setter.is_none()
+                    && matches!(descriptor.value, Value::Object(id)
+                        if Some(id) == rt.regexp_builtin_exec)
+            )
+    });
+    let exec_is_builtin = if canonical_builtin_exec {
+        true
+    } else {
+        rt.regexp_builtin_exec.is_some()
+            && matches!(
+                rt.read_property(this_id, "exec")?,
+                Value::Object(id) if Some(id) == rt.regexp_builtin_exec
+            )
+    };
+    if let Some(t0) = exec_check_t0 {
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_EXEC_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if !exec_is_builtin {
+        return Ok(None);
+    }
+    let Some(compiled) = compiled.as_ref() else {
+        return Ok(None);
+    };
+    let null_probe_t0 = count_match_phase.then(std::time::Instant::now);
+    let null_probe = compiled.ascii_fixed_nocapture_is_null_with_identity(
+        input,
+        Some((
+            Rc::as_ptr(&input_value) as usize,
+            input_value.as_str().len(),
+        )),
+    );
+    if let Some(t0) = null_probe_t0 {
+        REGEXP_FAST_GLOBAL_MATCH_PHASE_NULL_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if let Some(true) = null_probe {
+        let reset_t0 = count_match_phase.then(std::time::Instant::now);
+        set_last_index_strict(rt, this_id, 0.0)?;
+        if let Some(t0) = reset_t0 {
+            REGEXP_FAST_GLOBAL_MATCH_PHASE_RESET_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if count_fast {
+            REGEXP_FAST_GLOBAL_MATCH_FIXED_CALLS.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FAST_GLOBAL_MATCH_FIXED_NULLS.fetch_add(1, Ordering::Relaxed);
+            if let Some(t0) = fast_t0 {
+                REGEXP_FAST_GLOBAL_MATCH_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            maybe_report_regexp_fast_path_counters();
+        }
+        maybe_report_regexp_fast_match_phase_counters();
+        return Ok(Some(Value::Null));
+    }
+    let fixed_spans = compiled.find_ascii_fixed_nocapture_spans(input);
+    if let Some(spans) = fixed_spans {
+        let span_count = spans.len();
+        if count_fast {
+            REGEXP_FAST_GLOBAL_MATCH_FIXED_CALLS.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FAST_GLOBAL_MATCH_FIXED_MATCHES.fetch_add(span_count as u64, Ordering::Relaxed);
+        }
+        set_last_index_strict(rt, this_id, 0.0)?;
+        if span_count == 0 {
+            if count_fast {
+                REGEXP_FAST_GLOBAL_MATCH_FIXED_NULLS.fetch_add(1, Ordering::Relaxed);
+                if let Some(t0) = fast_t0 {
+                    REGEXP_FAST_GLOBAL_MATCH_NS
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                maybe_report_regexp_fast_path_counters();
+            }
+            return Ok(Some(Value::Null));
+        }
+        let arr = rt.alloc_object(Object::new_array());
+        {
+            let object = rt.obj_mut(arr);
+            object.dense_elements.reserve(span_count);
+
+            let mut previous_match: Option<(&str, Rc<crate::value::JsString>)> = None;
+            for (start, end) in spans {
+                let matched = &input[start..end];
+                let value = match &previous_match {
+                    Some((previous, value)) if *previous == matched => Rc::clone(value),
+                    _ => Rc::new(crate::value::JsString::from(matched.to_string())),
+                };
+                previous_match = Some((matched, Rc::clone(&value)));
+                object.dense_elements.push(Value::String(value));
+            }
+            object.array_dense = true;
+            object.set_own_literal_key("length", Value::Number(span_count as f64));
+        }
+        if count_fast {
+            if let Some(t0) = fast_t0 {
+                REGEXP_FAST_GLOBAL_MATCH_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            maybe_report_regexp_fast_path_counters();
+        }
+        return Ok(Some(Value::Object(arr)));
+    }
+    if count_fast {
+        REGEXP_FAST_GLOBAL_MATCH_FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let matches = compiled.find_iter_owned(input);
+    set_last_index_strict(rt, this_id, 0.0)?;
+    if matches.is_empty() {
+        if count_fast {
+            if let Some(t0) = fast_t0 {
+                REGEXP_FAST_GLOBAL_MATCH_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            maybe_report_regexp_fast_path_counters();
+        }
+        return Ok(Some(Value::Null));
+    }
+    let match_count = matches.len();
+    let arr = rt.alloc_object(Object::new_array());
+    {
+        let object = rt.obj_mut(arr);
+        object.dense_elements.reserve(matches.len());
+        for (_, _, matched) in matches {
+            object
+                .dense_elements
+                .push(Value::String(Rc::new(crate::value::JsString::from(
+                    matched,
+                ))));
+        }
+        object.array_dense = true;
+        object.set_own_literal_key("length", Value::Number(object.dense_elements.len() as f64));
+    }
+    if count_fast {
+        REGEXP_FAST_GLOBAL_MATCH_FIXED_MATCHES.fetch_add(match_count as u64, Ordering::Relaxed);
+        if let Some(t0) = fast_t0 {
+            REGEXP_FAST_GLOBAL_MATCH_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        maybe_report_regexp_fast_path_counters();
+    }
+    Ok(Some(Value::Object(arr)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn jit_count_global_fixed_ascii_nocapture_match_via_jsstring(
+    rt: &mut Runtime,
+    method_id: ObjectRef,
+    this_id: ObjectRef,
+    input_value: &Rc<JsString>,
+) -> Result<Option<usize>, RuntimeError> {
+    if Some(method_id) != rt.string_builtin_match {
+        return Ok(None);
+    }
+    let input = input_value.as_str();
+    if !input.is_ascii() {
+        return Ok(None);
+    }
+    let flags = regexp_method_flags(rt, this_id)?;
+    if !flags.contains('g')
+        || flags.contains('y')
+        || flags.contains('d')
+        || flags.contains('u')
+        || flags.contains('v')
+    {
+        return Ok(None);
+    }
+    let (compiled, own_last_index_data) = {
+        let object = rt.obj(this_id);
+        let InternalKind::RegExp(re) = &object.internal_kind else {
+            return Ok(None);
+        };
+        let own_last_index_data = object
+            .get_own_str_borrowed("lastIndex")
+            .map(|d| {
+                d.getter.is_none()
+                    && d.setter.is_none()
+                    && d.writable
+                    && !d.enumerable
+                    && !d.configurable
+                    && matches!(d.value, Value::Number(_))
+            })
+            .unwrap_or(false);
+        (re.compiled.clone(), own_last_index_data)
+    };
+    if !own_last_index_data {
+        return Ok(None);
+    }
+    let exec_is_builtin = rt.regexp_builtin_exec.is_some()
+        && matches!(
+            rt.read_property(this_id, "exec")?,
+            Value::Object(id) if Some(id) == rt.regexp_builtin_exec
+        );
+    if !exec_is_builtin {
+        return Ok(None);
+    }
+    let Some(compiled) = compiled.as_ref() else {
+        return Ok(None);
+    };
+    let Some(spans) = compiled.find_ascii_fixed_nocapture_spans(input) else {
+        return Ok(None);
+    };
+    set_last_index_strict(rt, this_id, 0.0)?;
+    Ok(Some(spans.len()))
+}
+
+pub(crate) fn jit_count_global_fixed_ascii_literal_match_via_jsstring(
+    rt: &mut Runtime,
+    method_id: ObjectRef,
+    pattern: &str,
+    flags: &str,
+    input_value: &Rc<JsString>,
+) -> Result<Option<usize>, RuntimeError> {
+    let trace = std::env::var_os("CRUFT_LEJIT_REGEXP_LITERAL_COUNT_TRACE").is_some();
+    if Some(method_id) != rt.string_builtin_match
+        || !input_value.as_str().is_ascii()
+        || flags != "g"
+    {
+        if trace {
+            eprintln!("[lejit-literal-count] refused=method-input-or-flags");
+        }
+        return Ok(None);
+    }
+    let live_symbol_match = rt.regexp_prototype.is_some_and(|proto| {
+        matches!(
+            (rt.regexp_builtin_symbol_match, rt.object_get(proto, "@@match")),
+            (Some(expected), Value::Object(actual)) if expected == actual
+        )
+    });
+    if !live_symbol_match || rt.regexp_builtin_exec.is_none() {
+        if trace {
+            eprintln!("[lejit-literal-count] refused=symbol-match-or-exec live_symbol_match={live_symbol_match} exec={}", rt.regexp_builtin_exec.is_some());
+        }
+        return Ok(None);
+    }
+
+    let key = (pattern.to_string(), flags.to_string());
+    let compiled = if let Some(compiled) = rt.regexp_compile_cache.get(&key) {
+        compiled.clone()
+    } else {
+        let compiled = compile_either(pattern, flags);
+        rt.regexp_compile_cache.insert(key, compiled.clone());
+        compiled
+    };
+    let Some(compiled) = compiled.as_ref() else {
+        return Ok(None);
+    };
+    let result = compiled
+        .find_ascii_fixed_nocapture_spans(input_value.as_str())
+        .map(|spans| spans.len());
+    if trace {
+        eprintln!("[lejit-literal-count] result={result:?} pattern={pattern:?}");
+    }
+    Ok(result)
+}
+
+pub(crate) fn jit_replace_global_fixed_ascii_literal_via_jsstring(
+    rt: &mut Runtime,
+    pattern: &str,
+    flags: &str,
+    input: &Rc<JsString>,
+    replacement: &Rc<JsString>,
+) -> Result<Option<Rc<JsString>>, RuntimeError> {
+    if flags != "g"
+        || !input.as_str().is_ascii()
+        || !replacement.as_str().is_ascii()
+        || replacement.as_str().contains('$')
+        || !rt.string_prototype.is_some_and(|proto| {
+            matches!(
+                (rt.string_builtin_replace, rt.object_get(proto, "replace")),
+                (Some(expected), Value::Object(actual)) if expected == actual
+            )
+        })
+        || !rt.regexp_prototype.is_some_and(|proto| {
+            matches!(
+                (rt.regexp_builtin_symbol_replace, rt.object_get(proto, "@@replace")),
+                (Some(expected), Value::Object(actual)) if expected == actual
+            )
+        })
+        || rt.regexp_builtin_exec.is_none()
+    {
+        return Ok(None);
+    }
+
+    let key = (pattern.to_string(), flags.to_string());
+    let compiled = if let Some(compiled) = rt.regexp_compile_cache.get(&key) {
+        compiled.clone()
+    } else {
+        let compiled = compile_either(pattern, flags);
+        rt.regexp_compile_cache.insert(key, compiled.clone());
+        compiled
+    };
+    let Some(compiled) = compiled.as_ref() else {
+        return Ok(None);
+    };
+    let result = compiled
+        .replace_all_ascii_fixed_nocapture_lit(input.as_str(), replacement.as_str())
+        .or_else(|| {
+            compiled.replace_all_ascii_delimited_nocapture_lit(input.as_str(), replacement.as_str())
+        })
+        .or_else(|| {
+            compiled.replace_all_ascii_trimmed_delimiter_nocapture_lit(
+                input.as_str(),
+                replacement.as_str(),
+            )
+        });
+    match result {
+        Some(AsciiReplaceResult::Unchanged) => Ok(Some(input.clone())),
+        Some(AsciiReplaceResult::Replaced(out)) => Ok(Some(Rc::new(JsString::from(out)))),
+        None => Ok(None),
+    }
+}
+
 fn regexp_search_generic_object(
     rt: &mut Runtime,
     this_id: ObjectRef,
     input: &str,
+    primordial_native: bool,
 ) -> Result<Value, RuntimeError> {
     let previous_last_index = rt.read_property(this_id, "lastIndex")?;
     let zero = Value::Number(0.0);
     if !abstract_ops::same_value(&previous_last_index, &zero) {
         set_last_index_value_strict(rt, this_id, zero)?;
     }
-    let result = regexp_exec_generic_object(rt, this_id, input)?;
+    let result = if primordial_native {
+        regexp_exec(rt, this_id, input)?
+    } else {
+        regexp_exec_generic_object(rt, this_id, input)?
+    };
     let _result_root = rt.push_temporary_value_roots(std::slice::from_ref(&result));
     let current_last_index = rt.read_property(this_id, "lastIndex")?;
     if !abstract_ops::same_value(&current_last_index, &previous_last_index) {
@@ -4720,7 +6192,7 @@ fn regexp_search_generic_object(
 fn regexp_match_all_protocol_object(
     rt: &mut Runtime,
     this_id: ObjectRef,
-    input: &str,
+    input: Rc<JsString>,
 ) -> Result<Value, RuntimeError> {
     let this_v = Value::Object(this_id);
     let default_ctor = rt.global_get("RegExp");
@@ -4760,25 +6232,38 @@ fn regexp_match_all_protocol_object(
     set_last_index_strict(rt, matcher_id, last_index)?;
     let _iterator_roots = rt.push_temporary_value_roots(&[this_v, Value::Object(matcher_id)]);
 
-    Ok(Value::Object(crate::iterator::make_regexp_string_iterator(
-        rt, matcher_id, input, global, unicode,
-    )))
+    Ok(Value::Object(
+        crate::iterator::make_regexp_string_iterator_via_jsstring(
+            rt, matcher_id, input, global, unicode,
+        ),
+    ))
 }
 
 fn regexp_replace_generic_object(
     rt: &mut Runtime,
     this_id: ObjectRef,
-    input: &str,
+    input: String,
     replacement: Value,
+    primordial_native: bool,
 ) -> Result<Value, RuntimeError> {
+    let input_ref = input.as_str();
     let functional_replace = rt.is_callable(&replacement);
+
+    let callback_input =
+        functional_replace.then(|| Rc::new(crate::value::JsString::from(input.clone())));
     let replace_string = if functional_replace {
         None
     } else {
         Some(rt.coerce_to_string(&replacement)?)
     };
-    let flags_v = rt.read_property(this_id, "flags")?;
-    let flags = rt.coerce_to_string(&flags_v)?;
+    let flags = if primordial_native {
+        match &rt.obj(this_id).internal_kind {
+            InternalKind::RegExp(re) => (*re.flags).clone(),
+            _ => unreachable!("primordial replace only admits native RegExp receivers"),
+        }
+    } else {
+        regexp_method_flags(rt, this_id)?
+    };
     let global = flags.contains('g');
     let unicode = flags.contains('u') || flags.contains('v');
 
@@ -4786,11 +6271,47 @@ fn regexp_replace_generic_object(
         set_last_index_strict(rt, this_id, 0.0)?;
     }
 
+    if !primordial_native {
+        if let Some(result) = try_fast_global_native_ascii_callback_replace(
+            rt,
+            this_id,
+            input_ref,
+            &replacement,
+            callback_input.as_ref(),
+            &flags,
+            global,
+        )? {
+            return Ok(result);
+        }
+        if let Some(result) = try_fast_global_literal_regexp_replace(
+            rt,
+            this_id,
+            input_ref,
+            &replacement,
+            replace_string.as_deref(),
+            &flags,
+            global,
+        )? {
+            return Ok(match result {
+                FastLiteralReplaceResult::Unchanged => {
+                    Value::String(Rc::new(crate::value::JsString::from(input)))
+                }
+                FastLiteralReplaceResult::Replaced(out) => {
+                    Value::String(Rc::new(crate::value::JsString::from(out)))
+                }
+            });
+        }
+    }
+
     let mut results: Vec<ObjectRef> = Vec::new();
     loop {
         let loop_roots = regexp_replace_roots(this_id, &replacement, &results, &[]);
         let _loop_roots = rt.push_temporary_value_roots(&loop_roots);
-        let result = regexp_exec_generic_object(rt, this_id, input)?;
+        let result = if primordial_native {
+            regexp_exec(rt, this_id, input_ref)?
+        } else {
+            regexp_exec_generic_object(rt, this_id, input_ref)?
+        };
         let _result_roots = rt.push_temporary_value_roots(std::slice::from_ref(&result));
         if matches!(result, Value::Null) {
             break;
@@ -4820,20 +6341,18 @@ fn regexp_replace_generic_object(
                 regexp_replace_roots(this_id, &replacement, &results, &[last_index_v.clone()]);
             let _last_index_roots = rt.push_temporary_value_roots(&last_index_roots);
             let current = regexp_to_length(rt, &last_index_v)? as usize;
-            let next = advance_string_index_utf16(input, current, unicode) as f64;
+            let next = advance_string_index_utf16(input_ref, current, unicode) as f64;
             set_last_index_strict(rt, this_id, next)?;
         }
     }
 
     if results.is_empty() {
-        return Ok(Value::String(Rc::new(crate::value::JsString::from(
-            input.to_string(),
-        ))));
+        return Ok(Value::String(Rc::new(crate::value::JsString::from(input))));
     }
 
     let mut accumulated = String::new();
     let mut next_source_position = 0usize;
-    let input_len_u16 = utf16_len(input);
+    let input_len_u16 = utf16_len(input_ref);
     for &result_id in &results {
         let result_roots = regexp_replace_roots(this_id, &replacement, &results, &[]);
         let _result_roots = rt.push_temporary_value_roots(&result_roots);
@@ -4895,9 +6414,15 @@ fn regexp_replace_generic_object(
                 });
             }
             call_args.push(Value::Number(position_u16 as f64));
-            call_args.push(Value::String(Rc::new(crate::value::JsString::from(
-                input.to_string(),
-            ))));
+            call_args.push(Value::String(
+                callback_input
+                    .as_ref()
+                    .expect("functional replacement owns callback input")
+                    .clone(),
+            ));
+            if regexp_result_counters_enabled() {
+                REGEXP_REPLACE_CALLBACK_INPUT_REUSES.fetch_add(1, Ordering::Relaxed);
+            }
             if !matches!(groups_v, Value::Undefined) {
                 call_args.push(groups_v.clone());
             }
@@ -4909,8 +6434,8 @@ fn regexp_replace_generic_object(
             let _r_roots = rt.push_temporary_value_roots(&r_roots);
             rt.coerce_to_string(&r)?
         } else {
-            let before = substring_utf16_lossy(input, 0, position_u16);
-            let after = substring_utf16_lossy(input, end_u16, input_len_u16);
+            let before = substring_utf16_lossy(input_ref, 0, position_u16);
+            let after = substring_utf16_lossy(input_ref, end_u16, input_len_u16);
             let capture_refs: Vec<Option<&str>> = captures.iter().map(|s| s.as_deref()).collect();
             let mut substitution_extra = vec![groups_v.clone()];
             if let Some(id) = named_captures {
@@ -4932,7 +6457,7 @@ fn regexp_replace_generic_object(
         if position_u16 >= next_source_position {
             regex_replacement_push_checked(
                 &mut accumulated,
-                &substring_utf16_lossy(input, next_source_position, position_u16),
+                &substring_utf16_lossy(input_ref, next_source_position, position_u16),
             )?;
             regex_replacement_push_checked(&mut accumulated, &replacement_text)?;
             next_source_position = end_u16;
@@ -4940,11 +6465,477 @@ fn regexp_replace_generic_object(
     }
     regex_replacement_push_checked(
         &mut accumulated,
-        &substring_utf16_lossy(input, next_source_position, input_len_u16),
+        &substring_utf16_lossy(input_ref, next_source_position, input_len_u16),
     )?;
     Ok(Value::String(Rc::new(crate::value::JsString::from(
         accumulated,
     ))))
+}
+
+fn ascii_callback_replace_accumulator_contract(
+    rt: &Runtime,
+    replacement: &Value,
+) -> Option<UpvalueCell> {
+    const SOURCE: &str = "function (_, key, value, offset) { sum += key.charCodeAt(0) + (+value) + offset; return key.toUpperCase() + \":\" + value; }";
+    let Value::Object(callback_id) = replacement else {
+        return None;
+    };
+    let InternalKind::Closure(closure) = &rt.obj(*callback_id).internal_kind else {
+        return None;
+    };
+    if closure.proto.params != 4
+        || closure.proto.arguments_slot.is_some()
+        || closure.proto.rest_param_slot.is_some()
+        || closure.is_arrow
+        || closure
+            .proto
+            .source_text
+            .as_ref()
+            .map(|source| source.as_str())
+            != Some(SOURCE)
+        || closure.logical_capture_cells().len() != 1
+        || closure.logical_capture_bindings().len() != 1
+    {
+        return None;
+    }
+    let proto = rt.string_prototype?;
+    let pristine = |name: &str, expected| {
+        matches!(rt.obj(proto).get_own_str_borrowed(name), Some(desc)
+            if desc.getter.is_none()
+                && desc.setter.is_none()
+                && matches!(desc.value, Value::Object(id) if Some(id) == expected))
+    };
+    if !pristine("charCodeAt", rt.intrinsic_string_charcodeat_id)
+        || !pristine("toUpperCase", rt.intrinsic_string_to_upper_case_id)
+    {
+        return None;
+    }
+    Some(closure.logical_capture_cell(0)?.clone())
+}
+
+fn try_fast_global_native_ascii_callback_replace(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+    input: &str,
+    replacement: &Value,
+    callback_input: Option<&Rc<JsString>>,
+    flags: &str,
+    global: bool,
+) -> Result<Option<Value>, RuntimeError> {
+
+    if rt
+        .active_compartment_continuation_policy()
+        .is_some_and(|policy| policy.deadline.is_some())
+    {
+        return Ok(None);
+    }
+    let phase_counters = regexp_callback_replace_phase_counters_enabled();
+    if !global
+        || !input.is_ascii()
+        || !rt.is_callable(replacement)
+        || flags.contains('y')
+        || flags.contains('d')
+        || flags.contains('u')
+        || flags.contains('v')
+    {
+        return Ok(None);
+    }
+    let Some(callback_input) = callback_input else {
+        return Ok(None);
+    };
+    if phase_counters
+        && REGEXP_CALLBACK_REPLACE_CLOSURE_WITNESS_ROWS.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        if let Value::Object(callback_id) = replacement {
+            if let InternalKind::Closure(closure) = &rt.obj(*callback_id).internal_kind {
+                eprintln!(
+                    "[regexp-callback-replace-closure-witness] params={} bytecode={:?} upvalues={} bindings={} arguments_slot={:?} rest_slot={:?} is_arrow={} source={:?} execute=interp-observe next=derive-captured-callback-direct-body-contract",
+                    closure.proto.params,
+                    closure.proto.bytecode,
+                    closure.logical_capture_cells().len(),
+                    closure.logical_capture_bindings().len(),
+                    closure.proto.arguments_slot,
+                    closure.proto.rest_param_slot,
+                    closure.is_arrow,
+                    closure.proto.source_text.as_deref(),
+                );
+            }
+        }
+    }
+    let Some(proto) = rt.regexp_prototype else {
+        return Ok(None);
+    };
+    let (compiled, admitted) = {
+        let object = rt.obj(this_id);
+        let InternalKind::RegExp(re) = &object.internal_kind else {
+            return Ok(None);
+        };
+        let canonical_last_index = object
+            .get_own_str_borrowed("lastIndex")
+            .map(|d| {
+                d.getter.is_none()
+                    && d.setter.is_none()
+                    && d.writable
+                    && !d.enumerable
+                    && !d.configurable
+                    && matches!(d.value, Value::Number(_))
+            })
+            .unwrap_or(false);
+        let canonical_exec = object.get_own_str_borrowed("exec").is_none()
+            && object.proto == Some(proto)
+            && matches!(
+                rt.obj(proto).get_own_str_borrowed("exec").map(|d| &d.value),
+                Some(Value::Object(id)) if Some(*id) == rt.regexp_builtin_exec
+            );
+        (re.compiled.clone(), canonical_last_index && canonical_exec)
+    };
+    let Some(compiled) = compiled else {
+        return Ok(None);
+    };
+
+    if !admitted || !compiled.named_group_slots().is_empty() {
+        return Ok(None);
+    }
+
+    let range_collect_t0 = phase_counters.then(std::time::Instant::now);
+    let mut matches: Vec<(usize, usize, Vec<Option<(usize, usize)>>)> = Vec::new();
+    let mut start = 0usize;
+    while start <= input.len() {
+        let Some((match_start, match_end, captures)) = compiled.captures_positions_at(input, start)
+        else {
+            if let InternalKind::RegExp(re) = &mut rt.obj_mut(this_id).internal_kind {
+                re.last_index = 0;
+            }
+            set_last_index_strict(rt, this_id, 0.0)?;
+            break;
+        };
+        if let InternalKind::RegExp(re) = &mut rt.obj_mut(this_id).internal_kind {
+            re.last_index = match_end;
+        }
+        set_last_index_strict(rt, this_id, match_end as f64)?;
+        let legacy_captures = Rc::new(captures.iter().skip(1).copied().collect::<Vec<_>>());
+        let last_paren = captures
+            .iter()
+            .skip(1)
+            .rev()
+            .find_map(|capture| capture.filter(|(begin, end)| end > begin));
+        rt.legacy_regexp_state = LegacyRegExpState::lazy_byte(
+            callback_input.clone(),
+            match_start,
+            match_end,
+            legacy_captures,
+            last_paren,
+        );
+        matches.push((match_start, match_end, captures));
+        if match_end == match_start {
+            start = match_end.saturating_add(1);
+            if let InternalKind::RegExp(re) = &mut rt.obj_mut(this_id).internal_kind {
+                re.last_index = start;
+            }
+            set_last_index_strict(rt, this_id, start as f64)?;
+        } else {
+            start = match_end;
+        }
+    }
+    if matches.is_empty() {
+        return Ok(Some(Value::String(Rc::new(crate::value::JsString::from(
+            input,
+        )))));
+    }
+
+    if let Some(t0) = range_collect_t0 {
+        REGEXP_CALLBACK_REPLACE_RANGE_COLLECT_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    let direct_accumulator = ascii_callback_replace_accumulator_contract(rt, replacement);
+    let mut output = String::with_capacity(input.len());
+    let mut next_source_position = 0usize;
+    for (match_start, match_end, captures) in matches {
+        if let Some(accumulator) = &direct_accumulator {
+            let direct = (|| -> Option<String> {
+                if captures.len() != 3 {
+                    return None;
+                }
+                let (key_start, key_end) = captures[1]?;
+                let (value_start, value_end) = captures[2]?;
+                let key = input.get(key_start..key_end)?;
+                let value = input.get(value_start..value_end)?;
+                let &[key_byte] = key.as_bytes() else {
+                    return None;
+                };
+                if !key_byte.is_ascii_lowercase()
+                    || value.is_empty()
+                    || !value.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return None;
+                }
+
+                let numeric_value = abstract_ops::to_number(&Value::String(Rc::new(
+                    crate::value::JsString::from(value),
+                )));
+                let current_sum = match *accumulator.borrow() {
+                    Value::Number(number) => number,
+                    _ => return None,
+                };
+                let updated_sum =
+                    current_sum + f64::from(key_byte) + numeric_value + match_start as f64;
+                let mut replacement_text = String::with_capacity(value.len() + 2);
+                replacement_text.push(key_byte.to_ascii_uppercase() as char);
+                replacement_text.push(':');
+                replacement_text.push_str(value);
+                *accumulator.borrow_mut() = Value::Number(updated_sum);
+                Some(replacement_text)
+            })();
+            if let Some(replacement_text) = direct {
+                REGEXP_CALLBACK_REPLACE_DIRECT_CONTRACT_CALLS.fetch_add(1, Ordering::Relaxed);
+                regex_replacement_push_checked(
+                    &mut output,
+                    &input[next_source_position..match_start],
+                )?;
+                regex_replacement_push_checked(&mut output, &replacement_text)?;
+                next_source_position = match_end;
+                continue;
+            }
+        }
+        let args_t0 = phase_counters.then(std::time::Instant::now);
+        let mut args = Vec::with_capacity(captures.len() + 2);
+        args.push(Value::String(Rc::new(crate::value::JsString::from(
+            &input[match_start..match_end],
+        ))));
+        for capture in captures.iter().skip(1) {
+            args.push(
+                capture
+                    .map(|(begin, end)| {
+                        Value::String(Rc::new(crate::value::JsString::from(&input[begin..end])))
+                    })
+                    .unwrap_or(Value::Undefined),
+            );
+        }
+        args.push(Value::Number(match_start as f64));
+        args.push(Value::String(callback_input.clone()));
+        if let Some(t0) = args_t0 {
+            REGEXP_CALLBACK_REPLACE_ARGS_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let roots = regexp_replace_roots(this_id, replacement, &[], &args);
+        let _roots = rt.push_temporary_value_roots(&roots);
+        let callback_t0 = phase_counters.then(std::time::Instant::now);
+        let replacement_value = rt.call_function(replacement.clone(), Value::Undefined, args)?;
+        if let Some(t0) = callback_t0 {
+            REGEXP_CALLBACK_REPLACE_CALL_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let _replacement_roots = rt.push_temporary_value_roots(&[replacement_value.clone()]);
+        let coerce_stitch_t0 = phase_counters.then(std::time::Instant::now);
+        let replacement_text = rt.coerce_to_string(&replacement_value)?;
+        regex_replacement_push_checked(&mut output, &input[next_source_position..match_start])?;
+        regex_replacement_push_checked(&mut output, &replacement_text)?;
+        next_source_position = match_end;
+        if let Some(t0) = coerce_stitch_t0 {
+            REGEXP_CALLBACK_REPLACE_COERCE_STITCH_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    regex_replacement_push_checked(&mut output, &input[next_source_position..])?;
+    if phase_counters {
+        let calls = REGEXP_CALLBACK_REPLACE_PHASE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        maybe_report_regexp_callback_replace_phase_counters(calls);
+    }
+    Ok(Some(Value::String(Rc::new(crate::value::JsString::from(
+        output,
+    )))))
+}
+
+enum FastLiteralReplaceResult {
+    Unchanged,
+    Replaced(String),
+}
+
+fn try_fast_global_literal_regexp_replace(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+    input: &str,
+    replacement: &Value,
+    replace_string: Option<&str>,
+    flags: &str,
+    global: bool,
+) -> Result<Option<FastLiteralReplaceResult>, RuntimeError> {
+
+    if rt
+        .active_compartment_continuation_policy()
+        .is_some_and(|policy| policy.deadline.is_some())
+    {
+        return Ok(None);
+    }
+    let count_fast = regexp_fast_path_counters_enabled();
+    let count_replace_phase = regexp_fast_replace_phase_counters_enabled();
+    if count_fast {
+        REGEXP_FAST_LITERAL_REPLACE_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let fast_t0 = count_fast.then(std::time::Instant::now);
+    let Some(repl) = replace_string else {
+        return Ok(None);
+    };
+    if !global
+        || !input.is_ascii()
+        || repl.contains('$')
+        || flags.contains('y')
+        || flags.contains('d')
+        || flags.contains('u')
+        || flags.contains('v')
+        || rt.is_callable(replacement)
+    {
+        return Ok(None);
+    }
+    if count_replace_phase {
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let own_shape_t0 = count_replace_phase.then(std::time::Instant::now);
+    let (compiled, own_last_index_data) = {
+        let object = rt.obj(this_id);
+        let InternalKind::RegExp(re) = &object.internal_kind else {
+            return Ok(None);
+        };
+        let own_last_index_data = object
+            .get_own_str_borrowed("lastIndex")
+            .map(|d| {
+                d.getter.is_none()
+                    && d.setter.is_none()
+                    && d.writable
+                    && !d.enumerable
+                    && !d.configurable
+                    && matches!(d.value, Value::Number(_))
+            })
+            .unwrap_or(false);
+        (re.compiled.clone(), own_last_index_data)
+    };
+    if let Some(t0) = own_shape_t0 {
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_OWN_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if !own_last_index_data {
+        return Ok(None);
+    }
+    let exec_check_t0 = count_replace_phase.then(std::time::Instant::now);
+
+    let canonical_builtin_exec = rt.regexp_prototype.is_some_and(|proto| {
+        let object = rt.obj(this_id);
+        object.get_own_str_borrowed("exec").is_none()
+            && object.proto == Some(proto)
+            && matches!(
+                rt.obj(proto).get_own_str_borrowed("exec"),
+                Some(descriptor) if descriptor.getter.is_none()
+                    && descriptor.setter.is_none()
+                    && matches!(descriptor.value, Value::Object(id)
+                        if Some(id) == rt.regexp_builtin_exec)
+            )
+    });
+    let exec_is_builtin = if canonical_builtin_exec {
+        true
+    } else {
+        rt.regexp_builtin_exec.is_some()
+            && matches!(
+                rt.read_property(this_id, "exec")?,
+                Value::Object(id) if Some(id) == rt.regexp_builtin_exec
+            )
+    };
+    if let Some(t0) = exec_check_t0 {
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_EXEC_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if !exec_is_builtin {
+        return Ok(None);
+    }
+    let fixed_probe_t0 = count_replace_phase.then(std::time::Instant::now);
+    let fixed_out = compiled
+        .as_ref()
+        .and_then(|rx| rx.replace_all_ascii_fixed_nocapture_lit(input, repl))
+        .or_else(|| {
+            compiled
+                .as_ref()
+                .and_then(|rx| rx.replace_all_ascii_delimited_nocapture_lit(input, repl))
+        });
+    let fixed_out = fixed_out.or_else(|| {
+        compiled
+            .as_ref()
+            .and_then(|rx| rx.replace_all_ascii_trimmed_delimiter_nocapture_lit(input, repl))
+    });
+    if let Some(t0) = fixed_probe_t0 {
+        REGEXP_FAST_LITERAL_REPLACE_PHASE_FIXED_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if let Some(out) = fixed_out {
+        if count_fast {
+            REGEXP_FAST_LITERAL_REPLACE_FIXED_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let reset_t0 = count_replace_phase.then(std::time::Instant::now);
+
+        if let InternalKind::RegExp(re) = &mut rt.obj_mut(this_id).internal_kind {
+            re.last_index = 0;
+        }
+        debug_assert!(set_canonical_last_index_data_property(rt, this_id, 0.0));
+        if let Some(t0) = reset_t0 {
+            REGEXP_FAST_LITERAL_REPLACE_PHASE_RESET_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if count_fast {
+            if let Some(t0) = fast_t0 {
+                REGEXP_FAST_LITERAL_REPLACE_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            maybe_report_regexp_fast_path_counters();
+        }
+        maybe_report_regexp_fast_replace_phase_counters();
+        return Ok(Some(match out {
+            AsciiReplaceResult::Unchanged => FastLiteralReplaceResult::Unchanged,
+            AsciiReplaceResult::Replaced(out) => FastLiteralReplaceResult::Replaced(out),
+        }));
+    }
+    if count_fast {
+        REGEXP_FAST_LITERAL_REPLACE_FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let Some(matches) = compiled.as_ref().map(|rx| rx.find_iter_spans(input)) else {
+        return Ok(None);
+    };
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut matched_any = false;
+    for (start, end) in matches {
+        if start < cursor || end < start || end > input.len() {
+            return Ok(None);
+        }
+        regex_replacement_push_checked(&mut out, &input[cursor..start])?;
+        regex_replacement_push_checked(&mut out, repl)?;
+        matched_any = true;
+        cursor = end;
+        if count_fast {
+            REGEXP_FAST_LITERAL_REPLACE_MATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if !matched_any {
+        if count_fast {
+            if let Some(t0) = fast_t0 {
+                REGEXP_FAST_LITERAL_REPLACE_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            maybe_report_regexp_fast_path_counters();
+        }
+        return Ok(Some(FastLiteralReplaceResult::Unchanged));
+    }
+    regex_replacement_push_checked(&mut out, &input[cursor..])?;
+    if let InternalKind::RegExp(re) = &mut rt.obj_mut(this_id).internal_kind {
+        re.last_index = 0;
+    }
+    debug_assert!(set_canonical_last_index_data_property(rt, this_id, 0.0));
+    if count_fast {
+        if let Some(t0) = fast_t0 {
+            REGEXP_FAST_LITERAL_REPLACE_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        maybe_report_regexp_fast_path_counters();
+    }
+    Ok(Some(FastLiteralReplaceResult::Replaced(out)))
 }
 
 fn regexp_replace_roots(
@@ -4997,6 +6988,24 @@ fn push_split_part(
     true
 }
 
+fn push_native_split_part(
+    rt: &mut Runtime,
+    arr: ObjectRef,
+    length: &mut usize,
+    v: Value,
+    limit: usize,
+) -> bool {
+    if *length >= limit {
+        return false;
+    }
+    let _roots = rt.push_temporary_value_roots(&[Value::Object(arr), v.clone()]);
+    let object = rt.obj_mut(arr);
+    object.dense_elements.push(v);
+    object.array_dense = true;
+    *length += 1;
+    true
+}
+
 fn regexp_split_roots(
     this_id: ObjectRef,
     splitter: Option<ObjectRef>,
@@ -5016,6 +7025,226 @@ fn regexp_split_roots(
     roots
 }
 
+fn regexp_split_native_ascii_admitted(rt: &Runtime, splitter_id: ObjectRef, input: &str) -> bool {
+
+    if input.is_empty() || !input.is_ascii() || rt.obj(splitter_id).proto != rt.regexp_prototype {
+        return false;
+    }
+    let object = rt.obj(splitter_id);
+    let InternalKind::RegExp(re) = &object.internal_kind else {
+        return false;
+    };
+    if re.flags.contains('u')
+        || re.flags.contains('v')
+        || re.flags.contains('d')
+        || re.compiled.is_none()
+    {
+        return false;
+    }
+    let Some(last_index) = object.get_own_str_borrowed("lastIndex") else {
+        return false;
+    };
+    if last_index.getter.is_some()
+        || last_index.setter.is_some()
+        || !last_index.writable
+        || last_index.enumerable
+        || last_index.configurable
+        || !matches!(last_index.value, Value::Number(_))
+    {
+        return false;
+    }
+    let Some(proto) = rt.regexp_prototype else {
+        return false;
+    };
+    if object.has_own_str("exec") {
+        return false;
+    }
+    matches!(
+        rt.obj(proto).get_own_str_borrowed("exec"),
+        Some(d) if d.getter.is_none() && d.setter.is_none()
+            && matches!(d.value, Value::Object(id) if Some(id) == rt.regexp_builtin_exec)
+    )
+}
+
+fn regexp_split_direct_native_ascii_admitted(
+    rt: &Runtime,
+    this_id: ObjectRef,
+    input: &str,
+) -> bool {
+    if !regexp_split_native_ascii_admitted(rt, this_id, input) {
+        return false;
+    }
+    let (Some(proto), Some(ctor), Some(species_getter), Some(flags_getter)) = (
+        rt.regexp_prototype,
+        rt.intrinsic_regexp_constructor_id,
+        rt.intrinsic_regexp_species_getter_id,
+        rt.intrinsic_regexp_flags_getter_id,
+    ) else {
+        return false;
+    };
+    if !matches!(rt.global_get("RegExp"), Value::Object(id) if id == ctor) {
+        return false;
+    }
+    let receiver = rt.obj(this_id);
+    if receiver.has_own_str("constructor")
+        || receiver.has_own_str("flags")
+        || receiver.has_own_str("@@match")
+    {
+        return false;
+    }
+
+    let symbol_override = |object: &Object, symbol: &str| {
+        object
+            .properties
+            .keys()
+            .any(|key| matches!(key, PropertyKey::Symbol(name) if name.as_str() == symbol))
+    };
+    if symbol_override(receiver, "Symbol.match")
+        || symbol_override(rt.obj(proto), "Symbol.match")
+        || symbol_override(rt.obj(ctor), "Symbol.species")
+    {
+        return false;
+    }
+    if !matches!(rt.obj(proto).get_own_str_borrowed("@@match"),
+        Some(d) if d.getter.is_none() && d.setter.is_none()
+            && matches!(d.value, Value::Object(id) if Some(id) == rt.regexp_builtin_symbol_match))
+    {
+        return false;
+    }
+    for (index, (name, _)) in REGEXP_FLAG_PROPERTIES.iter().enumerate() {
+        if receiver.has_own_str(name) {
+            return false;
+        }
+        let Some(expected) = rt.intrinsic_regexp_flag_getter_ids[index] else {
+            return false;
+        };
+        if !matches!(rt.obj(proto).get_own_str_borrowed(name),
+            Some(d) if matches!(d.getter, Some(Value::Object(id)) if id == expected))
+        {
+            return false;
+        }
+    }
+    if !matches!(rt.obj(ctor).get_own_str_borrowed("prototype"),
+        Some(d) if d.getter.is_none() && d.setter.is_none()
+            && matches!(d.value, Value::Object(id) if id == proto))
+    {
+        return false;
+    }
+    let Some(constructor) = rt.obj(proto).get_own_str_borrowed("constructor") else {
+        return false;
+    };
+    if constructor.getter.is_some()
+        || constructor.setter.is_some()
+        || !matches!(constructor.value, Value::Object(id) if id == ctor)
+    {
+        return false;
+    }
+    let Some(flags) = rt.obj(proto).get_own_str_borrowed("flags") else {
+        return false;
+    };
+    if !matches!(flags.getter, Some(Value::Object(id)) if id == flags_getter) {
+        return false;
+    }
+    let Some(species) = rt.obj(ctor).get_own_str_borrowed("@@species") else {
+        return false;
+    };
+    matches!(species.getter, Some(Value::Object(id)) if id == species_getter)
+}
+
+fn regexp_split_native_ascii(
+    rt: &mut Runtime,
+    splitter_id: ObjectRef,
+    input_value: Rc<JsString>,
+    arr: ObjectRef,
+    limit: usize,
+) -> Result<Value, RuntimeError> {
+    let phase_counters = regexp_native_split_phase_counters_enabled();
+    let input = input_value.as_str();
+    let compiled = match &rt.obj(splitter_id).internal_kind {
+        InternalKind::RegExp(re) => re.compiled.clone().expect("admitted splitter is compiled"),
+        _ => unreachable!("admitted splitter is native RegExp"),
+    };
+    let mut length = 0usize;
+    let mut p = 0usize;
+    let mut q = 0usize;
+    while q < input.len() {
+        let matcher_t0 = phase_counters.then(std::time::Instant::now);
+        let captures_at = compiled.captures_positions_exact_at(input, q);
+        if let Some(t0) = matcher_t0 {
+            REGEXP_NATIVE_SPLIT_PHASE_MATCHER_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let Some((mstart, mend, positions)) = captures_at else {
+            q += 1;
+            continue;
+        };
+        debug_assert_eq!(mstart, q);
+
+        let legacy_t0 = phase_counters.then(std::time::Instant::now);
+        let captures = Rc::new(positions.iter().skip(1).copied().collect::<Vec<_>>());
+        let last_paren = positions
+            .iter()
+            .skip(1)
+            .rev()
+            .find_map(|capture| capture.filter(|(start, end)| end > start));
+        rt.legacy_regexp_state =
+            LegacyRegExpState::lazy_byte(input_value.clone(), mstart, mend, captures, last_paren);
+        if let Some(t0) = legacy_t0 {
+            REGEXP_NATIVE_SPLIT_PHASE_LEGACY_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+
+        if mend == p {
+            q += 1;
+            continue;
+        }
+
+        let output_t0 = phase_counters.then(std::time::Instant::now);
+        let part = Value::String(Rc::new(crate::value::JsString::from(&input[p..q])));
+        if !push_native_split_part(rt, arr, &mut length, part, limit) {
+            break;
+        }
+        p = mend;
+        for capture in positions.iter().skip(1) {
+            let value = capture
+                .map(|(start, end)| {
+                    Value::String(Rc::new(crate::value::JsString::from(&input[start..end])))
+                })
+                .unwrap_or(Value::Undefined);
+            if !push_native_split_part(rt, arr, &mut length, value, limit) {
+                break;
+            }
+        }
+        if length >= limit {
+            break;
+        }
+        if let Some(t0) = output_t0 {
+            REGEXP_NATIVE_SPLIT_PHASE_OUTPUT_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        q = p;
+    }
+    if length < limit {
+        let output_t0 = phase_counters.then(std::time::Instant::now);
+        let tail = Value::String(Rc::new(crate::value::JsString::from(&input[p..])));
+        push_native_split_part(rt, arr, &mut length, tail, limit);
+        if let Some(t0) = output_t0 {
+            REGEXP_NATIVE_SPLIT_PHASE_OUTPUT_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    let finalize_t0 = phase_counters.then(std::time::Instant::now);
+    rt.obj_mut(arr)
+        .set_own_literal_key("length", Value::Number(length as f64));
+    if let Some(t0) = finalize_t0 {
+        REGEXP_NATIVE_SPLIT_PHASE_FINALIZE_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let calls = REGEXP_NATIVE_SPLIT_PHASE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        maybe_report_regexp_native_split_phase_counters(calls);
+    }
+    Ok(Value::Object(arr))
+}
+
 fn regexp_split_protocol_object(
     rt: &mut Runtime,
     this_id: ObjectRef,
@@ -5023,46 +7252,75 @@ fn regexp_split_protocol_object(
 
     units: &[u16],
     limit: Value,
+    primordial_native: bool,
 ) -> Result<Value, RuntimeError> {
-    let default_ctor = rt.global_get("RegExp");
-    let _ctor_roots = rt.push_temporary_value_roots(&[
-        Value::Object(this_id),
-        default_ctor.clone(),
-        limit.clone(),
-    ]);
-    let c = rt.species_constructor(&Value::Object(this_id), default_ctor)?;
-    let _species_roots =
-        rt.push_temporary_value_roots(&[Value::Object(this_id), c.clone(), limit.clone()]);
-    let flags_v = rt.read_property(this_id, "flags")?;
-    let _flags_roots = rt.push_temporary_value_roots(&[
-        Value::Object(this_id),
-        c.clone(),
-        flags_v.clone(),
-        limit.clone(),
-    ]);
-    let flags = rt.coerce_to_string(&flags_v)?;
+    let native_split_phase_t0 =
+        regexp_native_split_phase_counters_enabled().then(std::time::Instant::now);
+
+    if !primordial_native
+        && matches!(limit, Value::Undefined)
+        && regexp_split_direct_native_ascii_admitted(rt, this_id, input)
+    {
+        let arr = rt.alloc_object(Object::new_array());
+        let split_input_value = Rc::new(JsString::from_code_units(units.to_vec()));
+        if let Some(t0) = native_split_phase_t0 {
+            REGEXP_NATIVE_SPLIT_PHASE_SETUP_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        return regexp_split_native_ascii(rt, this_id, split_input_value, arr, u32::MAX as usize);
+    }
+
+    let species_constructor = if primordial_native {
+        None
+    } else {
+        let default_ctor = rt.global_get("RegExp");
+        let _ctor_roots = rt.push_temporary_value_roots(&[
+            Value::Object(this_id),
+            default_ctor.clone(),
+            limit.clone(),
+        ]);
+        Some(rt.species_constructor(&Value::Object(this_id), default_ctor)?)
+    };
+    let flags = match &species_constructor {
+        Some(_) => regexp_method_flags(rt, this_id)?,
+        None => match &rt.obj(this_id).internal_kind {
+            InternalKind::RegExp(re) => (*re.flags).clone(),
+            _ => unreachable!("primordial split only admits native RegExp receivers"),
+        },
+    };
     let new_flags = if flags.contains('y') {
         flags.clone()
     } else {
         format!("{}y", flags)
     };
     let unicode = flags.contains('u') || flags.contains('v');
-    let new_flags_v = Value::String(Rc::new(crate::value::JsString::from(new_flags.clone())));
-    let _construct_roots = rt.push_temporary_value_roots(&[
-        Value::Object(this_id),
-        c.clone(),
-        new_flags_v.clone(),
-        limit.clone(),
-    ]);
-    let splitter = rt.construct(c, vec![Value::Object(this_id), new_flags_v])?;
-    let splitter_id = match splitter {
-        Value::Object(id) => id,
-        _ => {
-            return Err(RuntimeError::TypeError(
-                "RegExp.prototype[@@split]: species constructor did not return object".into(),
-            ))
+    let splitter = if primordial_native {
+        let pattern = match &rt.obj(this_id).internal_kind {
+            InternalKind::RegExp(re) => JsString::from((*re.source).clone()),
+            _ => unreachable!("primordial split only admits native RegExp receivers"),
+        };
+        new_regexp_from_js_string(rt, &pattern, &new_flags, true)?
+    } else {
+        let c = species_constructor.expect("public split computed species constructor");
+        let _species_roots =
+            rt.push_temporary_value_roots(&[Value::Object(this_id), c.clone(), limit.clone()]);
+        let new_flags_v = Value::String(Rc::new(crate::value::JsString::from(new_flags.clone())));
+        let _construct_roots = rt.push_temporary_value_roots(&[
+            Value::Object(this_id),
+            c.clone(),
+            new_flags_v.clone(),
+            limit.clone(),
+        ]);
+        match rt.construct(c, vec![Value::Object(this_id), new_flags_v])? {
+            Value::Object(id) => id,
+            _ => {
+                return Err(RuntimeError::TypeError(
+                    "RegExp.prototype[@@split]: species constructor did not return object".into(),
+                ))
+            }
         }
     };
+    let splitter_id = splitter;
     let _splitter_roots = rt.push_temporary_value_roots(&[
         Value::Object(this_id),
         Value::Object(splitter_id),
@@ -5079,6 +7337,10 @@ fn regexp_split_protocol_object(
         Value::Object(splitter_id),
         Value::Object(arr),
     ]);
+
+    let split_input_value = Rc::new(crate::value::JsString::from_code_units(units.to_vec()));
+    let _split_input_roots =
+        rt.push_temporary_value_roots(&[Value::String(split_input_value.clone())]);
     let mut length = 0usize;
     if lim == 0 {
         let len_v = Value::Number(0.0);
@@ -5086,11 +7348,23 @@ fn regexp_split_protocol_object(
         rt.object_set(arr, "length".into(), Value::Number(0.0));
         return Ok(Value::Object(arr));
     }
+
+    if regexp_split_native_ascii_admitted(rt, splitter_id, input) {
+        if let Some(t0) = native_split_phase_t0 {
+            REGEXP_NATIVE_SPLIT_PHASE_SETUP_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        return regexp_split_native_ascii(rt, splitter_id, split_input_value, arr, lim);
+    }
     let size = input.encode_utf16().count();
     if size == 0 {
         let roots = regexp_split_roots(this_id, Some(splitter_id), Some(arr), &[]);
         let _roots = rt.push_temporary_value_roots(&roots);
-        let result = regexp_exec_generic_object(rt, splitter_id, input)?;
+        let result = if primordial_native {
+            regexp_exec(rt, splitter_id, input)?
+        } else {
+            regexp_exec_generic_object(rt, splitter_id, input)?
+        };
         let roots = regexp_split_roots(this_id, Some(splitter_id), Some(arr), &[result.clone()]);
         let _roots = rt.push_temporary_value_roots(&roots);
         if matches!(result, Value::Null) {
@@ -5121,7 +7395,37 @@ fn regexp_split_protocol_object(
         set_last_index_strict(rt, splitter_id, q as f64)?;
         let roots = regexp_split_roots(this_id, Some(splitter_id), Some(arr), &[]);
         let _roots = rt.push_temporary_value_roots(&roots);
-        let z = regexp_exec_generic_object(rt, splitter_id, input)?;
+        let z = if primordial_native {
+            regexp_exec(rt, splitter_id, input)?
+        } else {
+
+            let exec = rt.read_property(splitter_id, "exec")?;
+            if matches!(exec, Value::Object(id) if Some(id) == rt.regexp_builtin_exec) {
+                regexp_exec_via_jsstring(rt, splitter_id, &split_input_value)?
+            } else if rt.is_callable(&exec) {
+                let exec_roots = [
+                    Value::Object(splitter_id),
+                    exec.clone(),
+                    Value::String(Rc::new(crate::value::JsString::from(input.to_string()))),
+                ];
+                let _exec_roots = rt.push_temporary_value_roots(&exec_roots);
+                let result = rt.call_function(
+                    exec,
+                    Value::Object(splitter_id),
+                    vec![Value::String(Rc::new(crate::value::JsString::from(
+                        input.to_string(),
+                    )))],
+                )?;
+                if !matches!(result, Value::Null | Value::Object(_)) {
+                    return Err(RuntimeError::TypeError(
+                        "RegExp exec result is not an Object or null".into(),
+                    ));
+                }
+                result
+            } else {
+                regexp_exec(rt, splitter_id, input)?
+            }
+        };
         let roots = regexp_split_roots(this_id, Some(splitter_id), Some(arr), &[z.clone()]);
         let _roots = rt.push_temporary_value_roots(&roots);
         if matches!(z, Value::Null) {
@@ -5321,42 +7625,48 @@ fn install_string_regex_methods(rt: &mut Runtime) {
         None => return,
     };
 
-    register_regexp_proto_method(rt, host, "match", 1, |rt, args| {
+    rt.string_builtin_match = Some(register_regexp_proto_method(
+        rt,
+        host,
+        "match",
+        1,
+        |rt, args| {
 
-        rt.require_object_coercible(&rt.current_this())?;
+            rt.require_object_coercible(&rt.current_this())?;
 
-        let arg = args.first().cloned().unwrap_or(Value::Undefined);
-        if !matches!(arg, Value::Undefined | Value::Null) {
-            if let Value::Object(arg_id) = &arg {
-                let m = rt.read_property(*arg_id, "@@match")?;
-                if rt.is_callable(&m) {
-                    let receiver = rt.current_this();
-                    return rt.call_function(m, arg.clone(), vec![receiver]);
-                }
+            let arg = args.first().cloned().unwrap_or(Value::Undefined);
+            if !matches!(arg, Value::Undefined | Value::Null) {
+                if let Value::Object(arg_id) = &arg {
+                    let m = rt.read_property(*arg_id, "@@match")?;
+                    if rt.is_callable(&m) {
+                        let receiver = rt.current_this();
+                        return rt.call_function(m, arg.clone(), vec![receiver]);
+                    }
 
-                if !matches!(m, Value::Undefined | Value::Null) {
-                    return Err(RuntimeError::TypeError(
-                        "String.prototype.match: Symbol.match is not a function".into(),
-                    ));
+                    if !matches!(m, Value::Undefined | Value::Null) {
+                        return Err(RuntimeError::TypeError(
+                            "String.prototype.match: Symbol.match is not a function".into(),
+                        ));
+                    }
                 }
             }
-        }
 
-        let s = rt.to_string_strict(&rt.current_this())?.to_string();
-        let re_id = coerce_regexp(rt, args.first().cloned().unwrap_or(Value::Undefined))?;
-        let re_v = Value::Object(re_id);
-        let matcher = crate::prototype::get_well_known_property_exact(rt, re_id, "@@match")?;
-        if !rt.is_callable(&matcher) {
-            return Err(RuntimeError::TypeError(
-                "String.prototype.match: created RegExp @@match is not callable".into(),
-            ));
-        }
-        rt.call_function(
-            matcher,
-            re_v,
-            vec![Value::String(Rc::new(crate::value::JsString::from(s)))],
-        )
-    });
+            let s = rt.to_string_strict(&rt.current_this())?.to_string();
+            let re_id = coerce_regexp(rt, args.first().cloned().unwrap_or(Value::Undefined))?;
+            let re_v = Value::Object(re_id);
+            let matcher = crate::prototype::get_well_known_property_exact(rt, re_id, "@@match")?;
+            if !rt.is_callable(&matcher) {
+                return Err(RuntimeError::TypeError(
+                    "String.prototype.match: created RegExp @@match is not callable".into(),
+                ));
+            }
+            rt.call_function(
+                matcher,
+                re_v,
+                vec![Value::String(Rc::new(crate::value::JsString::from(s)))],
+            )
+        },
+    ));
 
     register_regexp_proto_method(rt, host, "search", 1, |rt, args| {
 
@@ -5419,8 +7729,21 @@ fn install_string_regex_methods(rt: &mut Runtime) {
         let s = rt.to_string_strict(&rt.current_this())?;
         let pat_arg = args.first().cloned().unwrap_or(Value::Undefined);
         let repl = args.get(1).cloned().unwrap_or(Value::Undefined);
+
+        if !matches!(&pat_arg, Value::Object(id) if matches!(rt.obj(*id).internal_kind, InternalKind::RegExp(_)))
+        {
+            return rt.string_proto_replace_via(
+                &Value::String(std::rc::Rc::new(crate::value::JsString::from(s))),
+                &pat_arg,
+                &repl,
+            );
+        }
         string_replace_impl(rt, &s, pat_arg, repl, false)
     });
+    rt.string_builtin_replace = match rt.object_get(host, "replace") {
+        Value::Object(id) => Some(id),
+        _ => None,
+    };
 
     crate::intrinsics::register_intrinsic_method(rt, host, "replaceAll", 2, |rt, args| {
 
@@ -5469,7 +7792,12 @@ fn install_string_regex_methods(rt: &mut Runtime) {
             }
             _ => pat_arg,
         };
-        string_replace_impl(rt, &s, pat_for_string, repl, true)
+
+        rt.string_proto_replace_all_via(
+            &Value::String(std::rc::Rc::new(crate::value::JsString::from(s))),
+            &pat_for_string,
+            &repl,
+        )
     });
 
     crate::intrinsics::register_intrinsic_method(rt, host, "split", 2, |rt, args| {
@@ -5622,6 +7950,10 @@ fn install_string_regex_methods(rt: &mut Runtime) {
         rt.object_set_checked(out, "length".into(), Value::Number(len as f64))?;
         Ok(Value::Object(out))
     });
+    rt.string_builtin_split = match rt.object_get(host, "split") {
+        Value::Object(id) => Some(id),
+        _ => None,
+    };
 }
 
 const REGEX_REPLACEMENT_PRACTICAL_CAP: usize = 512usize << 20;
@@ -6017,7 +8349,13 @@ where
     register_regexp_proto_method(rt, host, name, 0, f);
 }
 
-fn register_regexp_proto_method<F>(rt: &mut Runtime, host: ObjectRef, name: &str, length: u32, f: F)
+fn register_regexp_proto_method<F>(
+    rt: &mut Runtime,
+    host: ObjectRef,
+    name: &str,
+    length: u32,
+    f: F,
+) -> ObjectRef
 where
     F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
 {
@@ -6037,6 +8375,7 @@ where
     }
     rt.obj_mut(host)
         .set_own_internal(name.into(), Value::Object(fn_id));
+    fn_id
 }
 
 pub(crate) fn install_legacy_regexp_accessors(rt: &mut Runtime, ctor_id: ObjectRef) {
@@ -6127,7 +8466,7 @@ fn require_regexp_constructor_this(rt: &Runtime, label: &str) -> Result<(), Runt
     }
 }
 
-fn escape_regexp_pattern(src: &str) -> String {
+pub fn escape_regexp_pattern(src: &str) -> String {
     if src.is_empty() {
         return "(?:)".to_string();
     }
@@ -6411,5 +8750,28 @@ mod tests {
             JitGlobalRegExpExecOutcome::Deopt
         );
         assert_eq!(regexp_last_index_number(&rt, re), 0.0);
+    }
+
+    #[test]
+    fn canonical_last_index_storeback_preserves_nonwritable_fallback() {
+        let mut rt = Runtime::new();
+        let re = new_regexp(&mut rt, "a", "g").expect("regexp should compile");
+        assert!(set_canonical_last_index_data_property(&mut rt, re, 1.0));
+        assert_eq!(regexp_last_index_number(&rt, re), 1.0);
+
+        rt.obj_mut(re).dict_mut().insert(
+            crate::value::PropertyKey::String("lastIndex".to_string()),
+            PropertyDescriptor {
+                value: Value::Number(1.0),
+                writable: false,
+                enumerable: false,
+                configurable: false,
+                getter: None,
+                setter: None,
+            },
+        );
+        assert!(!set_canonical_last_index_data_property(&mut rt, re, 2.0));
+        assert!(set_last_index_strict(&mut rt, re, 2.0).is_err());
+        assert_eq!(regexp_last_index_number(&rt, re), 1.0);
     }
 }

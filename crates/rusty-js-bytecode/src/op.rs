@@ -29,6 +29,12 @@ pub enum Op {
 
     StoreLocalHoistedFunc = 0x2a,
 
+    IncLocalNoResult = 0x2b,
+
+    DecLocalNoResult = 0x2c,
+
+    ScriptGlobalBind = 0x2d,
+
     LoadArg = 0x12,
 
     StoreArg = 0x13,
@@ -237,7 +243,27 @@ pub enum Op {
 
     PushLiteral32 = 0xE5,
 
+    PushReturnFinallySentinel = 0xEF,
+
     GetArrayLengthDirect = 0xE3,
+
+    LocalI32PredicateJump = 0xE6,
+
+    LocalI32PredicateJumpKeep = 0xE7,
+
+    IncLocalNoResultJump = 0xE8,
+
+    DecLocalNoResultJump = 0xE9,
+
+    LocalI32MaskInit = 0xEA,
+
+    LocalChecksumChainStore = 0xEB,
+
+    LocalRelationalJump = 0xEC,
+
+    LocalI32AddStorePop = 0xED,
+
+    LocalI32AddStorePopJump = 0xEE,
 
     AddI64 = 0xF0,
     SubI64 = 0xF1,
@@ -272,6 +298,7 @@ impl Op {
             | PushTrue
             | PushFalse
             | PushTDZ
+            | PushReturnFinallySentinel
             | SetThisTDZ
             | PushThisRaw
             | Pop
@@ -367,6 +394,8 @@ impl Op {
             | LoadLocal
             | StoreLocal
             | StoreLocalHoistedFunc
+            | IncLocalNoResult
+            | DecLocalNoResult
             | InitLocal
             | LoadArg
             | StoreArg
@@ -414,10 +443,25 @@ impl Op {
             | InitIndex
             | TryEnter
             | InstallBoundaryWrapper => 4,
+            LocalI32PredicateJump => 13,
+            LocalI32PredicateJumpKeep => 14,
+            IncLocalNoResultJump | DecLocalNoResultJump => 7,
+            LocalI32MaskInit => 17,
+            LocalChecksumChainStore => 25,
+
+            LocalRelationalJump => 11,
+            LocalI32AddStorePop => 13,
+            LocalI32AddStorePopJump => 18,
             ForOfFastNext => 10,
+            ScriptGlobalBind => 5,
         }
     }
 }
+
+pub const SCRIPT_GLOBAL_BIND_PREDECLARE: u8 = 0;
+pub const SCRIPT_GLOBAL_BIND_INITIALIZE: u8 = 1;
+pub const SCRIPT_GLOBAL_BIND_ASSIGN: u8 = 2;
+pub const SCRIPT_GLOBAL_BIND_DELETABLE: u8 = 1 << 2;
 
 pub fn encode_op(buf: &mut Vec<u8>, op: Op) -> usize {
     buf.push(op as u8);
@@ -552,6 +596,9 @@ pub fn op_from_byte(b: u8) -> Option<Op> {
         0x10 => LoadLocal,
         0x11 => StoreLocal,
         0x2a => StoreLocalHoistedFunc,
+        0x2b => IncLocalNoResult,
+        0x2c => DecLocalNoResult,
+        0x2d => ScriptGlobalBind,
         0x12 => LoadArg,
         0x13 => StoreArg,
         0x14 => LoadGlobal,
@@ -673,6 +720,16 @@ pub fn op_from_byte(b: u8) -> Option<Op> {
         0xE2 => PushConst32,
         0xE4 => PushLiteral,
         0xE5 => PushLiteral32,
+        0xE6 => LocalI32PredicateJump,
+        0xE7 => LocalI32PredicateJumpKeep,
+        0xE8 => IncLocalNoResultJump,
+        0xE9 => DecLocalNoResultJump,
+        0xEA => LocalI32MaskInit,
+        0xEB => LocalChecksumChainStore,
+        0xEC => LocalRelationalJump,
+        0xED => LocalI32AddStorePop,
+        0xEE => LocalI32AddStorePopJump,
+        0xEF => PushReturnFinallySentinel,
         0xE3 => GetArrayLengthDirect,
         0xF0 => AddI64,
         0xF1 => SubI64,
@@ -692,4 +749,38 @@ pub fn op_from_byte(b: u8) -> Option<Op> {
         0xFF => LoadGlobalOrUndef,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{instruction_len_at, Op};
+
+    #[test]
+    fn local_relational_jump_has_a_twelve_byte_instruction_envelope() {
+        let bytecode = [
+            Op::LocalRelationalJump as u8,
+            15,
+            0,
+            14,
+            0,
+            Op::Lt as u8,
+            Op::JumpIfFalse as u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+
+        assert_eq!(Op::LocalRelationalJump.operand_size(), 11);
+        assert_eq!(instruction_len_at(&bytecode, 0), Some(bytecode.len()));
+    }
+
+    #[test]
+    fn script_global_bind_has_a_six_byte_instruction_envelope() {
+        let bytecode = [Op::ScriptGlobalBind as u8, 7, 0, 3, 0, 2];
+
+        assert_eq!(Op::ScriptGlobalBind.operand_size(), 5);
+        assert_eq!(instruction_len_at(&bytecode, 0), Some(bytecode.len()));
+    }
 }

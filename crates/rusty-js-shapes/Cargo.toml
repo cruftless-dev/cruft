@@ -4,7 +4,7 @@ publish.workspace = true
 name = "rusty-js-shapes"
 version = "0.1.0"
 edition = "2021"
-description = "Hidden classes (shapes) for Cruft's object representation; the inline-cache fast-path cache-key supplier."
+description = "Hidden classes (shapes) for cruftless's Object representation. Substrate-introduction round per cruftless Doc 729 §A8.13; consumed by LeJIT-Σ as the IC fast-path cache-key supplier."
 
 [lib]
 path = "src/lib.rs"

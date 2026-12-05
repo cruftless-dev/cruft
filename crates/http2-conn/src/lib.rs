@@ -5,30 +5,37 @@ use rusty_http2_codec::{
     data_payload, decode_frame_header, decode_settings_payload_checked, encode_data, encode_goaway,
     encode_headers, encode_ping_ack, encode_settings_ack, encode_settings_frame,
     header_block_fragment, take_frame, window_update_increment, FrameType, Setting,
-    CONNECTION_PREFACE, DEFAULT_MAX_FRAME_SIZE, ERR_ENHANCE_YOUR_CALM, ERR_FLOW_CONTROL_ERROR,
-    ERR_FRAME_SIZE_ERROR, ERR_PROTOCOL_ERROR, ERR_STREAM_CLOSED, FLAG_ACK, FLAG_END_HEADERS,
-    FLAG_END_STREAM, SETTINGS_ENABLE_PUSH, SETTINGS_HEADER_TABLE_SIZE,
+    CONNECTION_PREFACE, DEFAULT_MAX_FRAME_SIZE, ERR_COMPRESSION_ERROR, ERR_ENHANCE_YOUR_CALM,
+    ERR_FLOW_CONTROL_ERROR, ERR_FRAME_SIZE_ERROR, ERR_PROTOCOL_ERROR, ERR_STREAM_CLOSED, FLAG_ACK,
+    FLAG_END_HEADERS, FLAG_END_STREAM, SETTINGS_ENABLE_PUSH, SETTINGS_HEADER_TABLE_SIZE,
     SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE,
     SETTINGS_MAX_HEADER_LIST_SIZE,
 };
 use rusty_http2_hpack::{
-    decode_header_block_limited, encode_header_block, DecodeError, DecodeLimits, DynamicTable,
+    decode_header_block_sensitive, encode_header_block_sensitive, DecodeError, DecodeLimits,
+    DynamicTable,
 };
 
 const SERVER_MAX_CONCURRENT_STREAMS: usize = 100;
-const SERVER_INITIAL_WINDOW_SIZE: u32 = 1 << 20;
+
+const SERVER_INITIAL_WINDOW_SIZE: u32 = 65_535;
 const SERVER_HEADER_TABLE_SIZE: usize = 4_096;
 const SERVER_MAX_HEADER_LIST_SIZE: usize = 65_536;
-const SERVER_MAX_HEADER_BLOCK_BYTES: usize = 65_536;
+
+const SERVER_MAX_HEADER_BLOCK_BYTES: usize =
+    (SERVER_MAX_CONTINUATIONS_PER_BLOCK + 1) * DEFAULT_MAX_FRAME_SIZE as usize;
+
+const HPACK_DECODE_FAILED: &str = "http2: HPACK decode failed";
 const SERVER_MAX_CONTINUATIONS_PER_BLOCK: usize = 32;
 const SERVER_MAX_RST_STREAMS: usize = 100;
-const SERVER_MAX_STREAM_LIFETIME: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Http2Request {
     pub stream_id: u32,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+
+    pub trailers: Vec<(String, String)>,
 }
 
 impl Http2Request {
@@ -47,12 +54,29 @@ impl Http2Request {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http2Headers {
+    pub stream_id: u32,
+    pub headers: Vec<(String, String)>,
+    pub flags: u8,
+
+    pub sensitive: Vec<String>,
+}
+
 #[derive(Default)]
 struct Stream {
+
+    refused_over_memory: bool,
     header_block: Vec<u8>,
+    sensitive: Vec<String>,
     continuation_count: usize,
     headers: Vec<(String, String)>,
     headers_done: bool,
+    headers_emitted: bool,
+    initial_headers_flags: u8,
+    trailers: Vec<(String, String)>,
+    receiving_trailers: bool,
+    trailers_done: bool,
     body: Vec<u8>,
     recv_window: i64,
     end_stream: bool,
@@ -62,12 +86,30 @@ struct Stream {
 #[derive(Debug, Default)]
 pub struct Http2Feed {
     pub outbound: Vec<u8>,
+    pub headers: Vec<Http2Headers>,
     pub requests: Vec<Http2Request>,
+
+    pub remote_settings: Vec<Setting>,
+
+    pub remote_settings_frames: u32,
+
+    pub session_error: Option<i32>,
+
+    pub ping_acks: Vec<Vec<u8>>,
+
+    pub settings_acks: u32,
+
+    pub data_chunks: Vec<(u32, Vec<u8>)>,
+
+    pub reset_streams: Vec<u32>,
+
+    pub reset_codes: Vec<u32>,
 }
 
 struct SendState {
     pending: Vec<u8>,
     window: i64,
+    terminal: bool,
 }
 
 pub struct Http2Connection {
@@ -79,16 +121,35 @@ pub struct Http2Connection {
     last_stream_id: u32,
     active_header_stream: Option<u32>,
     rst_stream_count: usize,
-    stream_lifetime_count: usize,
     inbound_max_frame_size: u32,
     inbound_header_list_size: usize,
     inbound_header_table_size: usize,
     inbound_hpack: DynamicTable,
     conn_recv_window: i64,
 
+    pending_credit: Vec<(u32, u32)>,
+
+    outbound_sensitive: HashMap<u32, Vec<String>>,
+
+    outstanding_pings: usize,
+
+    pending_settings_acks: usize,
+
+    max_settings: usize,
+
+    max_header_list_pairs: usize,
+
+    session_memory_limit: Option<usize>,
+
+    local_settings: Vec<Setting>,
+
+    local_initial_window: u32,
+
     conn_send_window: i64,
     peer_initial_window: i64,
     peer_max_frame_size: u32,
+    peer_enable_push: bool,
+    next_push_stream_id: u32,
     send: HashMap<u32, SendState>,
 }
 
@@ -109,55 +170,123 @@ impl Http2Connection {
             last_stream_id: 0,
             active_header_stream: None,
             rst_stream_count: 0,
-            stream_lifetime_count: 0,
             inbound_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             inbound_header_list_size: SERVER_MAX_HEADER_LIST_SIZE,
             inbound_header_table_size: SERVER_HEADER_TABLE_SIZE,
             inbound_hpack: DynamicTable::new(SERVER_HEADER_TABLE_SIZE),
             conn_recv_window: SERVER_INITIAL_WINDOW_SIZE as i64,
+            pending_credit: Vec::new(),
+            outbound_sensitive: HashMap::new(),
+            outstanding_pings: 0,
+
+            pending_settings_acks: 1,
+            max_settings: 32,
+            max_header_list_pairs: 128,
+            session_memory_limit: None,
+            local_settings: Vec::new(),
+            local_initial_window: SERVER_INITIAL_WINDOW_SIZE,
             conn_send_window: 65_535,
             peer_initial_window: 65_535,
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            peer_enable_push: true,
+            next_push_stream_id: 2,
             send: HashMap::new(),
         }
     }
 
-    fn server_settings() -> Vec<u8> {
-        encode_settings_frame(&[
-            Setting {
-                id: SETTINGS_MAX_CONCURRENT_STREAMS,
-                value: SERVER_MAX_CONCURRENT_STREAMS as u32,
-            },
-            Setting {
-                id: SETTINGS_INITIAL_WINDOW_SIZE,
-                value: SERVER_INITIAL_WINDOW_SIZE,
-            },
-            Setting {
-                id: SETTINGS_HEADER_TABLE_SIZE,
-                value: SERVER_HEADER_TABLE_SIZE as u32,
-            },
-            Setting {
-                id: SETTINGS_MAX_HEADER_LIST_SIZE,
-                value: SERVER_MAX_HEADER_LIST_SIZE as u32,
-            },
-        ])
+    pub fn peer_push_enabled(&self) -> bool {
+        self.peer_enable_push
+    }
+
+    pub fn take_preface_settings(&mut self) -> Option<Vec<u8>> {
+        if self.settings_sent {
+            return None;
+        }
+        self.settings_sent = true;
+        Some(self.server_settings())
+    }
+
+    pub fn set_inbound_header_limits(&mut self, list_size: Option<usize>, pairs: Option<usize>) {
+        if let Some(list_size) = list_size {
+            self.inbound_header_list_size = list_size;
+        }
+        if let Some(pairs) = pairs {
+            self.max_header_list_pairs = pairs.max(4);
+        }
+    }
+
+    pub fn set_max_settings(&mut self, max: usize) {
+        self.max_settings = max;
+    }
+
+    pub fn send_settings(&mut self, settings: &[Setting]) -> Vec<u8> {
+        self.pending_settings_acks += 1;
+        encode_settings_frame(settings)
+    }
+
+    pub fn pending_settings_acks(&self) -> usize {
+        self.pending_settings_acks
+    }
+
+    pub fn ping(&mut self, opaque: &[u8; 8]) -> Vec<u8> {
+        self.outstanding_pings += 1;
+        rusty_http2_codec::encode_ping(opaque)
+    }
+
+    pub fn set_stream_sensitive(&mut self, stream_id: u32, names: Vec<String>) {
+        if names.is_empty() {
+            self.outbound_sensitive.remove(&stream_id);
+        } else {
+            self.outbound_sensitive.insert(stream_id, names);
+        }
+    }
+
+    fn sensitive_for(&self, stream_id: u32) -> &[String] {
+        self.outbound_sensitive
+            .get(&stream_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn server_settings(&self) -> Vec<u8> {
+
+        encode_settings_frame(&self.local_settings)
+    }
+
+    pub fn set_local_settings(&mut self, settings: Vec<Setting>) {
+        if let Some(window) = settings
+            .iter()
+            .find(|s| s.id == SETTINGS_INITIAL_WINDOW_SIZE)
+        {
+            self.local_initial_window = window.value;
+        }
+        self.local_settings = settings;
     }
 
     pub fn feed(&mut self, inbound: &[u8]) -> Result<Http2Feed, String> {
+        self.pending_credit.clear();
         self.rbuf.extend_from_slice(inbound);
         let mut feed = Http2Feed::default();
 
+        if self.goaway_sent {
+            return Ok(feed);
+        }
+
         if !self.preface_seen {
+
+            let seen = self.rbuf.len().min(CONNECTION_PREFACE.len());
+            if self.rbuf[..seen] != CONNECTION_PREFACE[..seen] {
+                return Err("http2: invalid connection preface".into());
+            }
             if self.rbuf.len() < CONNECTION_PREFACE.len() {
                 return Ok(feed);
             }
-            if &self.rbuf[..CONNECTION_PREFACE.len()] != CONNECTION_PREFACE {
-                return Err("http2: invalid connection preface".into());
-            }
             self.rbuf.drain(0..CONNECTION_PREFACE.len());
             self.preface_seen = true;
-            feed.outbound.extend_from_slice(&Self::server_settings());
-            self.settings_sent = true;
+            if !self.settings_sent {
+                feed.outbound.extend_from_slice(&self.server_settings());
+                self.settings_sent = true;
+            }
         }
 
         while let Some((frame, used)) = take_frame(&self.rbuf) {
@@ -176,6 +305,18 @@ impl Http2Connection {
                     "partial inbound frame too large",
                 )?;
                 self.rbuf.clear();
+            }
+        }
+        for (sid, consumed) in std::mem::take(&mut self.pending_credit) {
+            self.conn_recv_window += consumed as i64;
+            feed.outbound
+                .extend_from_slice(&rusty_http2_codec::encode_window_update(0, consumed));
+            if sid != 0 {
+                if let Some(st) = self.streams.get_mut(&sid) {
+                    st.recv_window += consumed as i64;
+                    feed.outbound
+                        .extend_from_slice(&rusty_http2_codec::encode_window_update(sid, consumed));
+                }
             }
         }
         Ok(feed)
@@ -199,15 +340,36 @@ impl Http2Connection {
                         "SETTINGS ACK with payload",
                     );
                 }
+                if frame.header.flags & FLAG_ACK != 0 {
+
+                    if self.pending_settings_acks > 0 {
+                        self.pending_settings_acks -= 1;
+                    }
+                    feed.settings_acks += 1;
+                }
 
                 if frame.header.flags & FLAG_ACK == 0 {
                     let Some(settings) = decode_settings_payload_checked(&frame.payload) else {
                         return self.goaway_code(feed, ERR_FRAME_SIZE_ERROR, "bad SETTINGS length");
                     };
+
+                    if settings.len() > self.max_settings {
+                        feed.session_error = Some(-537);
+                        return self.goaway_code(
+                            feed,
+                            ERR_ENHANCE_YOUR_CALM,
+                            "too many SETTINGS entries",
+                        );
+                    }
+                    feed.remote_settings.extend_from_slice(&settings);
+                    feed.remote_settings_frames += 1;
                     for s in settings {
                         match s.id {
                             id if id == SETTINGS_ENABLE_PUSH && s.value > 1 => {
                                 return self.goaway(feed, "bad SETTINGS_ENABLE_PUSH");
+                            }
+                            id if id == SETTINGS_ENABLE_PUSH => {
+                                self.peer_enable_push = s.value != 0;
                             }
                             id if id == SETTINGS_MAX_FRAME_SIZE => {
                                 if !(16_384..=16_777_215).contains(&s.value) {
@@ -245,6 +407,14 @@ impl Http2Connection {
                     let mut opaque = [0u8; 8];
                     opaque.copy_from_slice(&frame.payload);
                     feed.outbound.extend_from_slice(&encode_ping_ack(&opaque));
+                } else if frame.header.flags & FLAG_ACK != 0 {
+
+                    if self.outstanding_pings == 0 {
+                        feed.session_error = Some(-505);
+                        return self.goaway_code(feed, ERR_PROTOCOL_ERROR, "unsolicited PING ACK");
+                    }
+                    self.outstanding_pings -= 1;
+                    feed.ping_acks.push(frame.payload.to_vec());
                 }
             }
             FrameType::WindowUpdate => {
@@ -290,27 +460,25 @@ impl Http2Connection {
                     return self.goaway_code(feed, ERR_ENHANCE_YOUR_CALM, "too many RST_STREAM");
                 }
                 self.streams.remove(&sid);
+                self.send.remove(&sid);
                 if self.active_header_stream == Some(sid) {
                     self.active_header_stream = None;
                 }
+                feed.reset_streams.push(sid);
+                feed.reset_codes.push(u32::from_be_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]));
             }
             FrameType::GoAway => {   }
             FrameType::Headers => {
                 if sid == 0 {
                     return self.goaway(feed, "HEADERS on stream 0");
                 }
-                if sid % 2 == 0 || sid <= self.last_stream_id {
-                    return self.goaway(feed, "invalid client stream id");
-                }
                 if self.active_header_stream.is_some() {
                     return self.goaway(feed, "HEADERS before END_HEADERS");
-                }
-                if self.streams.len() >= SERVER_MAX_CONCURRENT_STREAMS {
-                    return self.goaway_code(feed, ERR_ENHANCE_YOUR_CALM, "too many streams");
-                }
-                self.stream_lifetime_count += 1;
-                if self.stream_lifetime_count > SERVER_MAX_STREAM_LIFETIME {
-                    return self.goaway_code(feed, ERR_ENHANCE_YOUR_CALM, "too many streams total");
                 }
                 let fragment = header_block_fragment(&frame).ok_or("http2: bad HEADERS padding")?;
                 if fragment.len() > SERVER_MAX_HEADER_BLOCK_BYTES {
@@ -318,18 +486,73 @@ impl Http2Connection {
                 }
                 let end_stream = frame.header.flags & FLAG_END_STREAM != 0;
                 let end_headers = frame.header.flags & FLAG_END_HEADERS != 0;
-                self.last_stream_id = sid;
+                let trailer_block = self.streams.contains_key(&sid);
+                if trailer_block {
+                    let valid = self
+                        .streams
+                        .get(&sid)
+                        .map(|st| st.headers_done && !st.end_stream && !st.receiving_trailers)
+                        .unwrap_or(false);
+                    if !valid || !end_stream {
+                        return self.goaway(feed, "invalid trailing HEADERS");
+                    }
+                } else {
+
+                    if sid % 2 == 1 && sid <= self.last_stream_id {
+                        feed.session_error = Some(-510);
+                        return self.goaway_code(feed, ERR_STREAM_CLOSED, "stream id reused");
+                    }
+                    if sid % 2 == 0 {
+                        return self.goaway(feed, "invalid client stream id");
+                    }
+                    if self.streams.len() >= SERVER_MAX_CONCURRENT_STREAMS {
+                        return self.goaway_code(feed, ERR_ENHANCE_YOUR_CALM, "too many streams");
+                    }
+                    self.last_stream_id = sid;
+                }
+                let over_memory = !trailer_block
+                    && self
+                        .session_memory_limit
+                        .is_some_and(|limit| self.pending_send_bytes() > limit);
                 let st = self.streams.entry(sid).or_insert_with(|| Stream {
-                    recv_window: SERVER_INITIAL_WINDOW_SIZE as i64,
+                    recv_window: self.local_initial_window as i64,
                     ..Stream::default()
                 });
+                if over_memory {
+                    st.refused_over_memory = true;
+                }
+                if trailer_block {
+                    st.receiving_trailers = true;
+                } else {
+                    st.initial_headers_flags = frame.header.flags;
+                }
                 st.header_block.extend_from_slice(&fragment);
                 if end_stream {
                     st.end_stream = true;
                 }
                 if end_headers {
-                    self.finish_headers(sid)?;
+                    let finished = match self.finish_headers(sid) {
+                        Err(error) if error == HPACK_DECODE_FAILED => {
+                            return self.goaway_code(
+                                feed,
+                                ERR_COMPRESSION_ERROR,
+                                "HPACK decoding error",
+                            );
+                        }
+                        other => other?,
+                    };
+                    if !finished {
+
+                        feed.outbound
+                            .extend_from_slice(&rusty_http2_codec::encode_rst_stream(
+                                sid,
+                                ERR_ENHANCE_YOUR_CALM,
+                            ));
+                        self.active_header_stream = None;
+                        return Ok(());
+                    }
                     self.active_header_stream = None;
+                    self.try_emit_headers(sid, feed);
                 } else {
                     self.active_header_stream = Some(sid);
                 }
@@ -352,8 +575,28 @@ impl Http2Connection {
                 }
                 st.header_block.extend_from_slice(&frame.payload);
                 if frame.header.flags & FLAG_END_HEADERS != 0 {
-                    self.finish_headers(sid)?;
+                    let finished = match self.finish_headers(sid) {
+                        Err(error) if error == HPACK_DECODE_FAILED => {
+                            return self.goaway_code(
+                                feed,
+                                ERR_COMPRESSION_ERROR,
+                                "HPACK decoding error",
+                            );
+                        }
+                        other => other?,
+                    };
+                    if !finished {
+
+                        feed.outbound
+                            .extend_from_slice(&rusty_http2_codec::encode_rst_stream(
+                                sid,
+                                ERR_ENHANCE_YOUR_CALM,
+                            ));
+                        self.active_header_stream = None;
+                        return Ok(());
+                    }
                     self.active_header_stream = None;
+                    self.try_emit_headers(sid, feed);
                     self.try_emit(sid, feed);
                 }
             }
@@ -382,52 +625,105 @@ impl Http2Connection {
                     );
                 }
                 st.recv_window -= frame.header.length as i64;
+                if st.headers_emitted && !body.is_empty() {
+                    feed.data_chunks.push((sid, body.clone()));
+                }
                 st.body.extend_from_slice(&body);
                 if frame.header.flags & FLAG_END_STREAM != 0 {
                     st.end_stream = true;
                 }
+
+                let consumed = frame.header.length;
+                if consumed > 0 {
+                    let stream_credit = if st.end_stream { 0 } else { sid };
+                    self.pending_credit.push((stream_credit, consumed));
+                }
                 self.try_emit(sid, feed);
             }
-            FrameType::Priority | FrameType::PushPromise | FrameType::Unknown(_) => {}
+
+            FrameType::AltSvc
+            | FrameType::Priority
+            | FrameType::PushPromise
+            | FrameType::Unknown(_) => {}
         }
         Ok(())
     }
 
-    fn finish_headers(&mut self, sid: u32) -> Result<(), String> {
+    fn finish_headers(&mut self, sid: u32) -> Result<bool, String> {
         let block = {
             let st = self.streams.get_mut(&sid).ok_or("http2: no stream")?;
             std::mem::take(&mut st.header_block)
         };
 
-        let headers = decode_header_block_limited(
+        let decoded = decode_header_block_sensitive(
             &block,
             &mut self.inbound_hpack,
             DecodeLimits {
                 max_header_list_size: self.inbound_header_list_size,
                 max_dynamic_table_size: self.inbound_header_table_size,
             },
-        )
-        .map_err(|e| match e {
+        );
+
+        if matches!(decoded, Err(DecodeError::HeaderListTooLarge)) {
+            self.streams.remove(&sid);
+            return Ok(false);
+        }
+        let (headers, sensitive) = decoded.map_err(|e| match e {
             DecodeError::HeaderListTooLarge => "http2: HPACK header list too large".to_string(),
             DecodeError::DynamicTableSizeUpdateTooLarge => {
                 "http2: HPACK dynamic table size update too large".to_string()
             }
-            DecodeError::Malformed => "http2: HPACK decode failed".to_string(),
+            DecodeError::Malformed => HPACK_DECODE_FAILED.to_string(),
         })?;
+
+        if self
+            .streams
+            .get(&sid)
+            .is_some_and(|st| st.refused_over_memory)
+        {
+            self.streams.remove(&sid);
+            return Ok(false);
+        }
+
+        if !self
+            .streams
+            .get(&sid)
+            .is_some_and(|st| st.receiving_trailers)
+            && headers.len() > self.max_header_list_pairs
+        {
+            self.streams.remove(&sid);
+            return Ok(false);
+        }
         let st = self.streams.get_mut(&sid).ok_or("http2: no stream")?;
-        st.headers = headers;
-        st.headers_done = true;
+        if st.receiving_trailers {
+            st.trailers = headers;
+            st.trailers_done = true;
+        } else {
+            st.headers = headers;
+            st.sensitive = sensitive;
+            st.headers_done = true;
+        }
         st.continuation_count = 0;
-        Ok(())
+        Ok(true)
     }
 
     fn try_emit(&mut self, sid: u32, feed: &mut Http2Feed) {
         let ready = self
             .streams
             .get(&sid)
-            .map(|s| s.headers_done && s.end_stream && !s.emitted)
+            .map(|s| {
+                s.headers_done
+                    && s.end_stream
+                    && (!s.receiving_trailers || s.trailers_done)
+                    && !s.emitted
+            })
             .unwrap_or(false);
         if !ready {
+            return;
+        }
+        if self.content_length_violated(sid) {
+            let announced = self.streams.get(&sid).is_some_and(|s| s.headers_emitted);
+            self.reset_malformed(sid, feed, announced);
             return;
         }
         let st = self.streams.get_mut(&sid).unwrap();
@@ -436,8 +732,65 @@ impl Http2Connection {
             stream_id: sid,
             headers: st.headers.clone(),
             body: std::mem::take(&mut st.body),
+            trailers: std::mem::take(&mut st.trailers),
         });
         self.streams.remove(&sid);
+    }
+
+    fn content_length_violated(&self, sid: u32) -> bool {
+        let Some(st) = self.streams.get(&sid) else {
+            return false;
+        };
+        if !st.end_stream || !st.headers_done {
+            return false;
+        }
+        let declared = st
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+        declared.is_some_and(|declared| declared != st.body.len())
+    }
+
+    fn reset_malformed(&mut self, sid: u32, feed: &mut Http2Feed, announced: bool) {
+        feed.outbound
+            .extend_from_slice(&rusty_http2_codec::encode_rst_stream(
+                sid,
+                ERR_PROTOCOL_ERROR,
+            ));
+        self.streams.remove(&sid);
+        if announced {
+            feed.reset_streams.push(sid);
+            feed.reset_codes.push(ERR_PROTOCOL_ERROR);
+        }
+    }
+
+    fn try_emit_headers(&mut self, sid: u32, feed: &mut Http2Feed) {
+
+        if self.streams.get(&sid).is_some_and(|s| !s.headers_emitted)
+            && self.content_length_violated(sid)
+        {
+            self.reset_malformed(sid, feed, false);
+            return;
+        }
+        let headers = self.streams.get_mut(&sid).and_then(|stream| {
+            (stream.headers_done && !stream.headers_emitted).then(|| {
+                stream.headers_emitted = true;
+                (
+                    stream.headers.clone(),
+                    stream.initial_headers_flags,
+                    stream.sensitive.clone(),
+                )
+            })
+        });
+        if let Some((headers, flags, sensitive)) = headers {
+            feed.headers.push(Http2Headers {
+                stream_id: sid,
+                headers,
+                flags,
+                sensitive,
+            });
+        }
     }
 
     fn goaway(&mut self, feed: &mut Http2Feed, _why: &str) -> Result<(), String> {
@@ -453,6 +806,18 @@ impl Http2Connection {
         Ok(())
     }
 
+    pub fn has_pending_send(&self) -> bool {
+        self.send.values().any(|state| !state.pending.is_empty())
+    }
+
+    pub fn pending_send_bytes(&self) -> usize {
+        self.send.values().map(|state| state.pending.len()).sum()
+    }
+
+    pub fn set_session_memory_limit(&mut self, bytes: Option<usize>) {
+        self.session_memory_limit = bytes;
+    }
+
     pub fn respond(
         &mut self,
         stream_id: u32,
@@ -463,7 +828,7 @@ impl Http2Connection {
         let mut header_list = Vec::with_capacity(1 + headers.len());
         header_list.push((":status".to_string(), status.to_string()));
         header_list.extend_from_slice(headers);
-        let block = encode_header_block(&header_list);
+        let block = encode_header_block_sensitive(&header_list, self.sensitive_for(stream_id));
         let no_body = body.is_empty();
         let mut out = encode_headers(stream_id, &block, no_body, true);
         self.streams.remove(&stream_id);
@@ -475,8 +840,86 @@ impl Http2Connection {
             SendState {
                 pending: body.to_vec(),
                 window: self.peer_initial_window,
+                terminal: true,
             },
         );
+        self.flush_stream(stream_id, &mut out);
+        out
+    }
+
+    pub fn start_response(
+        &mut self,
+        stream_id: u32,
+        status: u16,
+        headers: &[(String, String)],
+    ) -> Vec<u8> {
+        let mut header_list = Vec::with_capacity(1 + headers.len());
+        header_list.push((":status".to_string(), status.to_string()));
+        header_list.extend_from_slice(headers);
+        let block = encode_header_block_sensitive(&header_list, self.sensitive_for(stream_id));
+        encode_headers(stream_id, &block, false, true)
+    }
+
+    pub fn push_promise(
+        &mut self,
+        parent_stream_id: u32,
+        headers: &[(String, String)],
+    ) -> (u32, Vec<u8>) {
+        let promised_stream_id = self.next_push_stream_id;
+        self.next_push_stream_id = self.next_push_stream_id.saturating_add(2);
+        let block = encode_header_block_sensitive(headers, &[]);
+        let mut payload = Vec::with_capacity(4 + block.len());
+        payload.extend_from_slice(&promised_stream_id.to_be_bytes());
+        payload.extend_from_slice(&block);
+        (
+            promised_stream_id,
+            rusty_http2_codec::encode_frame(
+                FrameType::PushPromise,
+                FLAG_END_HEADERS,
+                parent_stream_id,
+                &payload,
+            ),
+        )
+    }
+
+    pub fn finish_response(&mut self, stream_id: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let state = self.send.entry(stream_id).or_insert(SendState {
+            pending: Vec::new(),
+            window: self.peer_initial_window,
+            terminal: false,
+        });
+        state.pending.extend_from_slice(body);
+        state.terminal = true;
+        self.flush_stream(stream_id, &mut out);
+        out
+    }
+
+    pub fn finish_response_with_trailers(
+        &mut self,
+        stream_id: u32,
+        body: &[u8],
+        trailers: &[(String, String)],
+    ) -> Vec<u8> {
+        let mut out = self.write_response(stream_id, body);
+        let block = encode_header_block_sensitive(trailers, self.sensitive_for(stream_id));
+        out.extend_from_slice(&encode_headers(stream_id, &block, true, true));
+        self.send.remove(&stream_id);
+        out
+    }
+
+    pub fn write_response(&mut self, stream_id: u32, body: &[u8]) -> Vec<u8> {
+        if body.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let state = self.send.entry(stream_id).or_insert(SendState {
+            pending: Vec::new(),
+            window: self.peer_initial_window,
+            terminal: false,
+        });
+        state.pending.extend_from_slice(body);
+        state.terminal = false;
         self.flush_stream(stream_id, &mut out);
         out
     }
@@ -489,7 +932,11 @@ impl Http2Connection {
                 None => return,
             };
             if ss.pending.is_empty() {
+                let terminal = ss.terminal;
                 self.send.remove(&sid);
+                if terminal {
+                    out.extend_from_slice(&encode_data(sid, true, &[]));
+                }
                 return;
             }
             let allowed = self
@@ -501,11 +948,11 @@ impl Http2Connection {
                 return;
             }
             let chunk: Vec<u8> = ss.pending.drain(0..allowed as usize).collect();
-            let end = ss.pending.is_empty();
+            let end = ss.pending.is_empty() && ss.terminal;
             out.extend_from_slice(&encode_data(sid, end, &chunk));
             self.conn_send_window -= allowed;
             ss.window -= allowed;
-            if end {
+            if ss.pending.is_empty() {
                 self.send.remove(&sid);
                 return;
             }
@@ -608,6 +1055,70 @@ mod tests {
     }
 
     #[test]
+    fn emits_headers_before_body_completion() {
+        let mut conn = Http2Connection::new();
+        let mut inbound = CONNECTION_PREFACE.to_vec();
+        inbound.extend_from_slice(&client_headers(
+            1,
+            &[(":method", "POST"), (":path", "/stream")],
+            false,
+        ));
+
+        let headers = conn.feed(&inbound).unwrap();
+        assert_eq!(headers.headers.len(), 1);
+        assert_eq!(headers.headers[0].stream_id, 1);
+        assert_eq!(
+            headers.headers[0].headers,
+            vec![
+                (":method".to_string(), "POST".to_string()),
+                (":path".to_string(), "/stream".to_string()),
+            ]
+        );
+        assert!(headers.requests.is_empty());
+
+        let complete = conn
+            .feed(&encode_frame(
+                FrameType::Data,
+                FLAG_END_STREAM,
+                1,
+                b"payload",
+            ))
+            .unwrap();
+        assert!(complete.headers.is_empty());
+        assert_eq!(complete.requests.len(), 1);
+        assert_eq!(complete.requests[0].body, b"payload");
+    }
+
+    #[test]
+    fn retains_terminal_trailing_headers_in_wire_order() {
+        let mut conn = Http2Connection::new();
+        let mut inbound = CONNECTION_PREFACE.to_vec();
+        inbound.extend_from_slice(&client_headers(
+            1,
+            &[(":method", "POST"), (":path", "/trailers")],
+            false,
+        ));
+        inbound.extend_from_slice(&encode_frame(FrameType::Data, 0, 1, b"payload"));
+        inbound.extend_from_slice(&client_headers(
+            1,
+            &[("x-one", "first"), ("x-one", "second"), ("x-two", "third")],
+            true,
+        ));
+
+        let feed = conn.feed(&inbound).unwrap();
+        assert_eq!(feed.requests.len(), 1);
+        assert_eq!(feed.requests[0].body, b"payload");
+        assert_eq!(
+            feed.requests[0].trailers,
+            vec![
+                ("x-one".to_string(), "first".to_string()),
+                ("x-one".to_string(), "second".to_string()),
+                ("x-two".to_string(), "third".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn extracts_post_with_body_then_responds() {
         let mut conn = Http2Connection::new();
         let mut inbound = CONNECTION_PREFACE.to_vec();
@@ -647,6 +1158,63 @@ mod tests {
         assert_eq!(df.header.frame_type, FrameType::Data);
         assert_eq!(df.header.flags & FLAG_END_STREAM, FLAG_END_STREAM);
         assert_eq!(rusty_http2_codec::data_payload(&df).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn writes_body_before_a_later_empty_terminal_finish() {
+        let mut conn = Http2Connection::new();
+        let headers = conn.start_response(1, 200, &[]);
+        let body = conn.write_response(1, b"hello");
+        let terminal = conn.finish_response(1, &[]);
+
+        let (headers_frame, _) = take_frame(&headers).unwrap();
+        assert_eq!(headers_frame.header.frame_type, FrameType::Headers);
+        assert_eq!(headers_frame.header.flags & FLAG_END_STREAM, 0);
+
+        let (body_frame, _) = take_frame(&body).unwrap();
+        assert_eq!(body_frame.header.frame_type, FrameType::Data);
+        assert_eq!(body_frame.header.flags & FLAG_END_STREAM, 0);
+        assert_eq!(
+            rusty_http2_codec::data_payload(&body_frame).unwrap(),
+            b"hello"
+        );
+
+        let (terminal_frame, _) = take_frame(&terminal).unwrap();
+        assert_eq!(terminal_frame.header.frame_type, FrameType::Data);
+        assert_ne!(terminal_frame.header.flags & FLAG_END_STREAM, 0);
+        assert!(rusty_http2_codec::data_payload(&terminal_frame)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn allocates_even_promised_stream_and_encodes_push_promise() {
+        let mut conn = Http2Connection::new();
+        let (promised, wire) = conn.push_promise(
+            1,
+            &[
+                (":method".to_string(), "GET".to_string()),
+                (":path".to_string(), "/pushed".to_string()),
+            ],
+        );
+        assert_eq!(promised, 2);
+        let (frame, _) = take_frame(&wire).unwrap();
+        assert_eq!(frame.header.frame_type, FrameType::PushPromise);
+        assert_eq!(frame.header.stream_id, 1);
+        assert_eq!(frame.header.flags, FLAG_END_HEADERS);
+        assert_eq!(
+            u32::from_be_bytes(frame.payload[..4].try_into().unwrap()),
+            2
+        );
+        let mut table = DynamicTable::new(4096);
+        assert_eq!(
+            decode_header_block(&frame.payload[4..], &mut table).unwrap(),
+            vec![
+                (":method".to_string(), "GET".to_string()),
+                (":path".to_string(), "/pushed".to_string()),
+            ]
+        );
+        assert_eq!(conn.push_promise(1, &[]).0, 4);
     }
 
     #[test]
@@ -716,6 +1284,35 @@ mod tests {
     }
 
     #[test]
+    fn stream_over_session_memory_is_refused_with_enhance_your_calm() {
+        let mut conn = Http2Connection::new();
+        conn.set_session_memory_limit(Some(10));
+        let mut inbound = CONNECTION_PREFACE.to_vec();
+        inbound.extend_from_slice(&encode_settings_frame(&[]));
+        let get = |sid| {
+            encode_frame(
+                FrameType::Headers,
+                FLAG_END_HEADERS | FLAG_END_STREAM,
+                sid,
+                &[0x82, 0x84, 0x86, 0x41, 0x01, b'a'],
+            )
+        };
+        inbound.extend_from_slice(&get(1));
+        let feed = conn.feed(&inbound).unwrap();
+        assert_eq!(feed.requests.len(), 1);
+
+        let _ = conn.respond(1, 200, &[], &vec![0u8; 200_000]);
+        assert!(conn.pending_send_bytes() > 10);
+        let feed = conn.feed(&get(3)).unwrap();
+        assert!(feed.requests.is_empty());
+        let rst = rusty_http2_codec::encode_rst_stream(3, ERR_ENHANCE_YOUR_CALM);
+        assert!(feed
+            .outbound
+            .windows(rst.len())
+            .any(|w| w == rst.as_slice()));
+    }
+
+    #[test]
     fn hpack_header_list_bomb_is_rejected() {
         let mut conn = Http2Connection::new();
         let mut inbound = CONNECTION_PREFACE.to_vec();
@@ -725,10 +1322,15 @@ mod tests {
             1,
             &indexed_header_block_bomb(),
         ));
-        assert!(conn
-            .feed(&inbound)
-            .unwrap_err()
-            .contains("header list too large"));
+
+        let feed = conn.feed(&inbound).unwrap();
+        assert!(feed.requests.is_empty());
+        assert!(feed.headers.is_empty());
+        let rst = rusty_http2_codec::encode_rst_stream(1, ERR_ENHANCE_YOUR_CALM);
+        assert!(feed
+            .outbound
+            .windows(rst.len())
+            .any(|window| window == rst.as_slice()));
     }
 
     #[test]
@@ -788,6 +1390,22 @@ mod tests {
         }
         let feed = conn.feed(&inbound).unwrap();
         assert_eq!(goaway_code(&feed.outbound), Some(ERR_ENHANCE_YOUR_CALM));
+    }
+
+    #[test]
+    fn reports_peer_reset_stream_to_the_host_projection() {
+        let mut conn = Http2Connection::new();
+        let mut inbound = CONNECTION_PREFACE.to_vec();
+        inbound.extend_from_slice(&client_headers(
+            1,
+            &[(":method", "GET"), (":path", "/stream")],
+            false,
+        ));
+        assert_eq!(conn.feed(&inbound).unwrap().headers.len(), 1);
+
+        let reset = rusty_http2_codec::encode_rst_stream(1, rusty_http2_codec::ERR_CANCEL);
+        let feed = conn.feed(&reset).unwrap();
+        assert_eq!(feed.reset_streams, vec![1]);
     }
 
     #[test]
@@ -853,6 +1471,26 @@ mod tests {
         }]));
         let feed = conn.feed(&inbound).unwrap();
         assert_eq!(goaway_code(&feed.outbound), Some(ERR_FLOW_CONTROL_ERROR));
+    }
+
+    #[test]
+    fn peer_enable_push_is_retained_and_exposed_in_feed() {
+        let mut conn = Http2Connection::new();
+        assert!(conn.peer_push_enabled());
+        let mut inbound = CONNECTION_PREFACE.to_vec();
+        inbound.extend_from_slice(&encode_settings_frame(&[Setting {
+            id: SETTINGS_ENABLE_PUSH,
+            value: 0,
+        }]));
+        let feed = conn.feed(&inbound).unwrap();
+        assert!(!conn.peer_push_enabled());
+        assert_eq!(
+            feed.remote_settings,
+            vec![Setting {
+                id: SETTINGS_ENABLE_PUSH,
+                value: 0,
+            }]
+        );
     }
 
     #[test]

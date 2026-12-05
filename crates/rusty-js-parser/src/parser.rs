@@ -3,10 +3,12 @@ use crate::lexer::{LexError, Lexer, LexerGoal};
 use crate::token::{Punct, TemplatePart, Token, TokenKind};
 use rusty_js_ast::{
     BindingIdentifier, DefaultExportBody, ExportDeclaration, ExportEntry, ExportImportName,
-    ExportSpecifier, Expr, ImportAttribute, ImportDeclaration, ImportEntry, ImportName,
-    ImportSpecifier, Module, ModuleExportName, ModuleItem, ModuleSpecifier, Span, Stmt,
+    ExportSpecifier, Expr, IdentifierAtom, ImportAttribute, ImportDeclaration, ImportEntry,
+    ImportName, ImportSpecifier, Module, ModuleExportName, ModuleItem, ModuleSpecifier, Span, Stmt,
     VariableKind,
 };
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct ParseError {
@@ -4955,6 +4957,8 @@ pub struct Parser<'src> {
 
     lookahead: Token,
 
+    identifier_atoms: HashMap<String, Arc<str>>,
+
     pub(crate) function_body_depth: u32,
 
     pub(crate) tagged_template_call_ends: std::collections::HashSet<usize>,
@@ -4986,6 +4990,9 @@ pub struct Parser<'src> {
     pub(crate) saw_using_declaration: bool,
 
     pub(crate) parse_depth: usize,
+
+    progress_step_bytes: usize,
+    progress_next_offset: usize,
 }
 
 impl<'src> Parser<'src> {
@@ -5006,6 +5013,12 @@ impl<'src> Parser<'src> {
         parse_goal: ParseGoal,
     ) -> Result<Self, ParseError> {
 
+        if crate::parse_deadline_exceeded() {
+            return Err(ParseError {
+                span: Span::new(0, 0),
+                message: crate::PARSE_DEADLINE_EXCEEDED.into(),
+            });
+        }
         let force_strict = force_strict || matches!(parse_goal, ParseGoal::Module);
         let mut lx = Lexer::new(src);
         if force_strict {
@@ -5014,6 +5027,12 @@ impl<'src> Parser<'src> {
 
         lx.set_script_goal(matches!(parse_goal, ParseGoal::Script));
         let lookahead = lx.next_token(LexerGoal::RegExp).map_err(lex_to_parse)?;
+        if crate::parse_deadline_exceeded() {
+            return Err(ParseError {
+                span: lookahead.span,
+                message: crate::PARSE_DEADLINE_EXCEEDED.into(),
+            });
+        }
 
         let initial_await_is_operator =
             matches!(parse_goal, ParseGoal::Module | ParseGoal::Untagged);
@@ -5023,10 +5042,12 @@ impl<'src> Parser<'src> {
             false,
             initial_await_is_operator,
         );
+        let progress_step_bytes = parser_progress_step_bytes();
         Ok(Self {
             src,
             lx,
             lookahead,
+            identifier_atoms: HashMap::new(),
             function_body_depth: 0,
             tagged_template_call_ends: std::collections::HashSet::new(),
             strict_mode: force_strict,
@@ -5043,7 +5064,18 @@ impl<'src> Parser<'src> {
             parse_goal,
             saw_using_declaration: false,
             parse_depth: 0,
+            progress_step_bytes,
+            progress_next_offset: progress_step_bytes,
         })
+    }
+
+    pub(crate) fn intern_identifier(&mut self, name: String) -> IdentifierAtom {
+        if let Some(atom) = self.identifier_atoms.get(name.as_str()) {
+            return IdentifierAtom::from_shared(Arc::clone(atom));
+        }
+        let atom: Arc<str> = Arc::from(name.as_str());
+        self.identifier_atoms.insert(name, Arc::clone(&atom));
+        IdentifierAtom::from_shared(atom)
     }
 
     pub(crate) fn is_module_goal(&self) -> bool {
@@ -5061,7 +5093,7 @@ impl<'src> Parser<'src> {
     pub fn parse_module(&mut self) -> Result<Module, ParseError> {
         let _profile_root = parse_profile::RootGuard::new(self.src.len());
         let _profile = parse_profile::Guard::new(parse_profile::Kind::Module);
-        let module_start = self.lookahead.span.start;
+        let module_start = self.lookahead.span.start();
         let mut body: Vec<ModuleItem> = Vec::new();
         let mut import_entries: Vec<ImportEntry> = Vec::new();
         let mut local_export_entries: Vec<ExportEntry> = Vec::new();
@@ -5121,7 +5153,7 @@ impl<'src> Parser<'src> {
             }
             if reject_module_syntax
                 && self.is_ident("using")
-                && self.using_starts_declaration(self.lookahead_span().end)
+                && self.using_starts_declaration(self.lookahead_span().end())
             {
                 return Err(self
                     .err_here("`using` declarations are not allowed at Script top level".into()));
@@ -5154,7 +5186,7 @@ impl<'src> Parser<'src> {
             }
             crate::private_names_valid::validate_all_private_names(
                 &Module {
-                    span: Span::new(module_start, self.lookahead.span.start),
+                    span: Span::new(module_start, self.lookahead.span.start()),
                     body: body.clone(),
                     import_entries: import_entries.clone(),
                     local_export_entries: local_export_entries.clone(),
@@ -5180,7 +5212,7 @@ impl<'src> Parser<'src> {
                 if let Some(name) = entry.export_name.as_deref() {
                     if !seen.insert(name) {
                         return Err(ParseError {
-                            span: Span::new(module_start, self.lookahead.span.start),
+                            span: Span::new(module_start, self.lookahead.span.start()),
                             message: format!("Duplicate export name '{}'", name),
                         });
                     }
@@ -5233,8 +5265,9 @@ impl<'src> Parser<'src> {
             body
         };
 
+        self.lx.emit_spelling_profile();
         Ok(Module {
-            span: Span::new(module_start, self.lookahead.span.start),
+            span: Span::new(module_start, self.lookahead.span.start()),
             body,
             import_entries,
             local_export_entries,
@@ -5462,7 +5495,7 @@ impl<'src> Parser<'src> {
                     members,
                     ..
                 } => {
-                    let super_hit = super_class.as_ref().and_then(expr_new_target_span);
+                    let super_hit = super_class.as_deref().and_then(expr_new_target_span);
                     super_hit.or_else(|| {
                         members.iter().find_map(|member| match member {
                             rusty_js_ast::ClassMember::Field { name, init, .. } => {
@@ -5500,7 +5533,7 @@ impl<'src> Parser<'src> {
                     ..
                 } => init
                     .as_ref()
-                    .and_then(|init| match init {
+                    .and_then(|init| match init.as_ref() {
                         rusty_js_ast::ForInit::Expression(e) => expr_new_target_span(e),
                         rusty_js_ast::ForInit::Variable(vs) => vs
                             .declarators
@@ -5508,8 +5541,8 @@ impl<'src> Parser<'src> {
                             .filter_map(|d| d.init.as_ref())
                             .find_map(expr_new_target_span),
                     })
-                    .or_else(|| test.as_ref().and_then(expr_new_target_span))
-                    .or_else(|| update.as_ref().and_then(expr_new_target_span))
+                    .or_else(|| test.as_deref().and_then(expr_new_target_span))
+                    .or_else(|| update.as_deref().and_then(expr_new_target_span))
                     .or_else(|| stmt_new_target_span(body)),
                 Stmt::ForIn { right, body, .. } | Stmt::ForOf { right, body, .. } => {
                     expr_new_target_span(right).or_else(|| stmt_new_target_span(body))
@@ -5739,7 +5772,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_import_declaration(&mut self) -> Result<ImportDeclaration, ParseError> {
-        let start = self.lookahead.span.start;
+        let start = self.lookahead.span.start();
         self.expect_keyword("import")?;
 
         let mut source_phase = false;
@@ -5823,7 +5856,7 @@ impl<'src> Parser<'src> {
         self.expect_punct(Punct::LBrace)?;
         let mut out = Vec::new();
         while !self.is_punct(Punct::RBrace) {
-            let start = self.lookahead.span.start;
+            let start = self.lookahead.span.start();
             let imported = self.parse_module_export_name()?;
             let local: BindingIdentifier = if self.is_ident("as") {
                 self.reject_escaped_contextual_keyword("as")?;
@@ -5859,18 +5892,18 @@ impl<'src> Parser<'src> {
 
     pub(crate) fn is_dynamic_import_call_after_import(&mut self) -> bool {
 
-        let p = Self::skip_ws_and_comments_allow_lt(self.src.as_bytes(), self.lookahead.span.end);
+        let p = Self::skip_ws_and_comments_allow_lt(self.src.as_bytes(), self.lookahead.span.end());
         matches!(self.src.as_bytes().get(p), Some(b'(') | Some(b'.'))
     }
 
     pub(crate) fn next_non_ws_after_current_is_dot(&self) -> bool {
-        let p = Self::skip_ws_and_comments_allow_lt(self.src.as_bytes(), self.lookahead.span.end);
+        let p = Self::skip_ws_and_comments_allow_lt(self.src.as_bytes(), self.lookahead.span.end());
         matches!(self.src.as_bytes().get(p), Some(b'.'))
     }
 
     pub(crate) fn next_after_current_is_dot_meta(&self) -> bool {
         let bytes = self.src.as_bytes();
-        let mut p = Self::skip_ws_and_comments_allow_lt(bytes, self.lookahead.span.end);
+        let mut p = Self::skip_ws_and_comments_allow_lt(bytes, self.lookahead.span.end());
         if bytes.get(p) != Some(&b'.') {
             return false;
         }
@@ -5896,7 +5929,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_export_declaration(&mut self) -> Result<ExportDeclaration, ParseError> {
-        let start = self.lookahead.span.start;
+        let start = self.lookahead.span.start();
         self.expect_keyword("export")?;
 
         if self.is_ident("default") {
@@ -5977,7 +6010,7 @@ impl<'src> Parser<'src> {
         }
 
         if matches!(self.lookahead.kind, TokenKind::String(_)) {
-            let spec_start = self.lookahead.span.start;
+            let spec_start = self.lookahead.span.start();
             let local = self.parse_module_export_name()?;
             self.reject_escaped_contextual_keyword("as")?;
             self.expect_ident("as")?;
@@ -5999,11 +6032,11 @@ impl<'src> Parser<'src> {
             });
         }
 
-        let decl_start = self.lookahead.span.start;
+        let decl_start = self.lookahead.span.start();
         let (decl_span, names, decl_stmt) = self.parse_declaration_for_export()?;
         Ok(ExportDeclaration::Declaration {
-            span: Span::new(start, decl_span.end),
-            decl_span: Span::new(decl_start, decl_span.end),
+            span: Span::new(start, decl_span.end()),
+            decl_span: Span::new(decl_start, decl_span.end()),
             names,
             decl_stmt,
         })
@@ -6013,7 +6046,7 @@ impl<'src> Parser<'src> {
         self.expect_punct(Punct::LBrace)?;
         let mut out = Vec::new();
         while !self.is_punct(Punct::RBrace) {
-            let start = self.lookahead.span.start;
+            let start = self.lookahead.span.start();
             let local = self.parse_module_export_name()?;
             let exported: ModuleExportName = if self.is_ident("as") {
                 self.reject_escaped_contextual_keyword("as")?;
@@ -6044,7 +6077,7 @@ impl<'src> Parser<'src> {
         }
         if self.is_ident("async") {
 
-            let mut p = self.lookahead.span.end;
+            let mut p = self.lookahead.span.end();
             while p < self.src.len() && self.src.as_bytes()[p].is_ascii_whitespace() {
                 p += 1;
             }
@@ -6163,7 +6196,7 @@ impl<'src> Parser<'src> {
     }
 
     fn string_literal_span_is_well_formed_unicode(&self, span: Span) -> bool {
-        let raw = self.src.get(span.start..span.end).unwrap_or("");
+        let raw = self.src.get(span.start()..span.end()).unwrap_or("");
         let bytes = raw.as_bytes();
         if bytes.len() < 2 {
             return true;
@@ -6336,7 +6369,7 @@ impl<'src> Parser<'src> {
 
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         while !self.is_punct(Punct::RBrace) {
-            let start = self.lookahead.span.start;
+            let start = self.lookahead.span.start();
             let key = self.parse_module_export_name()?;
 
             let key_str = match &key {
@@ -6371,7 +6404,7 @@ impl<'src> Parser<'src> {
     }
 
     fn skip_statement_or_decl(&mut self) -> Result<Span, ParseError> {
-        let start = self.lookahead.span.start;
+        let start = self.lookahead.span.start();
         let mut depth_brace = 0i32;
         let mut depth_paren = 0i32;
         let mut depth_bracket = 0i32;
@@ -6393,7 +6426,7 @@ impl<'src> Parser<'src> {
                 TokenKind::Punct(Punct::RBracket) => depth_bracket -= 1,
                 TokenKind::Punct(Punct::Semicolon) => {
                     if depth_brace == 0 && depth_paren == 0 && depth_bracket == 0 {
-                        let end = self.lookahead.span.end;
+                        let end = self.lookahead.span.end();
                         self.bump_regexp()?;
                         return Ok(Span::new(start, end));
                     }
@@ -6417,7 +6450,7 @@ impl<'src> Parser<'src> {
     fn parse_declaration_for_export(
         &mut self,
     ) -> Result<(Span, Vec<BindingIdentifier>, Option<Box<Stmt>>), ParseError> {
-        let start = self.lookahead.span.start;
+        let start = self.lookahead.span.start();
         let mut names: Vec<BindingIdentifier> = Vec::new();
         let is_func = self.is_ident("function") || self.is_ident("async");
         let is_class = self.is_ident("class");
@@ -6427,7 +6460,7 @@ impl<'src> Parser<'src> {
         let stmt_opt: Option<Box<Stmt>> = if is_func {
             let is_async_kw = self.is_ident("async");
             let async_start = if is_async_kw {
-                Some(self.lookahead.span.start)
+                Some(self.lookahead.span.start())
             } else {
                 None
             };
@@ -6684,13 +6717,26 @@ impl<'src> Parser<'src> {
 
     fn bump_regexp(&mut self) -> Result<Token, ParseError> {
 
+        if crate::parse_deadline_exceeded() {
+            return Err(ParseError {
+                span: self.lookahead.span,
+                message: crate::PARSE_DEADLINE_EXCEEDED.into(),
+            });
+        }
         let next = {
             let _profile = parse_profile::Guard::new(parse_profile::Kind::BumpFetch);
             self.lx
                 .next_token(self.current_lex_goal)
                 .map_err(lex_to_parse)?
         };
+        if crate::parse_deadline_exceeded() {
+            return Err(ParseError {
+                span: next.span,
+                message: crate::PARSE_DEADLINE_EXCEEDED.into(),
+            });
+        }
         let cur = std::mem::replace(&mut self.lookahead, next);
+        self.report_parser_progress(&cur);
         {
             let _profile = parse_profile::Guard::new(parse_profile::Kind::BumpGoal);
             self.lookahead_after_dot = matches!(
@@ -6702,13 +6748,38 @@ impl<'src> Parser<'src> {
         Ok(cur)
     }
 
+    fn report_parser_progress(&mut self, token: &Token) {
+        if self.progress_step_bytes == 0 || token.span.end() < self.progress_next_offset {
+            return;
+        }
+        eprintln!(
+            "[parser-progress] offset={} next={} bytes={} token={} parse_depth={} function_body_depth={} strict={} goal={:?}",
+            token.span.end(),
+            self.progress_next_offset,
+            self.src.len(),
+            parser_progress_token_family(&token.kind),
+            self.parse_depth,
+            self.function_body_depth,
+            self.strict_mode,
+            self.parse_goal
+        );
+        while self.progress_next_offset <= token.span.end() {
+            self.progress_next_offset = self
+                .progress_next_offset
+                .saturating_add(self.progress_step_bytes);
+            if self.progress_next_offset == usize::MAX {
+                break;
+            }
+        }
+    }
+
     fn at_eof(&self) -> bool {
         matches!(self.lookahead.kind, TokenKind::Eof)
     }
 
     pub(crate) fn last_span_end(&self) -> usize {
 
-        self.lookahead.span.start
+        self.lookahead.span.start()
     }
 
     pub(crate) fn is_punct(&self, p: Punct) -> bool {
@@ -6734,7 +6805,7 @@ impl<'src> Parser<'src> {
 
     pub(crate) fn next_token_text_is(&self, name: &str) -> bool {
         let bytes = self.src.as_bytes();
-        let mut i = self.lookahead.span.end;
+        let mut i = self.lookahead.span.end();
         while i < bytes.len()
             && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n' || bytes[i] == b'\r')
         {
@@ -6754,7 +6825,7 @@ impl<'src> Parser<'src> {
 
     fn next_token_text_sequence_is(&self, first: &str, second: &str) -> bool {
         let bytes = self.src.as_bytes();
-        let mut i = self.lookahead.span.end;
+        let mut i = self.lookahead.span.end();
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -6835,7 +6906,7 @@ impl<'src> Parser<'src> {
         }
 
         let bytes = self.src.as_bytes();
-        let mut i = self.lookahead.span.start;
+        let mut i = self.lookahead.span.start();
         if i >= bytes.len() {
             return false;
         }
@@ -6883,7 +6954,7 @@ impl<'src> Parser<'src> {
             return false;
         }
         let sp = self.lookahead.span;
-        let raw = &self.source()[sp.start..sp.end];
+        let raw = &self.source()[sp.start()..sp.end()];
         raw == name
     }
 
@@ -6979,7 +7050,7 @@ impl<'src> Parser<'src> {
     }
 
     pub(crate) fn ident_source_has_escape(&self, span: Span) -> bool {
-        self.src.as_bytes()[span.start..span.end]
+        self.src.as_bytes()[span.start()..span.end()]
             .iter()
             .any(|&b| b == b'\\')
     }
@@ -7011,7 +7082,7 @@ impl<'src> Parser<'src> {
     }
 
     pub(crate) fn enter_template_tail(&mut self) -> Result<(), ParseError> {
-        let pos = self.lookahead.span.start;
+        let pos = self.lookahead.span.start();
         self.lx.set_pos(pos);
         self.lookahead = self
             .lx
@@ -7071,7 +7142,7 @@ impl<'src> Parser<'src> {
                 break;
             }
 
-            let prop_start = self.lookahead_span().start;
+            let prop_start = self.lookahead_span().start();
             let (key, shorthand_ident): (PropertyKey, Option<BindingIdentifier>) =
                 match self.current_kind().clone() {
                     TokenKind::Ident(name) => {
@@ -7114,7 +7185,7 @@ impl<'src> Parser<'src> {
             let (value, shorthand) =
                 if matches!(self.current_kind(), TokenKind::Punct(Punct::Colon)) {
                     self.bump()?;
-                    let elem_start = self.lookahead_span().start;
+                    let elem_start = self.lookahead_span().start();
                     let target = self.parse_binding_target()?;
                     let default = if matches!(self.current_kind(), TokenKind::Punct(Punct::Assign))
                     {
@@ -7149,7 +7220,7 @@ impl<'src> Parser<'src> {
                         ),
                         ));
                     }
-                    let elem_start = id.span.start;
+                    let elem_start = id.span.start();
                     let target = BindingPattern::Identifier(id);
                     let default = if matches!(self.current_kind(), TokenKind::Punct(Punct::Assign))
                     {
@@ -7214,7 +7285,7 @@ impl<'src> Parser<'src> {
                 rest = Some(Box::new(target));
                 break;
             }
-            let elem_start = self.lookahead_span().start;
+            let elem_start = self.lookahead_span().start();
             let target = self.parse_binding_target()?;
             let default = if matches!(self.current_kind(), TokenKind::Punct(Punct::Assign)) {
                 self.bump()?;
@@ -7299,14 +7370,14 @@ impl<'src> Parser<'src> {
                 }))
             }
             TokenKind::Punct(Punct::LBrace) => {
-                let open_start = self.lookahead_span().start;
+                let open_start = self.lookahead_span().start();
                 self.bump()?;
                 Ok(BindingPattern::Object(
                     self.parse_object_binding_pattern_body(open_start)?,
                 ))
             }
             TokenKind::Punct(Punct::LBracket) => {
-                let open_start = self.lookahead_span().start;
+                let open_start = self.lookahead_span().start();
                 self.bump()?;
                 Ok(BindingPattern::Array(
                     self.parse_array_binding_pattern_body(open_start)?,
@@ -7494,5 +7565,27 @@ fn lex_to_parse(e: LexError) -> ParseError {
     ParseError {
         span: e.span,
         message: format!("lex error: {} ({:?})", e.message, e.kind),
+    }
+}
+
+fn parser_progress_step_bytes() -> usize {
+    std::env::var("CRUFT_PARSER_PROGRESS_STEP_BYTES")
+        .ok()
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn parser_progress_token_family(kind: &TokenKind) -> &'static str {
+    match kind {
+        TokenKind::Ident(_) => "ident",
+        TokenKind::PrivateIdent(_) => "private-ident",
+        TokenKind::Number(_, _) => "number",
+        TokenKind::BigInt(_, _) => "bigint",
+        TokenKind::String(_) | TokenKind::WtfString(_) => "string",
+        TokenKind::Template { .. } => "template",
+        TokenKind::Regex { .. } => "regex",
+        TokenKind::Punct(_) => "punct",
+        TokenKind::Hashbang(_) => "hashbang",
+        TokenKind::Eof => "eof",
     }
 }

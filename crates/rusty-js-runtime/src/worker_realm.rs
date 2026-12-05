@@ -6,6 +6,8 @@ use std::sync::mpsc;
 use rusty_js_gc::{Scheduler, WorkerPool};
 
 use crate::interp::Runtime;
+#[cfg(test)]
+use crate::value::ObjectRef;
 use crate::value::{InternalKind, PromiseStatus, Value};
 
 #[derive(Debug)]
@@ -19,6 +21,45 @@ pub struct HostCallRequest {
 pub type HostCallSender = mpsc::Sender<HostCallRequest>;
 pub type HostCallHandler = Rc<dyn Fn(&mut Runtime, &SendIr) -> Result<SendIr, String>>;
 pub const DEFAULT_HOST_CALL_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRequestError {
+    pub name: String,
+    pub message: String,
+}
+
+impl WorkerRequestError {
+    fn type_error(message: impl Into<String>) -> Self {
+        Self {
+            name: "TypeError".into(),
+            message: message.into(),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, needle: &str) -> bool {
+        self.message.contains(needle)
+    }
+}
+
+impl From<String> for WorkerRequestError {
+    fn from(message: String) -> Self {
+        Self::type_error(message)
+    }
+}
+
+impl std::fmt::Display for WorkerRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.name, self.message)
+    }
+}
+
+#[cfg(test)]
+fn sender_global_object(sender: &Runtime) -> ObjectRef {
+    sender
+        .global_object
+        .expect("sender Runtime global_object eager-allocated in Runtime::new")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCallAuditRecord {
@@ -39,8 +80,13 @@ fn send_ir_approx_bytes(ir: &SendIr) -> usize {
         SendIr::Str(crate::send_ir::SendStr::Owned(s)) => s.len(),
         SendIr::Str(crate::send_ir::SendStr::Shared(_)) => 16,
         SendIr::ArrayBuffer(bytes) => bytes.len(),
+        SendIr::Blob { bytes, type_ } => bytes.len() + type_.len() + 8,
         SendIr::TypedArray { bytes, .. } => bytes.len(),
+        SendIr::SharedTypedArray { shared, .. } => {
+            shared.lock().map(|bytes| bytes.len()).unwrap_or(0)
+        }
         SendIr::SharedArrayBuffer { byte_length, .. } => *byte_length,
+        SendIr::SharedArray { .. } => 16,
         SendIr::Composite { props, .. } => props
             .iter()
             .map(|(k, v)| k.len() + send_ir_approx_bytes(v))
@@ -68,6 +114,21 @@ fn send_ir_approx_bytes(ir: &SendIr) -> usize {
                 + message.len()
                 + stack.len()
                 + cause.as_ref().map(|c| send_ir_approx_bytes(c)).unwrap_or(0)
+        }
+        SendIr::KeyObject { key_type, material } => key_type.len() + material.len(),
+        SendIr::X509Certificate { der } => der.len(),
+        SendIr::CryptoKey {
+            type_,
+            extractable,
+            algorithm,
+            usages,
+            material,
+        } => {
+            send_ir_approx_bytes(type_)
+                + send_ir_approx_bytes(extractable)
+                + send_ir_approx_bytes(algorithm)
+                + send_ir_approx_bytes(usages)
+                + send_ir_approx_bytes(material)
         }
         SendIr::Ref(_) => 4,
         SendIr::Callable { name, .. } => name.len() + 24,
@@ -115,10 +176,40 @@ pub struct ModuleLoaderConfig {
     pub base_url: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct NativeModuleGraphRequest {
+    pub entry_url: String,
+    pub sources: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeModuleGraphTerminal {
+    Completed,
+    Refused,
+    Failed,
+}
+
 const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<ModuleLoaderConfig>();
+    assert_send::<NativeModuleGraphRequest>();
 };
+
+pub fn evaluate_native_module_graph_request(
+    request: NativeModuleGraphRequest,
+) -> Result<(), String> {
+    with_worker_runtime(|rt| {
+        rt.set_in_memory_module_store(&request.entry_url, request.sources)
+            .map_err(|e| format!("native module graph admission: {e:?}"))?;
+        let result = rt
+            .evaluate_in_memory_module_store()
+            .map(|_| ())
+            .map_err(|e| format!("native module graph evaluation: {e:?}"));
+        rt.clear_in_memory_module_store();
+        result
+    })
+    .unwrap_or_else(|| Err("native module graph: no worker Runtime".to_string()))
+}
 
 const _: fn() = || {
     fn assert_send<T: Send>() {}
@@ -437,6 +528,7 @@ fn allocate_lightweight_worker_compartment_realm(rt: &mut Runtime) -> usize {
         async_iterator_prototype: rt.async_iterator_prototype,
         async_generator_prototype: rt.async_generator_prototype,
         async_generator_function_prototype: rt.async_generator_function_prototype,
+        membrane_roots: Vec::new(),
         ambient_denied: true,
         independent_gc_allowed: true,
         capability_mode: crate::caps::CapMode::Compat,
@@ -490,8 +582,20 @@ pub fn build_compartment_on_worker(compartment_id: u64, desc: &CompartmentDescri
         rt.current_realm = prior_realm_for_global;
         rt.realms[realm_idx].global = Some(gt);
 
+        let mut intrinsic_clone_memo = std::collections::HashMap::new();
         for name in Runtime::intrinsic_name_allowlist() {
-            let v = rt.global_get(name);
+            let v = if *name == "globalThis" {
+                Value::Object(gt)
+            } else if *name == "Function" {
+                match rt.global_get(name) {
+                    Value::Object(id) if rt.heap.owner(id) != Some(realm_idx) => Value::Object(
+                        rt.clone_intrinsic_proto_memoized(id, realm_idx, &mut intrinsic_clone_memo),
+                    ),
+                    other => other,
+                }
+            } else {
+                rt.global_get(name)
+            };
             if !matches!(v, Value::Undefined) {
                 rt.obj_mut(gt).dict_mut().insert(
                     crate::value::PropertyKey::String((*name).to_string()),
@@ -504,6 +608,11 @@ pub fn build_compartment_on_worker(compartment_id: u64, desc: &CompartmentDescri
                         setter: None,
                     },
                 );
+            }
+        }
+        if let Value::Object(function_ctor) = rt.object_get(gt, "Function") {
+            if let Value::Object(function_proto) = rt.object_get(function_ctor, "prototype") {
+                rt.realms[realm_idx].function_prototype = Some(function_proto);
             }
         }
 
@@ -779,18 +888,18 @@ pub fn cross_thread_request(
     pool: &WorkerPool,
     target_compartment_id: u64,
     payload: SendIr,
-) -> std::sync::mpsc::Receiver<Result<SendIr, String>> {
+) -> std::sync::mpsc::Receiver<Result<SendIr, WorkerRequestError>> {
     if !worker_message_payload_allowed(&payload) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = tx.send(Err(
-            "request payload: callable proxy is not a generic message payload".to_string(),
-        ));
+        let _ = tx.send(Err(WorkerRequestError::type_error(
+            "request payload: callable proxy is not a generic message payload",
+        )));
         return rx;
     }
     let worker = scheduler.assign(target_compartment_id);
     let (tx, rx) = std::sync::mpsc::channel();
     pool.submit(worker, move || {
-        let result: Result<SendIr, String> =
+        let result: Result<SendIr, WorkerRequestError> =
             request_from_compartment(target_compartment_id, &payload);
         let _ = tx.send(result);
     })
@@ -798,7 +907,106 @@ pub fn cross_thread_request(
     rx
 }
 
-fn request_from_compartment(compartment_id: u64, payload: &SendIr) -> Result<SendIr, String> {
+pub fn cross_thread_native_module_graph_request(
+    scheduler: &mut Scheduler,
+    pool: &WorkerPool,
+    target_compartment_id: u64,
+    request: NativeModuleGraphRequest,
+) -> std::sync::mpsc::Receiver<NativeModuleGraphTerminal> {
+    let worker = scheduler.assign(target_compartment_id);
+    let (tx, rx) = std::sync::mpsc::channel();
+    pool.submit(worker, move || {
+        let terminal =
+            match native_module_graph_request_from_compartment(target_compartment_id, request) {
+                Ok(()) => NativeModuleGraphTerminal::Completed,
+                Err(message)
+                    if message.starts_with("native module graph admission")
+                        || message.starts_with("native module graph: target compartment")
+                        || message.starts_with("native module graph: no worker Runtime") =>
+                {
+                    NativeModuleGraphTerminal::Refused
+                }
+                Err(_) => NativeModuleGraphTerminal::Failed,
+            };
+        let _ = tx.send(terminal);
+    })
+    .expect("native module graph job submitted");
+    rx
+}
+
+pub fn run_native_module_graph_in_fresh_compartment(
+    request: NativeModuleGraphRequest,
+) -> NativeModuleGraphTerminal {
+    const FRESH_KERNEL_COMPARTMENT_ID: u64 = 1;
+    let mut scheduler = Scheduler::new(1);
+    let pool = WorkerPool::new(1);
+    let descriptor = CompartmentDescriptor {
+        initial_globals: Vec::new(),
+        boundary_policy: None,
+        onmessage_source: None,
+        timeout_ms: None,
+        module_loader_config: None,
+        host_call_tx: None,
+    };
+    if dispatch_create_compartment(
+        &mut scheduler,
+        &pool,
+        FRESH_KERNEL_COMPARTMENT_ID,
+        descriptor,
+    )
+    .recv()
+    .is_err()
+    {
+        return NativeModuleGraphTerminal::Refused;
+    }
+    cross_thread_native_module_graph_request(
+        &mut scheduler,
+        &pool,
+        FRESH_KERNEL_COMPARTMENT_ID,
+        request,
+    )
+    .recv()
+    .unwrap_or(NativeModuleGraphTerminal::Failed)
+}
+
+fn native_module_graph_request_from_compartment(
+    compartment_id: u64,
+    request: NativeModuleGraphRequest,
+) -> Result<(), String> {
+    let (realm_idx, gt) = WORKER_COMPARTMENTS
+        .with(|m| {
+            m.borrow()
+                .get(&compartment_id)
+                .map(|e| (e.realm_idx, e.global_this))
+        })
+        .ok_or_else(|| "native module graph: target compartment not found".to_string())?;
+    with_worker_runtime(|rt| {
+        let prior_realm = rt.current_realm;
+        let intrinsics_snapshot = rt.swap_realm_intrinsics_only(realm_idx);
+        let prior_gt = rt.global_object;
+        rt.current_realm = realm_idx;
+        rt.global_object = Some(gt);
+
+        let result = match rt.set_in_memory_module_store(&request.entry_url, request.sources) {
+            Ok(()) => rt
+                .evaluate_in_memory_module_store()
+                .map(|_| ())
+                .map_err(|e| format!("native module graph evaluation: {e:?}")),
+            Err(e) => Err(format!("native module graph admission: {e:?}")),
+        };
+        rt.clear_in_memory_module_store();
+        rt.global_object = prior_gt;
+        rt.restore_realm_intrinsics_only(intrinsics_snapshot);
+        rt.current_realm = prior_realm;
+        result
+    })
+    .unwrap_or_else(|| Err("native module graph: no worker Runtime".to_string()))
+}
+
+fn request_from_compartment(
+    compartment_id: u64,
+    payload: &SendIr,
+) -> Result<SendIr, WorkerRequestError> {
     let (realm_idx, gt, handler, timeout_ms) = WORKER_COMPARTMENTS
         .with(|m| {
             m.borrow().get(&compartment_id).map(|e| {
@@ -836,24 +1044,43 @@ fn request_from_compartment(compartment_id: u64, payload: &SendIr) -> Result<Sen
             Some(t) if t.is_finite() && t > 0.0 => rt
                 .run_with_compartment_timeout(compartment_id, t, call_handler)
                 .map_err(|e| match e {
-                    crate::RuntimeError::Interrupted => {
-                        format!("request handler: Compartment worker exceeded its {t} ms timeout")
+                    crate::RuntimeError::Interrupted => WorkerRequestError::type_error(format!(
+                        "request handler: Compartment worker exceeded its {t} ms timeout"
+                    )),
+                    crate::RuntimeError::Thrown(value) => {
+                        let (name, message) =
+                            crate::intrinsics::project_thrown_error_for_boundary(rt, &value);
+                        WorkerRequestError { name, message }
                     }
-                    other => format!("request handler: {:?}", other),
+                    other => {
+                        WorkerRequestError::type_error(format!("request handler: {:?}", other))
+                    }
                 }),
-            _ => call_handler(rt).map_err(|e| format!("request handler: {:?}", e)),
+            _ => call_handler(rt).map_err(|e| match e {
+                crate::RuntimeError::Thrown(value) => {
+                    let (name, message) =
+                        crate::intrinsics::project_thrown_error_for_boundary(rt, &value);
+                    WorkerRequestError { name, message }
+                }
+                other => WorkerRequestError::type_error(format!("request handler: {:?}", other)),
+            }),
         };
         rt.global_object = prior_gt;
         rt.restore_realm_intrinsics_only(intrinsics_snapshot);
         rt.current_realm = prior_realm;
-        let ret = await_worker_request_value(rt, ret?)?;
+        let ret = match ret {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let ret = await_worker_request_value(rt, ret).map_err(WorkerRequestError::from)?;
         WORKER_CALLABLES.with(|m| {
             let mut map = m.borrow_mut();
             let reg = map
                 .entry(compartment_id)
                 .or_insert_with(|| crate::send_ir::CallableRegistry::new(compartment_id));
             let mut ctx = crate::send_ir::LowerCtx::with_callables(None, reg);
-            crate::send_ir::lower_to_send_ir(rt, &ret, &mut ctx).map_err(|e| format!("{:?}", e))
+            crate::send_ir::lower_to_send_ir(rt, &ret, &mut ctx)
+                .map_err(|e| WorkerRequestError::from(format!("{:?}", e)))
         })
     })
 }
@@ -882,17 +1109,24 @@ fn await_worker_request_value(rt: &mut Runtime, value: Value) -> Result<Value, S
         };
         match status {
             PromiseStatus::Fulfilled => {
-                rt.pending_unhandled.remove(&id);
+                rt.mark_rejection_handled(id);
                 return Ok(settled);
             }
             PromiseStatus::Rejected => {
-                rt.pending_unhandled.remove(&id);
+                rt.mark_rejection_handled(id);
                 return Err(format!("request promise rejected: {:?}", settled));
             }
             PromiseStatus::Pending => {}
         }
-        let did_work = crate::job_queue::pump_one_tick(rt)
-            .map_err(|e| format!("request promise pump: {:?}", e))?;
+        let did_work = crate::job_queue::pump_one_tick(rt).map_err(|e| match e {
+
+            crate::RuntimeError::TypeError(message)
+                if message.starts_with("microtask budget exceeded:") =>
+            {
+                message
+            }
+            other => format!("request promise pump: {other:?}"),
+        })?;
         if !did_work {
             let progressed = if let Some(poll) = rt.host_hooks.poll_io.take() {
                 let progressed = poll(rt).map_err(|e| format!("request promise poll: {:?}", e))?;
@@ -1087,6 +1321,165 @@ mod tests {
     }
 
     #[test]
+    fn worker_compartment_function_constructor_is_realm_callable() {
+        run_test_on_large_stack(|| {
+            let compartment_id = 9_001;
+            build_compartment_on_worker(
+                compartment_id,
+                &CompartmentDescriptor {
+                    initial_globals: vec![],
+                    boundary_policy: None,
+                    timeout_ms: None,
+                    onmessage_source: Some(
+                        r#"function(){
+                            const surfaces = {
+                              first: function(){ return 1; },
+                              second: function(){ return 2; },
+                              third: function(){ return 3; },
+                              fourth: function(){ return 4; }
+                            };
+                            const dynamic = Function("surfaces", "return typeof surfaces.fourth;");
+                            return dynamic(surfaces);
+                        }"#
+                        .to_string(),
+                    ),
+                    module_loader_config: None,
+                    host_call_tx: None,
+                },
+            );
+            let result = request_from_compartment(compartment_id, &SendIr::Undefined)
+                .expect("worker request succeeds");
+            assert!(matches!(
+                result,
+                SendIr::Str(crate::send_ir::SendStr::Owned(ref value)) if value == "function"
+            ));
+        });
+    }
+
+    #[test]
+    fn native_module_graph_request_stays_worker_local_and_cleans_up() {
+        run_test_on_large_stack(|| {
+            let desc = CompartmentDescriptor {
+                initial_globals: Vec::new(),
+                boundary_policy: None,
+                timeout_ms: None,
+                onmessage_source: None,
+                module_loader_config: None,
+                host_call_tx: None,
+            };
+            let _ = build_realm_from_descriptor(&desc);
+            evaluate_native_module_graph_request(NativeModuleGraphRequest {
+                entry_url: "cruft-store:///agent/main.mjs".to_string(),
+                sources: vec![
+                    (
+                        "cruft-store:///agent/main.mjs".to_string(),
+                        "import { value } from './leaf.mjs'; const result = value + 1; export { result };".to_string(),
+                    ),
+                    (
+                        "cruft-store:///agent/leaf.mjs".to_string(),
+                        "const value = 41; export { value };".to_string(),
+                    ),
+                ],
+            })
+            .expect("closed native graph evaluates on the worker runtime");
+            let store_cleared = with_worker_runtime(|rt| rt.in_memory_module_store.is_none())
+                .expect("worker runtime remains available");
+            assert!(
+                store_cleared,
+                "request cleanup clears the native source store"
+            );
+        });
+    }
+
+    #[test]
+    fn native_module_graph_turn_targets_a_live_compartment_and_cleans_before_next_turn() {
+        run_test_on_large_stack(|| {
+            let mut scheduler = Scheduler::new(1);
+            let pool = WorkerPool::new(1);
+            let desc = CompartmentDescriptor {
+                initial_globals: Vec::new(),
+                boundary_policy: None,
+                timeout_ms: None,
+                onmessage_source: None,
+                module_loader_config: None,
+                host_call_tx: None,
+            };
+            dispatch_create_compartment(&mut scheduler, &pool, 701, desc.clone())
+                .recv()
+                .expect("first compartment builds");
+            dispatch_create_compartment(&mut scheduler, &pool, 702, desc)
+                .recv()
+                .expect("second compartment builds");
+
+            let graph = |entry: &str, value: &str| NativeModuleGraphRequest {
+                entry_url: entry.to_string(),
+                sources: vec![(entry.to_string(), format!("export const value = {value};"))],
+            };
+            assert_eq!(
+                cross_thread_native_module_graph_request(
+                    &mut scheduler,
+                    &pool,
+                    701,
+                    graph("cruft-store:///one/main.mjs", "1"),
+                )
+                .recv()
+                .expect("first graph reports"),
+                NativeModuleGraphTerminal::Completed
+            );
+            assert_eq!(
+                cross_thread_native_module_graph_request(
+                    &mut scheduler,
+                    &pool,
+                    702,
+                    graph("cruft-store:///two/main.mjs", "2"),
+                )
+                .recv()
+                .expect("second graph reports"),
+                NativeModuleGraphTerminal::Completed
+            );
+            assert_eq!(
+                cross_thread_native_module_graph_request(
+                    &mut scheduler,
+                    &pool,
+                    703,
+                    graph("cruft-store:///missing/main.mjs", "3"),
+                )
+                .recv()
+                .expect("missing compartment reports"),
+                NativeModuleGraphTerminal::Refused
+            );
+            assert_eq!(
+                cross_thread_native_module_graph_request(
+                    &mut scheduler,
+                    &pool,
+                    701,
+                    NativeModuleGraphRequest {
+                        entry_url: "cruft-store:///bad/main.mjs".to_string(),
+                        sources: vec![(
+                            "cruft-store:///bad/main.mjs".to_string(),
+                            "export const = ;".to_string(),
+                        )],
+                    },
+                )
+                .recv()
+                .expect("bad graph reports"),
+                NativeModuleGraphTerminal::Failed
+            );
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            pool.submit(0, move || {
+                let cleared =
+                    with_worker_runtime(|rt| rt.in_memory_module_store.is_none()).unwrap_or(false);
+                let _ = tx.send(cleared);
+            })
+            .expect("cleanup observation submitted");
+            assert!(rx.recv().expect("cleanup observation"));
+            pool.shutdown();
+            scheduler.shutdown();
+        });
+    }
+
+    #[test]
     fn two_workers_build_isolated_realms() {
         let mut scheduler = Scheduler::new(2);
         let pool = WorkerPool::new(2);
@@ -1167,7 +1560,7 @@ mod tests {
             sender
                 .evaluate_script(src, "file://sender")
                 .expect("sender script");
-            let gt = sender.global_object.unwrap();
+            let gt = sender_global_object(&sender);
             let v = sender.object_get(gt, name);
             let mut ctx = LowerCtx::new(arena);
             return lower_to_send_ir(&sender, &v, &mut ctx).map_err(|e| format!("{e:?}"));
@@ -1183,7 +1576,7 @@ mod tests {
                 sender
                     .evaluate_script(&src, "file://sender")
                     .expect("sender script");
-                let gt = sender.global_object.unwrap();
+                let gt = sender_global_object(&sender);
                 let v = sender.object_get(gt, &name);
                 let mut ctx = LowerCtx::new(None);
                 lower_to_send_ir(&sender, &v, &mut ctx).map_err(|e| format!("{e:?}"))
@@ -1725,7 +2118,7 @@ mod tests {
                 sender
                     .evaluate_script(r#"globalThis.m = { s: "shared-xyz" };"#, "file://s")
                     .unwrap();
-                let gt = sender.global_object.unwrap();
+                let gt = sender_global_object(&sender);
                 let mv = sender.object_get(gt, "m");
                 lower_with_shared_arena(&sender, &mv, &arena).expect("lower shared")
             };
@@ -1800,7 +2193,7 @@ mod tests {
                     "file://f3-x1-sender",
                 )
                 .unwrap();
-            let gt = sender.global_object.unwrap();
+            let gt = sender_global_object(&sender);
             let mv = sender.object_get(gt, "m");
             let payload = lower_with_shared_arena(&sender, &mv, &arena).expect("lower shared");
             sender.collect();
@@ -1846,7 +2239,7 @@ mod tests {
                     "file://f3-x2-sender",
                 )
                 .unwrap();
-            let gt = sender.global_object.unwrap();
+            let gt = sender_global_object(&sender);
             let mv = sender.object_get(gt, "m");
             lower_with_shared_arena(&sender, &mv, &arena).expect("lower shared")
         };
@@ -1959,7 +2352,7 @@ mod tests {
                     "file://f3-x3-sender",
                 )
                 .unwrap();
-            let gt = sender.global_object.unwrap();
+            let gt = sender_global_object(&sender);
             let mv = sender.object_get(gt, "m");
             lower_with_shared_arena(&sender, &mv, &arena).expect("lower shared")
         };
@@ -2063,7 +2456,7 @@ mod tests {
                 "file://f3-x4-sender",
             )
             .expect("sender script");
-        let gt = sender.global_object.unwrap();
+        let gt = sender_global_object(&sender);
         let payload = sender.object_get(gt, "payload");
         let mut ctx = LowerCtx::new(None);
         let err = lower_to_send_ir(&sender, &payload, &mut ctx)
@@ -2161,7 +2554,7 @@ mod tests {
         let cid = 812u64;
         let default_rt = Runtime::new();
         assert!(
-            default_rt.host_root_sources.is_empty(),
+            default_rt.host_root_sources_is_empty(),
             "ordinary runtimes should not globally enumerate worker thread-local roots"
         );
 
@@ -2184,7 +2577,7 @@ mod tests {
 
         with_worker_runtime(|rt| {
             assert!(
-                !rt.host_root_sources.is_empty(),
+                !rt.host_root_sources_is_empty(),
                 "worker runtime registers its compartment/callable root provider"
             );
             let roots = rt.enumerate_roots();
@@ -2429,7 +2822,7 @@ mod tests {
                     &format!("file://f3-x5-sender-{i}"),
                 )
                 .unwrap();
-            let gt = sender.global_object.unwrap();
+            let gt = sender_global_object(&sender);
             let mv = sender.object_get(gt, "m");
             payloads.push(
                 lower_with_shared_arena(&sender, &mv, &arena).expect("lower shared X5 payload"),
@@ -2814,7 +3207,7 @@ mod tests {
                         "s",
                     )
                     .unwrap();
-                let gt = sender.global_object.unwrap();
+                let gt = sender_global_object(&sender);
                 let mv = sender.object_get(gt, "m");
                 lower_with_shared_arena(&sender, &mv, &arena).expect("lower shared")
             };

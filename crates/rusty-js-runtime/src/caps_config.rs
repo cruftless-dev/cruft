@@ -131,6 +131,7 @@ impl CapsGrant {
         }
         Process {
             may_spawn: true,
+            spawn_allowlist: Some(self.exec.clone()),
             ..Process::none()
         }
     }
@@ -201,7 +202,7 @@ mod tests {
 
     #[test]
     fn absent_file_is_default() {
-        let g = CapsGrant::load_file("/no/such/cruftless-caps.json").expect("absent ⇒ default");
+        let g = CapsGrant::load_file("/no/such/cruft-caps.json").expect("absent ⇒ default");
         assert!(g.is_empty());
     }
 
@@ -268,6 +269,7 @@ mod tests {
         };
         let p = g.to_process();
         assert!(p.may_spawn);
+        assert_eq!(p.spawn_allowlist, Some(vec!["echo".into()]));
 
         assert!(!p.may_exit);
         assert!(!p.may_read_cwd);

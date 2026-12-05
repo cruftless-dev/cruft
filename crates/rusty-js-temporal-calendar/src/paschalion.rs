@@ -1,4 +1,3 @@
-// The Lord is King, He is robed in majesty.
 
 use crate::{IsoDate, RataDie, GREGORIAN, JULIAN};
 

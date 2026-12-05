@@ -21,7 +21,13 @@ use super::tools::{
     AgentFsReadFile, AgentFsWriteRoot,
 };
 use crate::json_string_literal;
-use std::io::Write;
+use rusty_js_runtime::worker_realm::{
+    run_native_module_graph_in_fresh_compartment, NativeModuleGraphRequest,
+    NativeModuleGraphTerminal,
+};
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::ExitCode;
 
 #[derive(Clone)]
@@ -49,6 +55,7 @@ pub(crate) struct AgentWorkerEmitConfig<'a> {
     pub(crate) max_state_bytes: u64,
     pub(crate) max_tool_arg_bytes: u64,
     pub(crate) max_tool_result_bytes: u64,
+    pub(crate) max_tool_calls: u64,
     pub(crate) tool_timeout_ms: u64,
     pub(crate) max_microtasks: u64,
     pub(crate) max_steps: Option<u64>,
@@ -123,6 +130,16 @@ function(e) {
   const osvFixture = cfg.osvFixture || null;
   const modelFixture = cfg.modelFixture || null;
   const secretScopes = cfg.secretScopes || [];
+  let toolCallsUsed = 0;
+  let chargeToolCall = true;
+  function reserveToolCall(name) {
+    if (toolCallsUsed >= cfg.maxToolCalls) {
+      records.push({type:"budget_exceeded", budget:"tool_calls", limit:cfg.maxToolCalls, attempted:toolCallsUsed + 1, tool:name});
+      throw new Error("agent tool budget exceeded: tool_calls");
+    }
+    toolCallsUsed++;
+    records.push({type:"tool_budget_reservation", budget:"tool_calls", tool:name, used:toolCallsUsed, limit:cfg.maxToolCalls});
+  }
   const processCommands = cfg.processCommands || [];
   const processCwds = cfg.processCwds || [];
   const processEnv = cfg.processEnv || [];
@@ -579,6 +596,7 @@ function(e) {
       records.push({type:"budget_exceeded", budget:kind, tool, limit, attempted:bytes});
       throw new Error("agent " + kind + " budget exceeded: " + tool);
     }
+    if (kind === "tool_arg_bytes" && chargeToolCall) reserveToolCall(tool);
     return bytes;
   }
   function schemaTypeOf(value) {
@@ -696,6 +714,7 @@ function(e) {
       tools: allowedTools.slice(),
       event_budget: { max_events: cfg.maxEvents, max_event_bytes: cfg.maxEventBytes },
       tool_payload_budget: { max_tool_arg_bytes: cfg.maxToolArgBytes, max_tool_result_bytes: cfg.maxToolResultBytes },
+      tool_call_budget: { max_tool_calls: cfg.maxToolCalls, used: toolCallsUsed },
       module_policy: {
         mode: "worker_explicit_source_modules",
         admitted_count: admittedModules.length,
@@ -724,7 +743,9 @@ function(e) {
         records.push({type:"tool_invalid_args", tool:name, policy:"denied", phase:"approval", message:safeMessage(e)});
         throw e;
       }
+      chargeToolCall = false;
       const approvalArgBytes = enforcePayloadBudget("tool_arg_bytes", name, approvalArgs, cfg.maxToolArgBytes);
+      chargeToolCall = true;
       requireWorkerToolApproval(name, approvalArgs, approvalArgBytes);
     }
     if (name === "echo" && hasTool("echo")) {
@@ -764,7 +785,6 @@ function(e) {
         records.push({type:"tool_invalid_args", tool:name, policy:"denied", message:safeMessage(e)});
         throw e;
       }
-      const argBytes = enforcePayloadBudget("tool_arg_bytes", name, args, cfg.maxToolArgBytes);
       const requested = args.delay_ms === void 0 ? cfg.toolTimeoutMs * 2 : Number(args.delay_ms);
       if (!Number.isFinite(requested) || requested < 0) {
         const err = new TypeError("slow args delay_ms must be a non-negative number");
@@ -772,6 +792,7 @@ function(e) {
         throw err;
       }
       const delay = Math.floor(requested);
+      const argBytes = enforcePayloadBudget("tool_arg_bytes", name, args, cfg.maxToolArgBytes);
       records.push({type:"tool_call", tool:name, policy:"allowed", args:redact(args), arg_bytes:argBytes});
       return Promise.resolve().then(function() {
         if (delay > cfg.toolTimeoutMs) {
@@ -1253,13 +1274,60 @@ function(e) {
     throw new Error("agent tool denied: " + name);
   }
   function exportConstValue(source, binding) {
-    const needle = "export const " + binding + " =";
-    const start = source.indexOf(needle);
-    if (start < 0) throw new Error("agent module binding not found: " + binding);
-    let expr = source.slice(start + needle.length);
-    const semi = expr.indexOf(";");
-    if (semi >= 0) expr = expr.slice(0, semi);
-    return Function("\"use strict\"; return (" + expr + ");")();
+    source = String(source);
+    binding = String(binding);
+    const declaration = "export const " + binding;
+    let i = 0;
+    while (i < source.length) {
+      const ch = source.charAt(i);
+      if (ch === "'" || ch === '"' || ch === "`") {
+        const quote = ch;
+        i++;
+        while (i < source.length) {
+          if (source.charAt(i) === "\\") i += 2;
+          else if (source.charAt(i++) === quote) break;
+        }
+        continue;
+      }
+      if (ch === "/" && source.charAt(i + 1) === "/") {
+        i += 2;
+        while (i < source.length && source.charAt(i) !== "\n") i++;
+        continue;
+      }
+      if (ch === "/" && source.charAt(i + 1) === "*") {
+        i += 2;
+        while (i + 1 < source.length && !(source.charAt(i) === "*" && source.charAt(i + 1) === "/")) i++;
+        i = Math.min(source.length, i + 2);
+        continue;
+      }
+      if (source.slice(i, i + 6) === "export" && (i === 0 || !/[A-Za-z0-9_$]/.test(source.charAt(i - 1)))) {
+        if (source.slice(i, i + declaration.length) === declaration
+            && !/[A-Za-z0-9_$]/.test(source.charAt(i + declaration.length))) {
+          let exprStart = i + declaration.length;
+          while (/\s/.test(source.charAt(exprStart))) exprStart++;
+          if (source.charAt(exprStart) !== "=") { i++; continue; }
+          exprStart++;
+          let end = exprStart;
+          let depth = 0;
+          let quote = "";
+          for (; end < source.length; end++) {
+            const part = source.charAt(end);
+            if (quote) {
+              if (part === "\\") end++;
+              else if (part === quote) quote = "";
+              continue;
+            }
+            if (part === "'" || part === '"' || part === "`") { quote = part; continue; }
+            if (part === "(" || part === "[" || part === "{") { depth++; continue; }
+            if (part === ")" || part === "]" || part === "}") { if (depth > 0) depth--; continue; }
+            if (part === ";" && depth === 0) break;
+          }
+          return Function("\"use strict\"; return (" + source.slice(exprStart, end) + ");")();
+        }
+      }
+      i++;
+    }
+    throw new Error("agent module binding not found: " + binding);
   }
   function importValue(specifier, binding) {
     ensureOpen("importValue");
@@ -1295,8 +1363,121 @@ function(e) {
       }
     } };
   }
+  function staticImportValue(specifier, binding) {
+    ensureOpen("staticImportValue");
+    specifier = String(specifier);
+    binding = String(binding);
+    const sourceRecord = findModule(specifier);
+    if (sourceRecord === null) {
+      records.push({type:"module_denial", specifier, binding, policy:"denied", reason:"specifier_not_admitted", static_import:true});
+      throw new Error("agent module denied: " + specifier);
+    }
+    records.push({type:"module_import", specifier, binding, policy:"allowed", static_import:true});
+    const key = specifier + "\u0000" + binding;
+    if (!Object.prototype.hasOwnProperty.call(moduleCache, key)) {
+      moduleCache[key] = cloneJsonValue(exportConstValue(sourceRecord.source, binding), "module export");
+    }
+    records.push({type:"module_result", specifier, binding, source_hash:sourceRecord.source_hash, static_import:true});
+    return cloneJsonValue(moduleCache[key], "module export");
+  }
+  function staticImportReplacement(match, bindings, specifier) {
+    const names = String(bindings).split(",");
+    const statements = [];
+    for (let i = 0; i < names.length; i++) {
+      const binding = String(names[i]).trim();
+      const alias = /^([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?$/.exec(binding);
+      if (alias === null) return match;
+      const exported = alias[1];
+      const local = alias[2] || exported;
+      statements.push("const " + local + " = staticImportValue(" + JSON.stringify(specifier) + ", " + JSON.stringify(exported) + ");");
+    }
+    return statements.join("");
+  }
+  function rewriteStaticImports(source) {
+    source = String(source);
+    let out = "";
+    let i = 0;
+    while (i < source.length) {
+      const ch = source.charAt(i);
+      if (ch === "'" || ch === '"' || ch === "`") {
+        const quote = ch;
+        const start = i++;
+        while (i < source.length) {
+          if (source.charAt(i) === "\\") i += 2;
+          else if (source.charAt(i++) === quote) break;
+        }
+        out += source.slice(start, i);
+        continue;
+      }
+      if (ch === "/" && source.charAt(i + 1) === "/") {
+        const start = i;
+        i += 2;
+        while (i < source.length && source.charAt(i) !== "\n") i++;
+        out += source.slice(start, i);
+        continue;
+      }
+      if (ch === "/" && source.charAt(i + 1) === "*") {
+        const start = i;
+        i += 2;
+        while (i + 1 < source.length && !(source.charAt(i) === "*" && source.charAt(i + 1) === "/")) i++;
+        i = Math.min(source.length, i + 2);
+        out += source.slice(start, i);
+        continue;
+      }
+      if (source.slice(i, i + 6) === "import" && (i === 0 || !/[A-Za-z0-9_$]/.test(source.charAt(i - 1)))) {
+        const rest = source.slice(i);
+        const parsed = /^import\s*\{\s*([^}]+)\s*\}\s*from\s*(["'])([^"']+)\2\s*;?/.exec(rest);
+        if (parsed !== null) {
+          out += staticImportReplacement(parsed[0], parsed[1], parsed[3]);
+          i += parsed[0].length;
+          continue;
+        }
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
   function executableModuleSource(source) {
-    return String(source).replace(/export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g, "const $1 =");
+    source = rewriteStaticImports(source);
+    let out = "";
+    let i = 0;
+    while (i < source.length) {
+      const ch = source.charAt(i);
+      if (ch === "'" || ch === '"' || ch === "`") {
+        const quote = ch;
+        const start = i++;
+        while (i < source.length) {
+          if (source.charAt(i) === "\\") i += 2;
+          else if (source.charAt(i++) === quote) break;
+        }
+        out += source.slice(start, i);
+        continue;
+      }
+      if (ch === "/" && source.charAt(i + 1) === "/") {
+        const start = i;
+        i += 2;
+        while (i < source.length && source.charAt(i) !== "\n") i++;
+        out += source.slice(start, i);
+        continue;
+      }
+      if (ch === "/" && source.charAt(i + 1) === "*") {
+        const start = i;
+        i += 2;
+        while (i + 1 < source.length && !(source.charAt(i) === "*" && source.charAt(i + 1) === "/")) i++;
+        i = Math.min(source.length, i + 2);
+        out += source.slice(start, i);
+        continue;
+      }
+      if (source.slice(i, i + 13) === "export const " && (i === 0 || !/[A-Za-z0-9_$]/.test(source.charAt(i - 1)))) {
+        out += "const ";
+        i += 13;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
   }
   function evaluateTenantSource(source) {
     const agentFn = Function(
@@ -1306,9 +1487,9 @@ function(e) {
       "state",
       "close",
       "agentSurfaces",
-      "\"use strict\";\nconst importValue = agentSurfaces.importValue;\nconst auditNote = agentSurfaces.auditNote;\nconst auditControls = agentSurfaces.auditControls;\n" + source
+      "\"use strict\";\nconst importValue = agentSurfaces.importValue;\nconst staticImportValue = agentSurfaces.staticImportValue;\nconst auditNote = agentSurfaces.auditNote;\nconst auditControls = agentSurfaces.auditControls;\n" + source
     );
-    return agentFn(context, emit, callTool, state, close, Object.freeze({importValue, auditNote, auditControls}));
+    return agentFn(context, emit, callTool, state, close, Object.freeze({importValue, staticImportValue, auditNote, auditControls}));
   }
   const state = Object.freeze({
     get(key) {
@@ -1487,6 +1668,7 @@ const maxEventBytes = {max_event_bytes};
 const maxStateBytes = {max_state_bytes};
 const maxToolArgBytes = {max_tool_arg_bytes};
 const maxToolResultBytes = {max_tool_result_bytes};
+const maxToolCalls = {max_tool_calls};
 const maxSteps = {max_steps};
 const memoryRssControl = {memory_rss};
 const maxRssMb = {max_rss_mb};
@@ -1609,12 +1791,13 @@ function emitRunArtifactManifest(status, reason) {{
     policy:{{mouth:"cruft agent run", audit_log:auditPath, run_id:runId, worker_hosted:workerHostedMode}},
     source:{{agent:{{path:agentPath, source_hash:workerArtifactHash(agentSource)}}, entry_module:entryModule, modules:admittedModules.map(function(m) {{ return {{specifier:m.specifier, source_hash:m.source_hash || null}}; }}), fs_read_source_manifest:fsReadCaps.map(function(f) {{ return {{path:f.relative, bytes:f.bytes, kind:f.kind, readable:f.readable, reason:f.reason, source_hash:f.source_hash || null}}; }})}},
     tools:allowedTools.slice(),
+    tool_method_manifest:{{schema_version:1, source:"cruft agent tool manifest --json", effective_tools:allowedTools.slice(), disposition:"manifest_rows_not_inlined_no_tenant_args_results_source_or_secret_values"}},
     approvals:{{required_tools:[], approved_tools:[], approval_log_configured:false, worker_forwarding:"not_available"}},
     secret_scopes:secretScopes.map(function(s) {{ return {{tool:s.tool, credential_mode:s.credential_mode, credential_env:s.credential_env}}; }}),
     named_network_cache:{{configured:namedNetworkCacheDir !== null, cache_mode:namedNetworkCacheMode, max_age_ms:namedNetworkCacheMaxAgeMs, max_entries:namedNetworkCacheMaxEntries, worker_forwarding:namedNetworkCacheDir === null ? "not_available" : "persistent_cache_host_call_only_live_async_routed"}},
     model_call:{{configured:allowedTools.indexOf("model.call") >= 0, mode:allowedTools.indexOf("model.call") >= 0 ? (modelFixture === null ? "not_configured" : "fixture_backed_named_model_tool") : "not_configured", endpoint:allowedTools.indexOf("model.call") >= 0 && modelFixture !== null ? "fixture://model/call" : null, disposition:modelAuditDisposition()}},
     artifacts:writtenArtifacts.slice(),
-    budgets:{{max_events:maxEvents, max_event_bytes:maxEventBytes, max_tool_arg_bytes:maxToolArgBytes, max_tool_result_bytes:maxToolResultBytes, tool_timeout_ms:{tool_timeout_ms}, max_state_bytes:maxStateBytes, max_steps:maxSteps, memory_rss:memoryRssControl, max_rss_mb:maxRssMb}},
+    budgets:{{max_events:maxEvents, max_event_bytes:maxEventBytes, max_tool_arg_bytes:maxToolArgBytes, max_tool_result_bytes:maxToolResultBytes, max_tool_calls:maxToolCalls, tool_timeout_ms:{tool_timeout_ms}, max_state_bytes:maxStateBytes, max_steps:maxSteps, memory_rss:memoryRssControl, max_rss_mb:maxRssMb}},
     replay:{{audit_log:auditPath, run_id:runId, bundle_file:"run-artifact-manifest.json"}}
   }});
 }}
@@ -1642,6 +1825,7 @@ audit({{
   event_budget:{{max_events:maxEvents, max_event_bytes:maxEventBytes}},
   audit_redaction:{{common_fields:["secret","token","password","api_key"], policy_fields:redactFields}},
   tool_payload_budget:{{max_tool_arg_bytes:maxToolArgBytes, max_tool_result_bytes:maxToolResultBytes}},
+  tool_call_budget:{{max_tool_calls:maxToolCalls}},
   resource_controls:{{clone_payload_bytes:"enforced", memory_rss:memoryRssControl, max_rss_mb:maxRssMb}},
   module_policy:{{mode:"worker_explicit_source_modules", entrypoint:entryModule === null ? "script" : "static_module", entry_module:entryModule, admitted:admittedModules.map(function(m) {{ return {{specifier:m.specifier, source_hash:m.source_hash}}; }}), package_imports:{package_imports}, import_hooks:admittedHooks.length === 0 ? "not_available_in_worker_emit_mode" : "source_hash_caps"}},
   state_controls:{{mode:"worker_single_turn_snapshot", max_state_bytes:maxStateBytes, reset:"worker_single_turn_store", resume:sessionPath === null ? "not_available_in_worker_emit_mode" : "worker_file_session", close_revocation:"sync_and_promise_turn"}},
@@ -2635,6 +2819,7 @@ try {{
     maxStateBytes,
     maxToolArgBytes,
     maxToolResultBytes,
+    maxToolCalls,
     toolTimeoutMs:{tool_timeout_ms},
     timeoutMs:{timeout_ms},
     redactFields:{redact_fields},
@@ -2650,8 +2835,12 @@ try {{
     audit({{type:"worker_forwarding", status:result.status, events:result.emitted_events, event_bytes:result.emitted_event_bytes}});
     if (result.status !== "ok") {{
       audit({{type:result.reason || "exception", status:"error", message:result.message || "agent worker error"}});
+      emitRunArtifactManifest("error", result.reason || "exception");
       audit({{type:"run_end", run_id:runId, status:"error", reason:result.reason || "exception"}});
-      throw new Error(result.message || "agent worker error");
+      // The parent owns the CLI exit status from the terminal audit record.
+      // Throwing here would create an unhandled rejection in the child runtime,
+      // turning a budgeted worker stop into a raw runtime diagnostic.
+      return;
     }}
     if (sessionPath !== null) {{
       const nextTurn = sessionTurn + 1;
@@ -2663,18 +2852,20 @@ try {{
     audit({{type:"run_end", run_id:runId, status:"ok"}});
   }}, function(e) {{
     const message = safeMessage(e);
-    const kind = message.indexOf("agent event schema validation failed:") >= 0 ? "schema_validation_failed" : (message.indexOf("step budget") >= 0 ? "step_budget_exceeded" : (message.indexOf("timeout") >= 0 ? "timeout" : (message.indexOf("budget exceeded") >= 0 ? "budget_exceeded" : (message.indexOf("agent event must be a JSON object") >= 0 ? "invalid_event" : "exception"))));
+    const kind = message.indexOf("agent event schema validation failed:") >= 0 ? "schema_validation_failed" : (message.indexOf("step budget") >= 0 ? "step_budget_exceeded" : (message.indexOf("timeout") >= 0 ? "timeout" : (message.indexOf("microtask budget") >= 0 ? "microtask_budget_exceeded" : (message.indexOf("budget exceeded") >= 0 ? "budget_exceeded" : (message.indexOf("agent event must be a JSON object") >= 0 ? "invalid_event" : "exception")))));
     audit({{type:kind, status:"error", message}});
     emitRunArtifactManifest("error", kind);
     audit({{type:"run_end", run_id:runId, status:"error", reason:kind}});
-    throw e;
+    // See the non-ok branch above: terminal audit is the child-to-parent
+    // protocol, not an excuse to leak an unhandled rejection.
+    return;
   }});
 }} catch (e) {{
   const message = safeMessage(e);
   audit({{type:"exception", status:"error", message}});
   emitRunArtifactManifest("error", "exception");
   audit({{type:"run_end", run_id:runId, status:"error", reason:"exception"}});
-  throw e;
+  return;
 }}
 "#,
         audit = json_string_literal(config.audit_log),
@@ -2714,6 +2905,7 @@ try {{
         max_state_bytes = config.max_state_bytes,
         max_tool_arg_bytes = config.max_tool_arg_bytes,
         max_tool_result_bytes = config.max_tool_result_bytes,
+        max_tool_calls = config.max_tool_calls,
         tool_timeout_ms = config.tool_timeout_ms,
         max_steps = max_steps_js,
         memory_rss = memory_rss_js,
@@ -2754,6 +2946,20 @@ try {{
     let _ = std::fs::remove_file(&harness_path);
     match output {
         Ok(output) if output.status.success() => {
+            if let Some(failure) = agent_audit_terminal_failure(config.audit_log) {
+                let _ = std::io::stdout().write_all(&output.stdout);
+                match failure.message {
+                    Some(message) => eprintln!(
+                        "cruft agent run: worker terminal failure: {}: {message}",
+                        failure.reason
+                    ),
+                    None => eprintln!(
+                        "cruft agent run: worker terminal failure: {}",
+                        failure.reason
+                    ),
+                }
+                return ExitCode::from(70);
+            }
             let _ = std::io::stdout().write_all(&output.stdout);
             let _ = std::io::stderr().write_all(&output.stderr);
             ExitCode::SUCCESS
@@ -2865,6 +3071,7 @@ pub(crate) fn run_agent_run_subcommand(args: &[String]) -> ExitCode {
     let mut max_event_bytes: u64 = 65_536;
     let mut max_tool_arg_bytes: u64 = 65_536;
     let mut max_tool_result_bytes: u64 = 65_536;
+    let mut max_tool_calls: u64 = 64;
     let mut process_output_stream_chunk_bytes: u64 = 1024;
     let mut tool_timeout_ms: u64 = 250;
     let mut max_state_bytes: u64 = 65_536;
@@ -3095,6 +3302,27 @@ pub(crate) fn run_agent_run_subcommand(args: &[String]) -> ExitCode {
                     eprintln!(
                         "cruft agent run: --max-tool-result-bytes must be a positive integer"
                     );
+                    return ExitCode::from(64);
+                }
+            };
+        } else if a == "--max-tool-calls" {
+            i += 1;
+            let Some(v) = args.get(i) else {
+                eprintln!("cruft agent run: --max-tool-calls requires an argument");
+                return ExitCode::from(64);
+            };
+            max_tool_calls = match v.parse::<u64>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    eprintln!("cruft agent run: --max-tool-calls must be a positive integer");
+                    return ExitCode::from(64);
+                }
+            };
+        } else if let Some(v) = a.strip_prefix("--max-tool-calls=") {
+            max_tool_calls = match v.parse::<u64>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    eprintln!("cruft agent run: --max-tool-calls must be a positive integer");
                     return ExitCode::from(64);
                 }
             };
@@ -3964,14 +4192,6 @@ pub(crate) fn run_agent_run_subcommand(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(78);
         }
-        if worker_requested && tool == "process" {
-            let reason = "agent_worker_process_host_call_required_not_available";
-            append_agent_unsupported_control(&audit_log, "worker_hosted", reason);
-            eprintln!(
-                "cruft agent run: --worker --tool=process requires worker process host-call membrane repair; use same-thread process or omit --worker until that substrate closes"
-            );
-            return ExitCode::from(78);
-        }
         if !is_agent_builtin_tool_specifier(tool) {
             if worker_requested {
                 let reason = "agent_worker_full_membrane_required_not_available";
@@ -3985,38 +4205,6 @@ pub(crate) fn run_agent_run_subcommand(args: &[String]) -> ExitCode {
                 "cruft agent run: unsupported MVP tool {tool:?}; available: echo, fail, slow, readFile, listFiles, writeArtifact, osv.query, npm.metadata, github.issue.read, github.pr.read, github.pr.files.list, github.release.latest.read, github.file.read, github.compare.read, github.commit.read, github.repo.read, github.workflow.run.read, github.workflow.jobs.list, github.check.runs.list, model.call, process"
             );
             return ExitCode::from(64);
-        }
-        if worker_requested && tool == "osv.query" {
-            let reason = "agent_worker_osv_tool_membrane_required_not_available";
-            append_agent_unsupported_control(&audit_log, "worker_hosted", reason);
-            eprintln!(
-                "cruft agent run: --worker --tool=osv.query requires worker OSV tool membrane repair; use same-thread osv.query until that substrate closes"
-            );
-            return ExitCode::from(78);
-        }
-        if worker_requested && tool == "npm.metadata" {
-            let reason = "agent_worker_npm_metadata_tool_membrane_required_not_available";
-            append_agent_unsupported_control(&audit_log, "worker_hosted", reason);
-            eprintln!(
-                "cruft agent run: --worker --tool=npm.metadata requires worker npm.metadata tool membrane repair; use same-thread npm.metadata until that substrate closes"
-            );
-            return ExitCode::from(78);
-        }
-        if worker_requested
-            && matches!(
-                tool.as_str(),
-                "github.pr.files.list"
-                    | "github.commit.read"
-                    | "github.workflow.jobs.list"
-                    | "github.check.runs.list"
-            )
-        {
-            let reason = "agent_worker_github_complex_payload_tool_membrane_required_not_available";
-            append_agent_unsupported_control(&audit_log, "worker_hosted", reason);
-            eprintln!(
-                "cruft agent run: --worker --tool={tool} requires worker GitHub complex-payload tool membrane repair; use same-thread {tool} until that substrate closes"
-            );
-            return ExitCode::from(78);
         }
         if worker_requested
             && tool == "osv.query"
@@ -4136,19 +4324,6 @@ pub(crate) fn run_agent_run_subcommand(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(78);
         }
-        if tool == "model.call" {
-            let reason = "agent_model_tool_membrane_required_not_available";
-            let control = if worker_requested {
-                "worker_hosted"
-            } else {
-                "model_tool"
-            };
-            append_agent_unsupported_control(&audit_log, control, reason);
-            eprintln!(
-                "cruft agent run: --tool=model.call requires model tool membrane repair; omit model.call until that substrate closes"
-            );
-            return ExitCode::from(78);
-        }
     }
     for tool in approval_required_tools.iter().chain(approved_tools.iter()) {
         if !is_agent_builtin_tool_specifier(tool) {
@@ -4205,6 +4380,7 @@ pub(crate) fn run_agent_run_subcommand(args: &[String]) -> ExitCode {
                 || tool == "slow"
                 || tool == "osv.query"
                 || tool == "model.call"
+                || tool == "process"
                 || (tool == "npm.metadata" && named_network_cache_dir.is_some())
                 || (tool == "github.issue.read" && named_network_cache_dir.is_some())
                 || (tool == "github.pr.read" && named_network_cache_dir.is_some())
@@ -4396,11 +4572,41 @@ pub(crate) fn run_agent_run_subcommand(args: &[String]) -> ExitCode {
                 return ExitCode::from(64);
             }
         }
+        if agent_source_has_dynamic_import(&source)
+            || worker_module_sources
+                .iter()
+                .any(|(_, module_source)| agent_source_has_dynamic_import(module_source))
+        {
+            append_agent_unsupported_control(
+                &audit_log,
+                "dynamic_import",
+                "agent_worker_dynamic_import_required_not_available",
+            );
+            eprintln!("cruft agent run: dynamic module import unavailable");
+            return ExitCode::from(70);
+        }
+        if worker_module_sources
+            .iter()
+            .any(|(specifier, module_source)| {
+                entry_module.as_deref() != Some(specifier.as_str())
+                    && agent_source_has_static_import_declaration(module_source)
+            })
+        {
+            append_agent_unsupported_control(
+                &audit_log,
+                "transitive_static_import",
+                "agent_worker_transitive_static_import_not_available",
+            );
+
+            eprintln!("cruft agent run: module graph unavailable");
+            return ExitCode::from(70);
+        }
         if let Some((specifier, binding)) =
             agent_first_unadmitted_literal_import_value(&source, &worker_admitted_specifiers)
         {
             append_agent_module_denial(&audit_log, &specifier, &binding);
-            eprintln!("cruft agent run: agent module denied: {specifier}");
+
+            eprintln!("cruft agent run: module denied");
             return ExitCode::from(70);
         }
         return run_agent_worker_emit_harness(AgentWorkerEmitConfig {
@@ -4429,6 +4635,7 @@ pub(crate) fn run_agent_run_subcommand(args: &[String]) -> ExitCode {
             max_state_bytes,
             max_tool_arg_bytes,
             max_tool_result_bytes,
+            max_tool_calls,
             tool_timeout_ms,
             session_file: session_file.as_deref(),
             entry_module: entry_module.as_deref(),
@@ -4806,6 +5013,9 @@ const maxEvents = {max_events};
 const maxEventBytes = {max_event_bytes};
 const maxToolArgBytes = {max_tool_arg_bytes};
 const maxToolResultBytes = {max_tool_result_bytes};
+const maxToolCalls = {max_tool_calls};
+let toolCallsUsed = 0;
+let chargeToolCall = true;
 const processOutputStreamChunkBytes = {process_output_stream_chunk_bytes};
 const toolTimeoutMs = {tool_timeout_ms};
 const maxStateBytes = {max_state_bytes};
@@ -4895,6 +5105,7 @@ audit({{
   event_budget:{{max_events:maxEvents, max_event_bytes:maxEventBytes}},
   audit_redaction:{{common_fields:["secret","token","password","api_key"], policy_fields:redactFields}},
   tool_payload_budget:{{max_arg_bytes:maxToolArgBytes, max_result_bytes:maxToolResultBytes, process_output_stream_chunk_bytes:processOutputStreamChunkBytes}},
+  tool_call_budget:{{max_tool_calls:maxToolCalls, used:toolCallsUsed}},
   resource_controls:{{clone_payload_bytes:"enforced", memory_rss:memoryRssControl, max_rss_mb:maxRssMb}},
   module_policy:{{mode:"explicit", entrypoint:entryModule === null ? "script" : "static_module", entry_module:entryModule, admitted:modulePolicyEntries, package_imports:{package_imports}, import_hooks:{import_hooks}}},
   state_controls:{{mode:"single_turn_snapshot", max_state_bytes:maxStateBytes, reset:"single_turn_store", resume:sessionPath === null ? "not_available" : "file_session", close_revocation:"sync_and_promise_turn"}},
@@ -4931,7 +5142,16 @@ function enforcePayloadBudget(kind, tool, value, limit) {{
     audit({{type:"budget_exceeded", budget:kind, tool, limit, attempted:bytes}});
     throw new Error("agent " + kind + " budget exceeded");
   }}
+  if (kind === "tool_arg_bytes" && chargeToolCall) reserveToolCall(tool);
   return bytes;
+}}
+function reserveToolCall(tool) {{
+  if (toolCallsUsed >= maxToolCalls) {{
+    audit({{type:"budget_exceeded", budget:"tool_calls", tool, limit:maxToolCalls, attempted:toolCallsUsed + 1}});
+    throw new Error("agent tool budget exceeded: tool_calls");
+  }}
+  toolCallsUsed++;
+  audit({{type:"tool_budget_reservation", budget:"tool_calls", tool, used:toolCallsUsed, limit:maxToolCalls}});
 }}
 function stateBytes() {{
   return JSON.stringify(stateStore).length;
@@ -5143,6 +5363,7 @@ function emitRunArtifactManifest(status, reason) {{
     policy:{{mouth:"cruft agent run", audit_log:auditPath, run_id:runId}},
     source:{{agent:{{path:agentPath, source_hash:artifactHash(agentSource)}}, entry_module:entryModule, modules:modulePolicyEntries.map(function(m) {{ return {{specifier:m.specifier, source_hash:m.source_hash || null}}; }}), fs_read_source_manifest:fsReadCaps.map(function(f) {{ return {{path:f.relative, bytes:f.bytes, kind:f.kind, readable:f.readable, reason:f.reason, source_hash:f.source_hash || null}}; }})}},
     tools:[allowEcho ? "echo" : null, allowFail ? "fail" : null, allowSlow ? "slow" : null, allowOsv ? "osv.query" : null, allowNpmMetadata ? "npm.metadata" : null, allowGithubIssueRead ? "github.issue.read" : null, allowGithubPrRead ? "github.pr.read" : null, allowGithubPrFilesList ? "github.pr.files.list" : null, allowGithubReleaseLatestRead ? "github.release.latest.read" : null, allowGithubFileRead ? "github.file.read" : null, allowGithubCompareRead ? "github.compare.read" : null, allowGithubCommitRead ? "github.commit.read" : null, allowGithubRepoRead ? "github.repo.read" : null, allowGithubWorkflowRunRead ? "github.workflow.run.read" : null, allowGithubWorkflowJobsList ? "github.workflow.jobs.list" : null, allowGithubCheckRunsList ? "github.check.runs.list" : null, allowModelCall ? "model.call" : null, allowProcess ? "process" : null].filter(Boolean),
+    tool_method_manifest:{{schema_version:1, source:"cruft agent tool manifest --json", effective_tools:[allowEcho ? "echo" : null, allowFail ? "fail" : null, allowSlow ? "slow" : null, allowOsv ? "osv.query" : null, allowNpmMetadata ? "npm.metadata" : null, allowGithubIssueRead ? "github.issue.read" : null, allowGithubPrRead ? "github.pr.read" : null, allowGithubPrFilesList ? "github.pr.files.list" : null, allowGithubReleaseLatestRead ? "github.release.latest.read" : null, allowGithubFileRead ? "github.file.read" : null, allowGithubCompareRead ? "github.compare.read" : null, allowGithubCommitRead ? "github.commit.read" : null, allowGithubRepoRead ? "github.repo.read" : null, allowGithubWorkflowRunRead ? "github.workflow.run.read" : null, allowGithubWorkflowJobsList ? "github.workflow.jobs.list" : null, allowGithubCheckRunsList ? "github.check.runs.list" : null, allowModelCall ? "model.call" : null, allowProcess ? "process" : null].filter(Boolean), disposition:"manifest_rows_not_inlined_no_tenant_args_results_source_or_secret_values"}},
     approvals:{{required_tools:approvalRequiredTools.slice(), approved_tools:approvedTools.slice(), approval_log_configured:approvalLogPath !== null}},
     secret_scopes:secretScopes.map(function(s) {{ return {{tool:s.tool, credential_mode:s.credential_mode, credential_env:s.credential_env}}; }}),
     named_network_cache:{{configured:namedNetworkCacheDir !== null, cache_mode:namedNetworkCacheMode, max_age_ms:namedNetworkCacheMaxAgeMs, max_entries:namedNetworkCacheMaxEntries}},
@@ -6978,7 +7199,13 @@ const compartment = new Compartment({{
           audit({{type:"tool_invalid_args", tool:name, policy:"denied", phase:"approval", message:safeMessage(e)}});
           throw e;
         }}
-        const approvalArgBytes = enforcePayloadBudget("tool_arg_bytes", name, approvalArgs, maxToolArgBytes);
+        let approvalArgBytes;
+        chargeToolCall = false;
+        try {{
+          approvalArgBytes = enforcePayloadBudget("tool_arg_bytes", name, approvalArgs, maxToolArgBytes);
+        }} finally {{
+          chargeToolCall = true;
+        }}
         requireToolApproval(name, approvalArgs, approvalArgBytes);
       }}
       if (name === "echo" && allowEcho) {{
@@ -7996,6 +8223,7 @@ try {{
         max_event_bytes = max_event_bytes,
         max_tool_arg_bytes = max_tool_arg_bytes,
         max_tool_result_bytes = max_tool_result_bytes,
+        max_tool_calls = max_tool_calls,
         process_output_stream_chunk_bytes = process_output_stream_chunk_bytes,
         tool_timeout_ms = tool_timeout_ms,
         max_state_bytes = max_state_bytes,
@@ -8247,6 +8475,339 @@ pub(crate) fn agent_worker_source_records_js(records: &[(String, String)]) -> St
         .join(",")
 }
 
+const AGENT_NATIVE_GRAPH_MAX_MODULES: usize = 64;
+const AGENT_NATIVE_GRAPH_MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const AGENT_NATIVE_GRAPH_BASE_URL: &str = "cruft-store:///agent/";
+const AGENT_NATIVE_GRAPH_FRAME_MAGIC: &[u8; 4] = b"CNGF";
+const AGENT_NATIVE_GRAPH_FRAME_VERSION: u8 = 1;
+const AGENT_NATIVE_GRAPH_MAX_URL_BYTES: usize = 1024;
+const AGENT_NATIVE_GRAPH_MAX_FRAME_BYTES: usize = AGENT_NATIVE_GRAPH_MAX_SOURCE_BYTES
+    + AGENT_NATIVE_GRAPH_MAX_MODULES * (AGENT_NATIVE_GRAPH_MAX_URL_BYTES + 8)
+    + AGENT_NATIVE_GRAPH_MAX_URL_BYTES
+    + 16;
+const AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX: &str = "--cruft-internal-native-graph-fd=";
+const AGENT_NATIVE_GRAPH_MAX_INHERITED_FD: i32 = 1_048_576;
+const AGENT_NATIVE_GRAPH_SUCCESS_RECEIPT: &[u8] = b"CRUFT-BUILD-WORKER/1\nOK\n";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentNativeGraphDescriptor {
+    entry_url: String,
+    sources: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentNativeGraphAdmissionError {
+    InvalidEntry,
+    InvalidSpecifier,
+    DuplicateSpecifier,
+    ModuleLimit,
+    SourceBudget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentNativeGraphFrameError {
+    InvalidFrame,
+    Bounds,
+    InvalidDescriptor,
+    CarrierUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentNativeGraphSelectorError {
+    InvalidShape,
+    InvalidFd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AgentNativeGraphChildReceiptIntent {
+    stdout: &'static [u8],
+    exit_code: u8,
+}
+
+#[cfg(target_os = "linux")]
+fn create_agent_native_graph_anonymous_carrier(
+    descriptor: &AgentNativeGraphDescriptor,
+) -> Result<std::fs::File, AgentNativeGraphFrameError> {
+    let frame = encode_agent_native_graph_frame(descriptor)?;
+    if frame.len() > AGENT_NATIVE_GRAPH_MAX_FRAME_BYTES {
+        return Err(AgentNativeGraphFrameError::Bounds);
+    }
+    let fd = unsafe {
+        libc::memfd_create(
+            b"cruft-native-graph\0".as_ptr().cast(),
+            libc::MFD_CLOEXEC as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(AgentNativeGraphFrameError::CarrierUnavailable);
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if file.write_all(&frame).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
+        return Err(AgentNativeGraphFrameError::CarrierUnavailable);
+    }
+    Ok(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_agent_native_graph_anonymous_carrier(
+    _descriptor: &AgentNativeGraphDescriptor,
+) -> Result<std::fs::File, AgentNativeGraphFrameError> {
+    Err(AgentNativeGraphFrameError::CarrierUnavailable)
+}
+
+fn read_agent_native_graph_anonymous_carrier(
+    carrier: &std::fs::File,
+) -> Result<AgentNativeGraphDescriptor, AgentNativeGraphFrameError> {
+    let metadata = carrier
+        .metadata()
+        .map_err(|_| AgentNativeGraphFrameError::CarrierUnavailable)?;
+    if metadata.len() as usize > AGENT_NATIVE_GRAPH_MAX_FRAME_BYTES {
+        return Err(AgentNativeGraphFrameError::Bounds);
+    }
+    let mut reader = carrier
+        .try_clone()
+        .map_err(|_| AgentNativeGraphFrameError::CarrierUnavailable)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| AgentNativeGraphFrameError::CarrierUnavailable)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    reader
+        .take((AGENT_NATIVE_GRAPH_MAX_FRAME_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| AgentNativeGraphFrameError::CarrierUnavailable)?;
+    if bytes.len() > AGENT_NATIVE_GRAPH_MAX_FRAME_BYTES {
+        return Err(AgentNativeGraphFrameError::Bounds);
+    }
+    decode_agent_native_graph_frame(&bytes)
+}
+
+fn claim_agent_native_graph_child_fd(
+    args: &mut Vec<String>,
+) -> Result<Option<i32>, AgentNativeGraphSelectorError> {
+    let selector_count = args
+        .iter()
+        .filter(|arg| arg.starts_with(AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX))
+        .count();
+    if selector_count == 0 {
+        return Ok(None);
+    }
+    if selector_count != 1
+        || args.len() != 2
+        || !args[1].starts_with(AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX)
+    {
+        return Err(AgentNativeGraphSelectorError::InvalidShape);
+    }
+    let raw_fd = &args[1][AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX.len()..];
+    if raw_fd.is_empty() || !raw_fd.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(AgentNativeGraphSelectorError::InvalidFd);
+    }
+    let fd = raw_fd
+        .parse::<i32>()
+        .map_err(|_| AgentNativeGraphSelectorError::InvalidFd)?;
+    if !(3..=AGENT_NATIVE_GRAPH_MAX_INHERITED_FD).contains(&fd) {
+        return Err(AgentNativeGraphSelectorError::InvalidFd);
+    }
+    args.truncate(1);
+    Ok(Some(fd))
+}
+
+fn project_agent_native_graph_child_receipt(
+    terminal: NativeModuleGraphTerminal,
+) -> AgentNativeGraphChildReceiptIntent {
+    match terminal {
+        NativeModuleGraphTerminal::Completed => AgentNativeGraphChildReceiptIntent {
+            stdout: AGENT_NATIVE_GRAPH_SUCCESS_RECEIPT,
+            exit_code: 0,
+        },
+        NativeModuleGraphTerminal::Refused | NativeModuleGraphTerminal::Failed => {
+            AgentNativeGraphChildReceiptIntent {
+                stdout: &[],
+                exit_code: 70,
+            }
+        }
+    }
+}
+
+fn agent_native_graph_url(specifier: &str) -> Result<String, AgentNativeGraphAdmissionError> {
+    let Some(relative) = specifier.strip_prefix("./") else {
+        return Err(AgentNativeGraphAdmissionError::InvalidSpecifier);
+    };
+    if relative.is_empty()
+        || relative.split('/').any(|segment| {
+            segment.is_empty() || segment == "." || segment == ".." || segment.contains('\\')
+        })
+    {
+        return Err(AgentNativeGraphAdmissionError::InvalidSpecifier);
+    }
+    Ok(format!("{AGENT_NATIVE_GRAPH_BASE_URL}{relative}"))
+}
+
+fn prepare_agent_native_graph_descriptor(
+    entry_specifier: &str,
+    modules: &[(String, String)],
+) -> Result<AgentNativeGraphDescriptor, AgentNativeGraphAdmissionError> {
+    let entry_url = agent_native_graph_url(entry_specifier)
+        .map_err(|_| AgentNativeGraphAdmissionError::InvalidEntry)?;
+    if modules.is_empty() || modules.len() > AGENT_NATIVE_GRAPH_MAX_MODULES {
+        return Err(AgentNativeGraphAdmissionError::ModuleLimit);
+    }
+    let mut source_bytes = 0usize;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut sources = Vec::with_capacity(modules.len());
+    for (specifier, source) in modules {
+        let url = agent_native_graph_url(specifier)?;
+        if !seen.insert(url.clone()) {
+            return Err(AgentNativeGraphAdmissionError::DuplicateSpecifier);
+        }
+        source_bytes = source_bytes.saturating_add(source.len());
+        if source_bytes > AGENT_NATIVE_GRAPH_MAX_SOURCE_BYTES {
+            return Err(AgentNativeGraphAdmissionError::SourceBudget);
+        }
+        sources.push((url, source.clone()));
+    }
+    if !seen.contains(&entry_url) {
+        return Err(AgentNativeGraphAdmissionError::InvalidEntry);
+    }
+    Ok(AgentNativeGraphDescriptor { entry_url, sources })
+}
+
+fn agent_native_graph_descriptor_is_canonical(
+    descriptor: &AgentNativeGraphDescriptor,
+) -> Result<(), AgentNativeGraphFrameError> {
+    if descriptor.sources.is_empty() || descriptor.sources.len() > AGENT_NATIVE_GRAPH_MAX_MODULES {
+        return Err(AgentNativeGraphFrameError::Bounds);
+    }
+    let canonical_url = |url: &str| {
+        let Some(relative) = url.strip_prefix(AGENT_NATIVE_GRAPH_BASE_URL) else {
+            return false;
+        };
+        !relative.is_empty()
+            && relative.split('/').all(|segment| {
+                !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('\\')
+            })
+    };
+    if !canonical_url(&descriptor.entry_url)
+        || descriptor.entry_url.len() > AGENT_NATIVE_GRAPH_MAX_URL_BYTES
+    {
+        return Err(AgentNativeGraphFrameError::InvalidDescriptor);
+    }
+    let mut total_source_bytes = 0usize;
+    let mut seen = std::collections::BTreeSet::new();
+    for (url, source) in &descriptor.sources {
+        if url.len() > AGENT_NATIVE_GRAPH_MAX_URL_BYTES
+            || !canonical_url(url)
+            || !seen.insert(url.as_str())
+        {
+            return Err(AgentNativeGraphFrameError::InvalidDescriptor);
+        }
+        total_source_bytes = total_source_bytes.saturating_add(source.len());
+        if total_source_bytes > AGENT_NATIVE_GRAPH_MAX_SOURCE_BYTES {
+            return Err(AgentNativeGraphFrameError::Bounds);
+        }
+    }
+    if !seen.contains(descriptor.entry_url.as_str()) {
+        return Err(AgentNativeGraphFrameError::InvalidDescriptor);
+    }
+    Ok(())
+}
+
+fn encode_agent_native_graph_frame(
+    descriptor: &AgentNativeGraphDescriptor,
+) -> Result<Vec<u8>, AgentNativeGraphFrameError> {
+    agent_native_graph_descriptor_is_canonical(descriptor)?;
+    fn push_field(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+    let mut out = Vec::with_capacity(
+        16 + descriptor.entry_url.len()
+            + descriptor
+                .sources
+                .iter()
+                .map(|(url, source)| 8 + url.len() + source.len())
+                .sum::<usize>(),
+    );
+    out.extend_from_slice(AGENT_NATIVE_GRAPH_FRAME_MAGIC);
+    out.push(AGENT_NATIVE_GRAPH_FRAME_VERSION);
+    out.extend_from_slice(&(descriptor.sources.len() as u32).to_le_bytes());
+    push_field(&mut out, &descriptor.entry_url);
+    for (url, source) in &descriptor.sources {
+        push_field(&mut out, url);
+        push_field(&mut out, source);
+    }
+    Ok(out)
+}
+
+fn decode_agent_native_graph_frame(
+    frame: &[u8],
+) -> Result<AgentNativeGraphDescriptor, AgentNativeGraphFrameError> {
+    fn take_u32(frame: &[u8], cursor: &mut usize) -> Result<usize, AgentNativeGraphFrameError> {
+        let end = cursor
+            .checked_add(4)
+            .ok_or(AgentNativeGraphFrameError::Bounds)?;
+        let bytes = frame
+            .get(*cursor..end)
+            .ok_or(AgentNativeGraphFrameError::InvalidFrame)?;
+        *cursor = end;
+        Ok(u32::from_le_bytes(bytes.try_into().expect("four-byte slice")) as usize)
+    }
+    fn take_string(
+        frame: &[u8],
+        cursor: &mut usize,
+        limit: usize,
+    ) -> Result<String, AgentNativeGraphFrameError> {
+        let length = take_u32(frame, cursor)?;
+        if length > limit {
+            return Err(AgentNativeGraphFrameError::Bounds);
+        }
+        let end = cursor
+            .checked_add(length)
+            .ok_or(AgentNativeGraphFrameError::Bounds)?;
+        let bytes = frame
+            .get(*cursor..end)
+            .ok_or(AgentNativeGraphFrameError::InvalidFrame)?;
+        *cursor = end;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| AgentNativeGraphFrameError::InvalidFrame)
+    }
+    if frame.len() < AGENT_NATIVE_GRAPH_FRAME_MAGIC.len() + 5
+        || &frame[..4] != AGENT_NATIVE_GRAPH_FRAME_MAGIC
+        || frame[4] != AGENT_NATIVE_GRAPH_FRAME_VERSION
+    {
+        return Err(AgentNativeGraphFrameError::InvalidFrame);
+    }
+    let mut cursor = 5;
+    let count = take_u32(frame, &mut cursor)?;
+    if count == 0 || count > AGENT_NATIVE_GRAPH_MAX_MODULES {
+        return Err(AgentNativeGraphFrameError::Bounds);
+    }
+    let entry_url = take_string(frame, &mut cursor, AGENT_NATIVE_GRAPH_MAX_URL_BYTES)?;
+    let mut sources = Vec::with_capacity(count);
+    let mut remaining_source_budget = AGENT_NATIVE_GRAPH_MAX_SOURCE_BYTES;
+    for _ in 0..count {
+        let url = take_string(frame, &mut cursor, AGENT_NATIVE_GRAPH_MAX_URL_BYTES)?;
+        let source = take_string(frame, &mut cursor, remaining_source_budget)?;
+        remaining_source_budget = remaining_source_budget.saturating_sub(source.len());
+        sources.push((url, source));
+    }
+    if cursor != frame.len() {
+        return Err(AgentNativeGraphFrameError::InvalidFrame);
+    }
+    let descriptor = AgentNativeGraphDescriptor { entry_url, sources };
+    agent_native_graph_descriptor_is_canonical(&descriptor)?;
+    Ok(descriptor)
+}
+
+fn run_agent_native_graph_kernel(
+    descriptor: AgentNativeGraphDescriptor,
+) -> NativeModuleGraphTerminal {
+    run_native_module_graph_in_fresh_compartment(NativeModuleGraphRequest {
+        entry_url: descriptor.entry_url,
+        sources: descriptor.sources,
+    })
+}
+
 pub(crate) fn agent_validate_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
         && run_id.len() <= 128
@@ -8291,6 +8852,141 @@ pub(crate) fn agent_first_unadmitted_literal_import_value(
         rest = after_comma;
     }
     None
+}
+
+pub(crate) fn agent_source_has_dynamic_import(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'\"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            _ if source[i..].starts_with("import")
+                && (i == 0 || !is_agent_identifier_byte(bytes[i - 1]))
+
+                && agent_previous_nonwhitespace_byte(bytes, i) != Some(b'.') =>
+            {
+                let after = agent_skip_whitespace_and_comments(bytes, i + "import".len());
+                if bytes.get(after) == Some(&b'(') {
+                    return true;
+                }
+                i = after;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+pub(crate) fn agent_source_has_static_import_declaration(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            _ if source[i..].starts_with("import")
+                && (i == 0 || !is_agent_identifier_byte(bytes[i - 1]))
+                && agent_previous_nonwhitespace_byte(bytes, i) != Some(b'.') =>
+            {
+                let after = agent_skip_whitespace_and_comments(bytes, i + "import".len());
+                if bytes.get(after) != Some(&b'(') && bytes.get(after) != Some(&b'.') {
+                    return true;
+                }
+                i = after;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn is_agent_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
+}
+
+fn agent_previous_nonwhitespace_byte(bytes: &[u8], mut before: usize) -> Option<u8> {
+    while before > 0 {
+        before -= 1;
+        if !bytes[before].is_ascii_whitespace() {
+            return Some(bytes[before]);
+        }
+    }
+    None
+}
+
+fn agent_skip_whitespace_and_comments(bytes: &[u8], mut at: usize) -> usize {
+    loop {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b'/') && bytes.get(at + 1) == Some(&b'/') {
+            at += 2;
+            while at < bytes.len() && bytes[at] != b'\n' {
+                at += 1;
+            }
+            continue;
+        }
+        if bytes.get(at) == Some(&b'/') && bytes.get(at + 1) == Some(&b'*') {
+            at += 2;
+            while at + 1 < bytes.len() && !(bytes[at] == b'*' && bytes[at + 1] == b'/') {
+                at += 1;
+            }
+            at = (at + 2).min(bytes.len());
+            continue;
+        }
+        return at;
+    }
 }
 
 fn parse_agent_string_literal(source: &str) -> Option<(String, &str)> {
@@ -8354,6 +9050,61 @@ pub(crate) fn append_agent_post_turn_failure(audit_log: &str, reason: &str, mess
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct AgentAuditTerminalFailure {
+    reason: String,
+    message: Option<String>,
+}
+
+fn agent_audit_json_string_field(line: &str, field: &str) -> Option<String> {
+    let marker = format!("\"{field}\":\"");
+    let mut chars = line.get(line.find(&marker)? + marker.len()..)?.chars();
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(value),
+            '\\' => match chars.next()? {
+                '"' => value.push('"'),
+                '\\' => value.push('\\'),
+                '/' => value.push('/'),
+                'b' => value.push('\u{0008}'),
+                'f' => value.push('\u{000c}'),
+                'n' => value.push('\n'),
+                'r' => value.push('\r'),
+                't' => value.push('\t'),
+
+                'u' => {
+                    value.push_str("\\u");
+                    for _ in 0..4 {
+                        value.push(chars.next()?);
+                    }
+                }
+                _ => return None,
+            },
+            _ => value.push(ch),
+        }
+    }
+    None
+}
+
+fn agent_audit_terminal_failure(audit_log: &str) -> Option<AgentAuditTerminalFailure> {
+    let audit = std::fs::read_to_string(audit_log).ok()?;
+    let mut lines = audit.lines().rev();
+    let terminal = lines.find(|line| {
+        if !line.contains("\"type\":\"run_end\"") || !line.contains("\"status\":\"error\"") {
+            return false;
+        }
+        agent_audit_json_string_field(line, "reason").is_some()
+    })?;
+    let reason = agent_audit_json_string_field(terminal, "reason")?;
+    let message = lines.find_map(|line| {
+        line.contains("\"status\":\"error\"")
+            .then(|| agent_audit_json_string_field(line, "message"))
+            .flatten()
+    });
+    Some(AgentAuditTerminalFailure { reason, message })
+}
+
 pub(crate) fn append_agent_module_denial(audit_log: &str, specifier: &str, binding: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -8364,17 +9115,16 @@ pub(crate) fn append_agent_module_denial(audit_log: &str, specifier: &str, bindi
             f,
             "{{\"type\":\"module_policy\",\"package_imports\":\"explicit_package_graph_caps\"}}"
         );
-        let _ = writeln!(
-            f,
-            "{{\"type\":\"module_denial\",\"specifier\":{},\"binding\":{},\"policy\":\"denied\",\"reason\":\"specifier_not_admitted\"}}",
-            json_string_literal(specifier),
-            json_string_literal(binding)
-        );
+        let _ = writeln!(f, "{}", agent_module_denial_record(specifier, binding));
         let _ = writeln!(
             f,
             "{{\"type\":\"run_end\",\"status\":\"error\",\"reason\":\"module_denied\"}}"
         );
     }
+}
+
+fn agent_module_denial_record(_specifier: &str, _binding: &str) -> &'static str {
+    "{\"type\":\"module_denial\",\"specifier\":\"redacted\",\"binding\":\"redacted\",\"policy\":\"denied\",\"reason\":\"specifier_not_admitted\"}"
 }
 
 pub(crate) fn append_agent_unsupported_control(audit_log: &str, control: &str, reason: &str) {
@@ -8444,5 +9194,484 @@ pub(crate) fn run_agent_harness_child(
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod native_graph_admission_tests {
+    use super::*;
+
+    #[test]
+    fn worker_terminal_failure_projects_the_last_safe_error_message() {
+        let path = std::env::temp_dir().join(format!(
+            "cruft-agent-terminal-failure-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"run_start\",\"status\":\"ok\"}\n",
+                "{\"type\":\"exception\",\"status\":\"error\",\"message\":\"auditControls is not a function: \\\"details\\\"\"}\n",
+                "{\"type\":\"run_end\",\"status\":\"error\",\"reason\":\"exception\"}\n"
+            ),
+        )
+        .expect("write audit");
+        let failure = agent_audit_terminal_failure(path.to_str().expect("utf8 path"));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            failure,
+            Some(AgentAuditTerminalFailure {
+                reason: "exception".to_string(),
+                message: Some("auditControls is not a function: \"details\"".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn prepares_a_closed_path_free_native_graph_descriptor() {
+        let descriptor = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[
+                (
+                    "./main.mjs".to_string(),
+                    "import { value } from './leaf.mjs'; export { value };".to_string(),
+                ),
+                (
+                    "./leaf.mjs".to_string(),
+                    "export const value = 1;".to_string(),
+                ),
+            ],
+        )
+        .expect("declared graph admits");
+        assert_eq!(descriptor.entry_url, "cruft-store:///agent/main.mjs");
+        assert_eq!(descriptor.sources.len(), 2);
+        assert!(descriptor
+            .sources
+            .iter()
+            .all(|(url, _)| url.starts_with(AGENT_NATIVE_GRAPH_BASE_URL)));
+    }
+
+    #[test]
+    fn native_graph_descriptor_refuses_path_escape_duplicate_and_missing_entry() {
+        assert_eq!(
+            prepare_agent_native_graph_descriptor(
+                "../main.mjs",
+                &[("./main.mjs".to_string(), "export {};".to_string())],
+            ),
+            Err(AgentNativeGraphAdmissionError::InvalidEntry)
+        );
+        assert_eq!(
+            prepare_agent_native_graph_descriptor(
+                "./main.mjs",
+                &[
+                    ("./main.mjs".to_string(), "export {};".to_string()),
+                    ("./main.mjs".to_string(), "export {};".to_string()),
+                ],
+            ),
+            Err(AgentNativeGraphAdmissionError::DuplicateSpecifier)
+        );
+        assert_eq!(
+            prepare_agent_native_graph_descriptor(
+                "./missing.mjs",
+                &[("./main.mjs".to_string(), "export {};".to_string())],
+            ),
+            Err(AgentNativeGraphAdmissionError::InvalidEntry)
+        );
+    }
+
+    #[test]
+    fn unadmitted_module_audit_record_redacts_tenant_identifiers() {
+        let record = agent_module_denial_record("./tenant-secret-module.mjs", "tokenValue");
+        assert!(record.contains("\"policy\":\"denied\""));
+        assert!(record.contains("\"specifier\":\"redacted\""));
+        assert!(!record.contains("tenant-secret-module"));
+        assert!(!record.contains("tokenValue"));
+    }
+
+    #[test]
+    fn native_graph_kernel_completes_a_closed_three_node_graph() {
+        let descriptor = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[
+                (
+                    "./main.mjs".to_string(),
+                    "import { value } from './leaf.mjs'; export { value };".to_string(),
+                ),
+                (
+                    "./leaf.mjs".to_string(),
+                    "import { value } from './third.mjs'; export { value };".to_string(),
+                ),
+                (
+                    "./third.mjs".to_string(),
+                    "export const value = 1;".to_string(),
+                ),
+            ],
+        )
+        .expect("closed graph admits");
+
+        let terminal = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || run_agent_native_graph_kernel(descriptor))
+            .expect("kernel witness thread starts")
+            .join()
+            .expect("kernel witness thread completes");
+        assert_eq!(terminal, NativeModuleGraphTerminal::Completed);
+    }
+
+    #[test]
+    fn native_graph_kernel_projects_malformed_source_to_a_category() {
+        let descriptor = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[("./main.mjs".to_string(), "export const = ;".to_string())],
+        )
+        .expect("source bytes are admitted independently of parsing");
+        let terminal = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || run_agent_native_graph_kernel(descriptor))
+            .expect("kernel witness thread starts")
+            .join()
+            .expect("kernel witness thread completes");
+        assert_eq!(terminal, NativeModuleGraphTerminal::Failed);
+    }
+
+    #[test]
+    fn native_graph_host_frame_round_trips_only_canonical_graph_data() {
+        let descriptor = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[
+                (
+                    "./main.mjs".to_string(),
+                    "import { value } from './leaf.mjs'; export { value };".to_string(),
+                ),
+                (
+                    "./leaf.mjs".to_string(),
+                    "export const value = 1;".to_string(),
+                ),
+            ],
+        )
+        .expect("declared graph admits");
+        let frame = encode_agent_native_graph_frame(&descriptor).expect("frame encodes");
+        let decoded = decode_agent_native_graph_frame(&frame).expect("frame decodes");
+        assert_eq!(decoded, descriptor);
+    }
+
+    #[test]
+    fn native_graph_host_frame_refuses_wrong_magic_trailing_and_noncanonical_url() {
+        let descriptor = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[("./main.mjs".to_string(), "export {};".to_string())],
+        )
+        .expect("declared graph admits");
+        let frame = encode_agent_native_graph_frame(&descriptor).expect("frame encodes");
+        let mut wrong_magic = frame.clone();
+        wrong_magic[0] ^= 1;
+        assert_eq!(
+            decode_agent_native_graph_frame(&wrong_magic),
+            Err(AgentNativeGraphFrameError::InvalidFrame)
+        );
+        let mut trailing = frame;
+        trailing.push(0);
+        assert_eq!(
+            decode_agent_native_graph_frame(&trailing),
+            Err(AgentNativeGraphFrameError::InvalidFrame)
+        );
+        let noncanonical = AgentNativeGraphDescriptor {
+            entry_url: "file:///secret/main.mjs".to_string(),
+            sources: vec![(
+                "file:///secret/main.mjs".to_string(),
+                "export {};".to_string(),
+            )],
+        };
+        assert_eq!(
+            encode_agent_native_graph_frame(&noncanonical),
+            Err(AgentNativeGraphFrameError::InvalidDescriptor)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_graph_anonymous_carrier_round_trips_and_defaults_to_close_on_exec() {
+        let descriptor = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[(
+                "./main.mjs".to_string(),
+                "export const value = 1;".to_string(),
+            )],
+        )
+        .expect("declared graph admits");
+        let carrier = create_agent_native_graph_anonymous_carrier(&descriptor)
+            .expect("anonymous carrier creates");
+        let flags = unsafe { libc::fcntl(carrier.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        assert_eq!(
+            read_agent_native_graph_anonymous_carrier(&carrier).expect("carrier decodes"),
+            descriptor
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_graph_anonymous_carrier_refuses_corruption() {
+        let descriptor = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[("./main.mjs".to_string(), "export {};".to_string())],
+        )
+        .expect("declared graph admits");
+        let carrier = create_agent_native_graph_anonymous_carrier(&descriptor)
+            .expect("anonymous carrier creates");
+        let mut writer = carrier.try_clone().expect("carrier clone");
+        writer.seek(SeekFrom::Start(0)).expect("rewind clone");
+        writer.write_all(b"BAD!").expect("corrupt magic");
+        assert_eq!(
+            read_agent_native_graph_anonymous_carrier(&carrier),
+            Err(AgentNativeGraphFrameError::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn native_graph_child_selector_claims_and_removes_only_exact_shape() {
+        let mut args = vec![
+            "cruft".to_string(),
+            format!("{AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX}17"),
+        ];
+        assert_eq!(claim_agent_native_graph_child_fd(&mut args), Ok(Some(17)));
+        assert_eq!(args, vec!["cruft"]);
+
+        let mut ordinary = vec!["cruft".to_string(), "script.js".to_string()];
+        assert_eq!(claim_agent_native_graph_child_fd(&mut ordinary), Ok(None));
+        assert_eq!(ordinary, vec!["cruft", "script.js"]);
+    }
+
+    #[test]
+    fn native_graph_child_selector_refuses_mixed_duplicate_and_invalid_fd() {
+        let mut mixed = vec![
+            "cruft".to_string(),
+            format!("{AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX}3"),
+            "script.js".to_string(),
+        ];
+        assert_eq!(
+            claim_agent_native_graph_child_fd(&mut mixed),
+            Err(AgentNativeGraphSelectorError::InvalidShape)
+        );
+        let mut duplicate = vec![
+            "cruft".to_string(),
+            format!("{AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX}3"),
+            format!("{AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX}4"),
+        ];
+        assert_eq!(
+            claim_agent_native_graph_child_fd(&mut duplicate),
+            Err(AgentNativeGraphSelectorError::InvalidShape)
+        );
+        for value in ["0", "2", "-3", " 3", "999999999999999999999"] {
+            let mut args = vec![
+                "cruft".to_string(),
+                format!("{AGENT_NATIVE_GRAPH_INTERNAL_FD_PREFIX}{value}"),
+            ];
+            assert_eq!(
+                claim_agent_native_graph_child_fd(&mut args),
+                Err(AgentNativeGraphSelectorError::InvalidFd)
+            );
+        }
+    }
+
+    #[test]
+    fn native_graph_receipt_projection_reuses_only_c7_3_success_bytes() {
+        assert_eq!(
+            project_agent_native_graph_child_receipt(NativeModuleGraphTerminal::Completed),
+            AgentNativeGraphChildReceiptIntent {
+                stdout: b"CRUFT-BUILD-WORKER/1\nOK\n",
+                exit_code: 0,
+            }
+        );
+        for terminal in [
+            NativeModuleGraphTerminal::Refused,
+            NativeModuleGraphTerminal::Failed,
+        ] {
+            assert_eq!(
+                project_agent_native_graph_child_receipt(terminal),
+                AgentNativeGraphChildReceiptIntent {
+                    stdout: &[],
+                    exit_code: 70,
+                }
+            );
+        }
+    }
+
+    fn run_native_graph_fixture(
+        descriptor: AgentNativeGraphDescriptor,
+    ) -> NativeModuleGraphTerminal {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || run_agent_native_graph_kernel(descriptor))
+            .expect("native graph fixture thread starts")
+            .join()
+            .expect("native graph fixture thread completes")
+    }
+
+    #[test]
+    fn native_graph_kernel_refuses_missing_edge_and_scope_escape_without_details() {
+        let missing_edge = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[(
+                "./main.mjs".to_string(),
+                "import './missing.mjs'; export {};".to_string(),
+            )],
+        )
+        .expect("declared entry admits before graph link");
+        assert_eq!(
+            run_native_graph_fixture(missing_edge),
+            NativeModuleGraphTerminal::Failed
+        );
+
+        let scope_escape = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[(
+                "./main.mjs".to_string(),
+                "import '../outside.mjs'; export {};".to_string(),
+            )],
+        )
+        .expect("declared entry admits before graph link");
+        assert_eq!(
+            run_native_graph_fixture(scope_escape),
+            NativeModuleGraphTerminal::Failed
+        );
+    }
+
+    #[test]
+    fn native_graph_kernel_records_a_finite_declared_static_cycle_categorically() {
+        let cycle = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[
+                (
+                    "./main.mjs".to_string(),
+                    "import './leaf.mjs'; export const main = 1;".to_string(),
+                ),
+                (
+                    "./leaf.mjs".to_string(),
+                    "import './main.mjs'; export const leaf = 2;".to_string(),
+                ),
+            ],
+        )
+        .expect("closed cycle admits as declared source records");
+        assert_eq!(
+            run_native_graph_fixture(cycle),
+            NativeModuleGraphTerminal::Completed
+        );
+    }
+
+    #[test]
+    fn native_graph_kernel_does_not_complete_an_undeclared_dynamic_import() {
+        let dynamic_request = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[(
+                "./main.mjs".to_string(),
+                "await import('not-a-real-module'); export {};".to_string(),
+            )],
+        )
+        .expect("fixed source record admits before runtime resolution");
+        assert_eq!(
+            run_native_graph_fixture(dynamic_request),
+            NativeModuleGraphTerminal::Failed
+        );
+    }
+
+    #[test]
+    fn agent_dynamic_import_lexical_gate_recognizes_keyword_forms_only() {
+        for source in [
+            "await import('declared-later.mjs');",
+            "await import /* inert gap */ ('declared-later.mjs');",
+            "await import // inert gap\n ('declared-later.mjs');",
+        ] {
+            assert!(
+                agent_source_has_dynamic_import(source),
+                "expected dynamic import in {source:?}"
+            );
+        }
+        for source in [
+            "const text = \"import('not-code')\";",
+            "// import('not-code')\nexport {};",
+            "/* import('not-code') */ export {};",
+            "obj . import('member-call');",
+            "important('identifier-lookalike');",
+        ] {
+            assert!(
+                !agent_source_has_dynamic_import(source),
+                "unexpected dynamic import in {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_graph_kernel_maps_a_declared_relative_dynamic_dependency() {
+        let dynamic_request = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[
+                (
+                    "./main.mjs".to_string(),
+                    "await import('./leaf.mjs'); export {};".to_string(),
+                ),
+                (
+                    "./leaf.mjs".to_string(),
+                    "export const fixed = 1;".to_string(),
+                ),
+            ],
+        )
+        .expect("fixed declared source records admit before runtime resolution");
+        assert_eq!(
+            run_native_graph_fixture(dynamic_request),
+            NativeModuleGraphTerminal::Completed
+        );
+    }
+
+    #[test]
+    fn native_graph_kernel_does_not_fall_back_to_dynamic_builtin_resolution() {
+        let dynamic_builtin = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[(
+                "./main.mjs".to_string(),
+                "await import('node:fs'); export {};".to_string(),
+            )],
+        )
+        .expect("fixed source record admits before runtime resolution");
+        assert_eq!(
+            run_native_graph_fixture(dynamic_builtin),
+            NativeModuleGraphTerminal::Failed
+        );
+    }
+
+    #[test]
+    fn native_graph_kernel_does_not_fall_back_to_static_builtin_resolution() {
+        let static_builtin = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[(
+                "./main.mjs".to_string(),
+                "import 'node:fs'; export {};".to_string(),
+            )],
+        )
+        .expect("fixed source record admits before runtime resolution");
+        assert_eq!(
+            run_native_graph_fixture(static_builtin),
+            NativeModuleGraphTerminal::Failed
+        );
+    }
+
+    #[test]
+    fn native_graph_kernel_does_not_fall_back_to_static_bare_package_resolution() {
+        let static_bare = prepare_agent_native_graph_descriptor(
+            "./main.mjs",
+            &[(
+                "./main.mjs".to_string(),
+                "import 'not-a-real-package'; export {};".to_string(),
+            )],
+        )
+        .expect("fixed source record admits before runtime resolution");
+        assert_eq!(
+            run_native_graph_fixture(static_bare),
+            NativeModuleGraphTerminal::Failed
+        );
     }
 }

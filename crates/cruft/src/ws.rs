@@ -1,10 +1,10 @@
 
 use crate::register::{make_callable, new_object, register_method};
-use rusty_js_runtime::value::ObjectRef;
-use rusty_js_runtime::{AgentId, Runtime, RuntimeError, Value};
+use rusty_js_runtime::value::{Object, ObjectRef};
+use rusty_js_runtime::{AgentId, HostEnqueuePhase, Runtime, RuntimeError, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const ACCEPTED_SLOT: &str = "__cruft_ws_accepted";
@@ -38,6 +38,7 @@ struct ActiveWsSession {
     realm: usize,
     session_object: ObjectRef,
     handlers: Option<ObjectRef>,
+    global_event_target: bool,
     role: WsRole,
     read_buffer: Vec<u8>,
     limits: rusty_websocket::FrameLimits,
@@ -83,6 +84,17 @@ fn ws_perf_every() -> u64 {
 
 fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn session_readiness_wake(rt: &Runtime) -> rusty_sockets::AsyncListenerWake {
+    let wake = rt.agent_wake_handle();
+    Arc::new(move || {
+        let (lock, cv) = &*wake;
+        if let Ok(mut generation) = lock.lock() {
+            *generation = generation.wrapping_add(1);
+            cv.notify_all();
+        }
+    })
 }
 
 fn ws_perf_add(update: impl FnOnce(&mut WsPerfStats)) {
@@ -335,7 +347,70 @@ fn ws_emit_handler(
     };
     let cb = rt.object_get(handlers, name);
     if rt.is_callable(&cb) {
-        let _ = rt.call_function(cb, Value::Object(handlers), args)?;
+        crate::host_callback::deliver_user_callback(rt, cb, Value::Object(handlers), args, None)?;
+    }
+    Ok(())
+}
+
+fn ws_dispatch_global_event(
+    rt: &mut Runtime,
+    socket: ObjectRef,
+    name: &str,
+    event: Value,
+) -> Result<(), RuntimeError> {
+    if let Value::Object(event) = &event {
+        rt.object_set(
+            *event,
+            "type".into(),
+            Value::String(Rc::new(rusty_js_runtime::value::JsString::from(name))),
+        );
+    }
+    let property = format!("on{name}");
+    let callback = rt.object_get(socket, &property);
+    if rt.is_callable(&callback) {
+        crate::host_callback::deliver_user_callback(
+            rt,
+            callback,
+            Value::Object(socket),
+            vec![event.clone()],
+            None,
+        )?;
+    }
+    let listeners = match rt.object_get(socket, "__cruft_ws_listeners") {
+        Value::Object(listeners) => listeners,
+        _ => return Ok(()),
+    };
+    let callbacks = match rt.object_get(listeners, name) {
+        Value::Object(callbacks) => callbacks,
+        _ => return Ok(()),
+    };
+    for index in 0..rt.array_length(callbacks) {
+        let callback = rt.object_get(callbacks, &index.to_string());
+        if rt.is_callable(&callback) {
+            crate::host_callback::deliver_user_callback(
+                rt,
+                callback,
+                Value::Object(socket),
+                vec![event.clone()],
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn ws_emit_session(
+    rt: &mut Runtime,
+    handlers: Option<ObjectRef>,
+    socket: ObjectRef,
+    global_event_target: bool,
+    name: &str,
+    handler_args: Vec<Value>,
+    event: Value,
+) -> Result<(), RuntimeError> {
+    ws_emit_handler(rt, handlers, name, handler_args)?;
+    if global_event_target {
+        ws_dispatch_global_event(rt, socket, name, event)?;
     }
     Ok(())
 }
@@ -526,6 +601,12 @@ fn make_session_object(
     config: &WsSessionConfig,
 ) -> ObjectRef {
     let session = new_object(rt);
+    let listeners = rt.alloc_object(Object::new_ordinary());
+    rt.object_set(
+        session,
+        "__cruft_ws_listeners".into(),
+        Value::Object(listeners),
+    );
     rt.object_set(session, "readyState".into(), Value::Number(1.0));
     let limits = config.limits;
     rt.object_set(
@@ -541,6 +622,51 @@ fn make_session_object(
                 rusty_js_runtime::value::JsString::from(String::new()),
             ))),
     );
+    register_method(rt, session, "addEventListener", move |rt, args| {
+        let name = args.first().and_then(value_to_string).unwrap_or_default();
+        let callback = args.get(1).cloned().unwrap_or(Value::Undefined);
+        if !rt.is_callable(&callback) {
+            return Ok(Value::Undefined);
+        }
+        let callbacks = match rt.object_get(listeners, &name) {
+            Value::Object(callbacks) => callbacks,
+            _ => {
+                let callbacks = rt.alloc_object(Object::new_array());
+                rt.object_set(listeners, name, Value::Object(callbacks));
+                callbacks
+            }
+        };
+        let next = rt.array_length(callbacks);
+        rt.object_set(callbacks, next.to_string(), callback);
+        Ok(Value::Undefined)
+    });
+    register_method(rt, session, "removeEventListener", move |rt, args| {
+        let name = args.first().and_then(value_to_string).unwrap_or_default();
+        let callback = args.get(1).cloned().unwrap_or(Value::Undefined);
+        let Value::Object(callbacks) = rt.object_get(listeners, &name) else {
+            return Ok(Value::Undefined);
+        };
+        for index in 0..rt.array_length(callbacks) {
+            let key = index.to_string();
+            if rt.object_get(callbacks, &key) == callback {
+                rt.object_set(callbacks, key, Value::Undefined);
+                break;
+            }
+        }
+        Ok(Value::Undefined)
+    });
+    register_method(rt, session, "dispatchEvent", move |rt, args| {
+        let event = args.first().cloned().unwrap_or(Value::Undefined);
+        let name = match &event {
+            Value::Object(event) => value_to_string(&rt.object_get(*event, "type")),
+            _ => None,
+        }
+        .unwrap_or_default();
+        if let Value::Object(socket) = rt.current_this() {
+            ws_dispatch_global_event(rt, socket, &name, event)?;
+        }
+        Ok(Value::Boolean(true))
+    });
     register_method(rt, session, "sendText", move |rt, args| {
         if is_session_closed(rt, stream_id) {
             return Err(RuntimeError::TypeError(
@@ -564,6 +690,15 @@ fn make_session_object(
             .map_err(|e| RuntimeError::TypeError(format!("cruft:ws.sendText: {e:?}")))?;
         ws_perf_add(|stats| stats.write_ns += elapsed_ns(write_start));
         Ok(Value::Undefined)
+    });
+    register_method(rt, session, "send", |rt, args| {
+        let Value::Object(socket) = rt.current_this() else {
+            return Err(RuntimeError::TypeError(
+                "cruft:ws.send: invalid receiver".into(),
+            ));
+        };
+        let send_text = rt.object_get(socket, "sendText");
+        rt.call_function(send_text, Value::Object(socket), args.to_vec())
     });
     register_method(rt, session, "sendBytes", move |rt, args| {
         if is_session_closed(rt, stream_id) {
@@ -668,6 +803,7 @@ pub(crate) fn register_server_session(
             realm,
             session_object,
             handlers,
+            global_event_target: false,
             role: WsRole::Server,
             read_buffer: Vec::new(),
             limits: config.limits,
@@ -685,6 +821,7 @@ fn connect_websocket(
     rt: &mut Runtime,
     url: &Value,
     handlers_arg: Option<&Value>,
+    global_event_target: bool,
 ) -> Result<Value, RuntimeError> {
     let Some(url) = value_to_string(url) else {
         return Err(RuntimeError::TypeError(
@@ -797,6 +934,7 @@ fn connect_websocket(
             realm: rt.current_realm,
             session_object,
             handlers,
+            global_event_target,
             role: WsRole::Client,
             read_buffer: initial_read_buffer,
             limits: config.limits,
@@ -804,8 +942,61 @@ fn connect_websocket(
             closed: false,
         }));
     });
-    ws_emit_handler(rt, handlers, "open", vec![Value::Object(session_object)])?;
+    if global_event_target {
+        rt.enqueue_host_phase_rooted(
+            HostEnqueuePhase::HostCompletionMacrotask,
+            "websocket open",
+            vec![session_object],
+            move |rt| {
+                let event = new_object(rt);
+                ws_dispatch_global_event(rt, session_object, "open", Value::Object(event))
+            },
+        );
+    } else {
+        ws_emit_handler(rt, handlers, "open", vec![Value::Object(session_object)])?;
+    }
     Ok(Value::Object(session_object))
+}
+
+fn permission_denied_websocket(rt: &mut Runtime) -> ObjectRef {
+    let socket = new_object(rt);
+    rt.object_set(socket, "readyState".into(), Value::Number(3.0));
+    let listeners = rt.alloc_object(Object::new_array());
+    rt.object_set(
+        socket,
+        "__ws_permission_error_listeners".into(),
+        Value::Object(listeners),
+    );
+    register_method(rt, socket, "addEventListener", move |rt, args| {
+        let event = args.first().and_then(value_to_string).unwrap_or_default();
+        let callback = args.get(1).cloned().unwrap_or(Value::Undefined);
+        if event == "error" && rt.is_callable(&callback) {
+            let next = rt.array_length(listeners);
+            rt.object_set(listeners, next.to_string(), callback);
+        }
+        Ok(Value::Undefined)
+    });
+    rt.enqueue_host_phase_rooted(
+        HostEnqueuePhase::HostCompletionMacrotask,
+        "websocket permission denial",
+        vec![socket, listeners],
+        move |rt| {
+            for index in 0..rt.array_length(listeners) {
+                let callback = rt.object_get(listeners, &index.to_string());
+                if rt.is_callable(&callback) {
+                    crate::host_callback::deliver_user_callback(
+                        rt,
+                        callback,
+                        Value::Object(socket),
+                        vec![Value::Undefined],
+                        None,
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    );
+    socket
 }
 
 pub fn collect_roots(roots: &mut Vec<ObjectRef>) {
@@ -860,6 +1051,7 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
         Option<ObjectRef>,
         WsRole,
         bool,
+        bool,
     )> = WS_SESSIONS.with(|sessions| {
         sessions
             .borrow()
@@ -874,13 +1066,16 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
                         session.session_object,
                         session.handlers,
                         session.role,
+                        session.global_event_target,
                         !session.read_buffer.is_empty(),
                     ))
                 })
             })
             .collect()
     });
-    for (idx, stream_id, realm, session_object, handlers, role, has_buffer) in sessions {
+    for (idx, stream_id, realm, session_object, handlers, role, global_event_target, has_buffer) in
+        sessions
+    {
         let _ = rusty_sockets::stream_set_nonblocking(stream_id, true);
         let read_start = Instant::now();
         let mut read = rusty_sockets::stream_try_read(stream_id, 65536);
@@ -975,11 +1170,14 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
                         ))),
                     );
                     rt.object_set(event, "clean".into(), Value::Boolean(false));
-                    ws_emit_handler(
+                    ws_emit_session(
                         rt,
                         handlers,
+                        session_object,
+                        global_event_target,
                         "close",
                         vec![Value::Object(session_object), Value::Object(event)],
+                        Value::Object(event),
                     )?;
                     rt.exit_realm(prior);
                     return Ok(true);
@@ -1006,15 +1204,19 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
                                     text,
                                 ))),
                             );
+                            rt.object_set(msg, "data".into(), rt.object_get(msg, "text"));
                             ws_perf_add(|stats| {
                                 stats.materialize_ns += elapsed_ns(materialize_start)
                             });
                             let callback_start = Instant::now();
-                            ws_emit_handler(
+                            ws_emit_session(
                                 rt,
                                 handlers,
+                                session_object,
+                                global_event_target,
                                 "message",
                                 vec![Value::Object(session_object), Value::Object(msg)],
+                                Value::Object(msg),
                             )?;
                             ws_perf_add(|stats| stats.callback_ns += elapsed_ns(callback_start));
                             ws_perf_note_message();
@@ -1026,11 +1228,14 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
                                 stats.materialize_ns += elapsed_ns(materialize_start)
                             });
                             let callback_start = Instant::now();
-                            ws_emit_handler(
+                            ws_emit_session(
                                 rt,
                                 handlers,
+                                session_object,
+                                global_event_target,
                                 "message",
                                 vec![Value::Object(session_object), Value::Object(msg)],
+                                Value::Object(msg),
                             )?;
                             ws_perf_add(|stats| stats.callback_ns += elapsed_ns(callback_start));
                             ws_perf_note_message();
@@ -1044,20 +1249,26 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
                                 let _ = rusty_sockets::stream_write_all(stream_id, &bytes);
                             }
                             let msg = make_bytes_message(rt, "ping", &message.payload);
-                            ws_emit_handler(
+                            ws_emit_session(
                                 rt,
                                 handlers,
+                                session_object,
+                                global_event_target,
                                 "ping",
                                 vec![Value::Object(session_object), Value::Object(msg)],
+                                Value::Object(msg),
                             )?;
                         }
                         rusty_websocket::Opcode::Pong => {
                             let msg = make_bytes_message(rt, "pong", &message.payload);
-                            ws_emit_handler(
+                            ws_emit_session(
                                 rt,
                                 handlers,
+                                session_object,
+                                global_event_target,
                                 "pong",
                                 vec![Value::Object(session_object), Value::Object(msg)],
+                                Value::Object(msg),
                             )?;
                         }
                         rusty_websocket::Opcode::Close => {
@@ -1090,11 +1301,14 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
                                 ))),
                             );
                             rt.object_set(event, "clean".into(), Value::Boolean(true));
-                            ws_emit_handler(
+                            ws_emit_session(
                                 rt,
                                 handlers,
+                                session_object,
+                                global_event_target,
                                 "close",
                                 vec![Value::Object(session_object), Value::Object(event)],
+                                Value::Object(event),
                             )?;
                         }
                         _ => {}
@@ -1109,7 +1323,13 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
                 mark_session_closed(rt, stream_id);
                 return Ok(true);
             }
-            Ok(None) => {}
+            Ok(None) => {
+
+                let _ = rusty_sockets::stream_register_readable_indefinitely_with_waker(
+                    stream_id,
+                    session_readiness_wake(rt),
+                );
+            }
             Err(_) => {
                 let _ = rusty_sockets::handle_close(stream_id);
                 mark_session_closed(rt, stream_id);
@@ -1130,7 +1350,7 @@ pub fn install_canonical(rt: &mut Runtime) {
     });
     register_method(rt, ns, "connectWebSocket", |rt, args| {
         let url = args.first().unwrap_or(&Value::Undefined);
-        connect_websocket(rt, url, args.get(1))
+        connect_websocket(rt, url, args.get(1), false)
     });
     register_method(rt, ns, "isUpgradeRequest", |rt, args| {
         let request = args.first().unwrap_or(&Value::Undefined);
@@ -1142,6 +1362,19 @@ pub fn install_canonical(rt: &mut Runtime) {
     install_error_class(rt, ns, "WebSocketResourceError");
 
     rt.define_global_property("__cruft_ws", Value::Object(ns));
+
+    let websocket = crate::register::make_callable(rt, "WebSocket", |rt, args| {
+        if crate::permission::enabled() && !crate::permission::has("net", None) {
+            return Ok(Value::Object(permission_denied_websocket(rt)));
+        }
+        let url = args.first().unwrap_or(&Value::Undefined);
+        connect_websocket(rt, url, args.get(1), true)
+    });
+    rt.define_global_property("WebSocket", Value::Object(websocket));
+
+    if let Value::Object(http) = rt.global_get("http") {
+        rt.object_set(http, "WebSocket".into(), Value::Object(websocket));
+    }
 }
 
 #[cfg(test)]
@@ -1195,6 +1428,7 @@ mod tests {
                 realm: rt_b.current_realm,
                 session_object: session_b,
                 handlers: None,
+                global_event_target: false,
                 role: WsRole::Server,
                 read_buffer: Vec::new(),
                 limits: super::SERVER_FRAME_LIMITS,

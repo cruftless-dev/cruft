@@ -1,8 +1,18 @@
 
+use rusty_x509::Certificate;
 use std::convert::TryFrom;
 
 pub const MAX_PLAINTEXT_LEN: usize = 1 << 14;
 pub const MAX_CIPHERTEXT_LEN: usize = (1 << 14) + 256;
+
+pub fn check_record_sequence(sequence: u64) -> Result<(), TlsError> {
+    if sequence == u64::MAX {
+        return Err(TlsError::SignatureFail(
+            "TLS record sequence exhausted".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentType {
@@ -52,11 +62,26 @@ pub enum TlsError {
     FragmentTooLong(usize),
     InvalidAlert,
     TrustAnchorNotFound,
+
     NoIssuerFound,
+
+    IssuerNotFoundLocally,
+
+    IssuerCertNotFound,
+
+    SelfSignedInChain,
     SignatureFail(String),
     ValidityExpired,
+    CertificateRevoked,
     CertificateNameMismatch(String),
+
+    CertificateNameMismatchWithCertificate {
+        host: String,
+        certificate: Certificate,
+    },
+    NonCanonicalIpHostname(String),
     CertificatePurposeMismatch,
+    NameConstraintViolation,
     SelfSignedNotInTrust,
     StoreLoad(String),
     X509(X509Error),
@@ -73,6 +98,64 @@ impl From<X509Error> for TlsError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsExternalFailureClass {
+    RecordAuthentication,
+    PeerFinished,
+    Certificate,
+    Unsupported,
+    OrderlyClose,
+    Retry,
+    Internal,
+}
+
+impl TlsError {
+
+    pub fn external_failure_class(&self) -> TlsExternalFailureClass {
+        match self {
+            TlsError::CloseNotify => TlsExternalFailureClass::OrderlyClose,
+            TlsError::WouldBlock => TlsExternalFailureClass::Retry,
+            TlsError::TrustAnchorNotFound
+            | TlsError::NoIssuerFound
+            | TlsError::IssuerNotFoundLocally
+            | TlsError::IssuerCertNotFound
+            | TlsError::SelfSignedInChain
+            | TlsError::ValidityExpired
+            | TlsError::CertificateRevoked
+            | TlsError::CertificateNameMismatch(_)
+            | TlsError::CertificateNameMismatchWithCertificate { .. }
+            | TlsError::NonCanonicalIpHostname(_)
+            | TlsError::CertificatePurposeMismatch
+            | TlsError::NameConstraintViolation
+            | TlsError::SelfSignedNotInTrust
+            | TlsError::X509(_) => TlsExternalFailureClass::Certificate,
+            TlsError::UnknownContentType(_) | TlsError::FragmentTooLong(_) => {
+                TlsExternalFailureClass::Unsupported
+            }
+            TlsError::UnexpectedEnd | TlsError::InvalidAlert => {
+                TlsExternalFailureClass::RecordAuthentication
+            }
+            TlsError::SignatureFail(s) if s.to_ascii_lowercase().contains("finished") => {
+                TlsExternalFailureClass::PeerFinished
+            }
+            TlsError::SignatureFail(_) => TlsExternalFailureClass::RecordAuthentication,
+            TlsError::StoreLoad(_) => TlsExternalFailureClass::Internal,
+        }
+    }
+
+    pub fn external_message(&self) -> &'static str {
+        match self.external_failure_class() {
+            TlsExternalFailureClass::RecordAuthentication => "TLS record authentication failed",
+            TlsExternalFailureClass::PeerFinished => "TLS peer authentication failed",
+            TlsExternalFailureClass::Certificate => "TLS certificate validation failed",
+            TlsExternalFailureClass::Unsupported => "TLS peer selected unsupported parameters",
+            TlsExternalFailureClass::OrderlyClose => "TLS peer closed the connection",
+            TlsExternalFailureClass::Retry => "TLS operation would block",
+            TlsExternalFailureClass::Internal => "TLS internal failure",
+        }
+    }
+}
+
 impl std::fmt::Display for TlsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -82,13 +165,28 @@ impl std::fmt::Display for TlsError {
             TlsError::InvalidAlert => write!(f, "invalid Alert encoding"),
             TlsError::TrustAnchorNotFound => write!(f, "trust anchor not found in store"),
             TlsError::NoIssuerFound => write!(f, "no issuer found for certificate"),
+            TlsError::IssuerNotFoundLocally => write!(f, "unable to get local issuer certificate"),
+            TlsError::IssuerCertNotFound => write!(f, "unable to get issuer certificate"),
+            TlsError::SelfSignedInChain => {
+                write!(f, "self-signed certificate in certificate chain")
+            }
             TlsError::SignatureFail(s) => write!(f, "signature verification failed: {}", s),
             TlsError::ValidityExpired => write!(f, "certificate validity expired"),
+            TlsError::CertificateRevoked => write!(f, "certificate public key is revoked"),
             TlsError::CertificateNameMismatch(host) => {
                 write!(f, "certificate name does not match host {}", host)
             }
+            TlsError::CertificateNameMismatchWithCertificate { host, .. } => {
+                write!(f, "certificate name does not match host {}", host)
+            }
+            TlsError::NonCanonicalIpHostname(host) => {
+                write!(f, "host is a non-canonical IP address: {}", host)
+            }
             TlsError::CertificatePurposeMismatch => {
                 write!(f, "certificate is not valid for TLS server authentication")
+            }
+            TlsError::NameConstraintViolation => {
+                write!(f, "certificate violates issuer name constraints")
             }
             TlsError::SelfSignedNotInTrust => {
                 write!(f, "self-signed certificate not present in trust store")
@@ -209,4 +307,64 @@ pub fn decode_alert(buf: &[u8]) -> Result<(AlertLevel, AlertDescription), TlsErr
         _ => return Err(TlsError::InvalidAlert),
     };
     Ok((level, AlertDescription(buf[1])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_record_sequence, TlsError, TlsExternalFailureClass};
+
+    #[test]
+    fn record_sequence_exhaustion_fails_closed_before_wrap() {
+        assert!(check_record_sequence(u64::MAX - 1).is_ok());
+        assert!(matches!(
+            check_record_sequence(u64::MAX),
+            Err(TlsError::SignatureFail(message)) if message == "TLS record sequence exhausted"
+        ));
+    }
+
+    #[test]
+    fn external_failure_message_collapses_record_auth_details() {
+        let tag = TlsError::SignatureFail("AES-GCM: authentication tag mismatch".into());
+        let short = TlsError::UnexpectedEnd;
+
+        assert_eq!(
+            tag.external_failure_class(),
+            TlsExternalFailureClass::RecordAuthentication
+        );
+        assert_eq!(
+            short.external_failure_class(),
+            TlsExternalFailureClass::RecordAuthentication
+        );
+        assert_eq!(tag.external_message(), short.external_message());
+        assert!(tag.to_string().contains("authentication tag mismatch"));
+    }
+
+    #[test]
+    fn external_failure_message_preserves_certificate_bucket_without_detail() {
+        let mismatch = TlsError::CertificateNameMismatch("example.invalid".into());
+        let expired = TlsError::ValidityExpired;
+
+        assert_eq!(
+            mismatch.external_failure_class(),
+            TlsExternalFailureClass::Certificate
+        );
+        assert_eq!(
+            expired.external_failure_class(),
+            TlsExternalFailureClass::Certificate
+        );
+        assert_eq!(mismatch.external_message(), expired.external_message());
+        assert!(mismatch.to_string().contains("example.invalid"));
+    }
+
+    #[test]
+    fn external_failure_message_separates_retry_and_orderly_close() {
+        assert_eq!(
+            TlsError::WouldBlock.external_failure_class(),
+            TlsExternalFailureClass::Retry
+        );
+        assert_eq!(
+            TlsError::CloseNotify.external_failure_class(),
+            TlsExternalFailureClass::OrderlyClose
+        );
+    }
 }

@@ -5,6 +5,30 @@ use rusty_js_ast::*;
 use std::rc::Rc;
 
 const PRIVATE_IN_PREFIX: &str = "__private_in__:";
+
+pub fn lazy_function_source_fingerprint(source: Option<&str>) -> (u64, u32) {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let Some(source) = source else {
+        return (0, 0);
+    };
+    let fingerprint = source
+        .as_bytes()
+        .iter()
+        .fold(FNV_OFFSET_BASIS, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+        });
+    (fingerprint, source.len().try_into().unwrap_or(u32::MAX))
+}
+
+fn lazy_function_recipe_fingerprint(
+    params: &[Parameter],
+    body: &[Stmt],
+    captures: &[UpvalueDescriptor],
+) -> u64 {
+    let recipe = format!("{params:?}|{body:?}|{captures:?}");
+    lazy_function_source_fingerprint(Some(&recipe)).0
+}
 const RAW_SURROGATE_MARKER_BASE: u32 = 0xF0000;
 const RAW_SURROGATE_MARKER_UTF8_LEAD: u8 = 0xF3;
 
@@ -214,6 +238,75 @@ pub struct LocalDescriptor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingOrigin {
+    pub name: String,
+
+    pub owner_source_fingerprint: u64,
+    pub owner_source_length: u32,
+
+    pub owner_source: std::rc::Rc<String>,
+
+    pub start: u32,
+    pub end: u32,
+    pub kind: BindingOriginKind,
+
+    pub lexical_path: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingOriginKind {
+    Parameter,
+    SelfName,
+    Var,
+    Let,
+    Const,
+    Using,
+    AwaitUsing,
+    Function,
+    Class,
+    Import,
+}
+
+impl BindingOrigin {
+    fn owner_declared(
+        name: &BindingIdentifier,
+        kind: BindingOriginKind,
+        owner_source: &std::rc::Rc<String>,
+        owner_source_start: u32,
+        fingerprint: (u64, u32),
+    ) -> Option<Self> {
+        let absolute_start = name.span.start() as u32;
+        let absolute_end = name.span.end() as u32;
+        let start = absolute_start.checked_sub(owner_source_start)?;
+        let end = absolute_end.checked_sub(owner_source_start)?;
+        if start >= end || end as usize > owner_source.len() {
+            return None;
+        }
+        let (owner_source_fingerprint, owner_source_length) = fingerprint;
+        (owner_source_fingerprint != 0 && owner_source_length != 0).then_some(Self {
+            name: name.name.clone(),
+            owner_source_fingerprint,
+            owner_source_length,
+            owner_source: std::rc::Rc::clone(owner_source),
+            start,
+            end,
+            kind,
+            lexical_path: Vec::new(),
+        })
+    }
+
+    fn module_declared(
+        name: &BindingIdentifier,
+        kind: BindingOriginKind,
+        owner_source: &std::rc::Rc<String>,
+        fingerprint: (u64, u32),
+    ) -> Self {
+        Self::owner_declared(name, kind, owner_source, 0, fingerprint)
+            .expect("module declaration span must belong to compilation source")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpvalueDescriptor {
     pub source: UpvalueSource,
     pub name: String,
@@ -251,6 +344,10 @@ pub struct FunctionProto {
     pub catch_param_names: Vec<String>,
     pub upvalues: Vec<UpvalueDescriptor>,
 
+    pub upvalue_binding_origins: Option<Vec<Option<BindingOrigin>>>,
+
+    pub declaration_binding_origin: Option<BindingOrigin>,
+
     pub rest_param_slot: Option<u16>,
 
     pub arguments_slot: Option<u16>,
@@ -266,6 +363,8 @@ pub struct FunctionProto {
     pub line_starts: std::rc::Rc<Vec<u32>>,
 
     pub source_map: Vec<(usize, Span)>,
+
+    pub call_method_sites: Vec<CallMethodSite>,
 
     pub construct_tags: Vec<(usize, &'static str)>,
 
@@ -291,8 +390,12 @@ pub struct CompiledModule {
     pub bytecode: Vec<u8>,
     pub constants: ConstantsPool,
     pub locals: Vec<LocalDescriptor>,
+
+    pub binding_origins: Vec<Option<BindingOrigin>>,
     pub catch_param_names: Vec<String>,
     pub source_map: Vec<(usize, Span)>,
+
+    pub call_method_sites: Vec<CallMethodSite>,
 
     pub source_text: Option<std::rc::Rc<String>>,
 
@@ -303,6 +406,7 @@ pub struct CompiledModule {
     pub module_hoisted_functions: Vec<ModuleHoistedFunction>,
 
     pub imports: Vec<ImportBinding>,
+    pub module_requests: Vec<ModuleRequest>,
 
     pub exports: Vec<ExportBinding>,
 
@@ -319,6 +423,59 @@ pub struct CompiledModule {
     pub global_env_alias: bool,
 
     pub script_var_deletable: bool,
+
+    pub eval_expression_completion_return: bool,
+}
+
+impl CompiledModule {
+
+    pub fn has_top_level_await(&self) -> bool {
+        let mut offset = 0;
+        while offset < self.bytecode.len() {
+            if crate::op::op_from_byte(self.bytecode[offset]) == Some(crate::op::Op::ModuleAwait) {
+                return true;
+            }
+            let Some(length) = crate::op::instruction_len_at(&self.bytecode, offset) else {
+                return false;
+            };
+            offset += length;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CallMethodSite {
+    pub pc: usize,
+    pub callee_span: Span,
+    pub method_name: Option<String>,
+
+    pub call_result_callee_expr: Option<String>,
+}
+
+fn call_result_diagnostic_expr(expr: &Expr, source: &str) -> Option<String> {
+    match expr {
+        Expr::Parenthesized { expr, .. } => call_result_diagnostic_expr(expr, source),
+        Expr::Call {
+            callee, optional, ..
+        } => {
+            let callee = call_result_diagnostic_expr(callee, source)?;
+            Some(format!(
+                "{callee}{}(...)",
+                if *optional { "?." } else { "" }
+            ))
+        }
+        Expr::Member { object, span, .. } => {
+            let object_text = call_result_diagnostic_expr(object, source)?;
+            let suffix = source.get(object.span().end()..span.end())?.trim();
+            Some(format!("{object_text}{suffix}"))
+        }
+        _ => source
+            .get(expr.span().start()..expr.span().end())
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && !text.contains('\n') && !text.contains('\r'))
+            .map(str::to_owned),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +483,13 @@ pub struct ModuleHoistedFunction {
     pub slot: u16,
     pub function_const: u16,
     pub captures: Vec<UpvalueDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleRequest {
+    pub specifier: String,
+    pub attributes: Vec<(String, String)>,
+    pub source_phase: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -382,9 +546,11 @@ pub struct Compiler {
     bytecode: Vec<u8>,
     constants: ConstantsPool,
     locals: Vec<LocalDescriptor>,
+    local_binding_origins: Vec<Option<BindingOrigin>>,
 
     self_name_slot: Option<u16>,
     source_map: Vec<(usize, Span)>,
+    call_method_sites: Vec<CallMethodSite>,
 
     loop_stack: Vec<LoopFrame>,
 
@@ -406,12 +572,14 @@ pub struct Compiler {
     locals_name_index_snapshot_len: usize,
 
     upvalues: Vec<UpvalueDescriptor>,
+    upvalue_binding_origins: Vec<Option<BindingOrigin>>,
 
     class_stack: Vec<ClassFrame>,
 
     class_seq: u32,
 
     imports: Vec<ImportBinding>,
+    module_requests: Vec<ModuleRequest>,
 
     exports: Vec<ExportBinding>,
 
@@ -436,6 +604,17 @@ pub struct Compiler {
     source_url: String,
 
     source_text: std::rc::Rc<String>,
+
+    owner_source_text: std::rc::Rc<String>,
+
+    owner_source_start: u32,
+
+    owner_source_fingerprint_memo: std::cell::RefCell<Vec<((usize, usize), (u64, u32))>>,
+
+    owner_provenance_admissible: bool,
+
+    owner_lexical_path: Vec<u16>,
+    next_owner_lexical_scope: u16,
 
     next_compile_source_span: Option<Span>,
 
@@ -462,6 +641,8 @@ pub struct Compiler {
     next_compile_is_arrow: bool,
 
     eval_completion_global: Option<String>,
+
+    eval_expression_completion_return: bool,
 
     opt_chain_sinks: Option<Vec<usize>>,
 
@@ -719,10 +900,12 @@ pub struct DirectEvalSuperContext {
 #[derive(Debug, Clone)]
 struct EnclosingFrame {
     locals: Rc<Vec<LocalDescriptor>>,
+    local_binding_origins: Rc<Vec<Option<BindingOrigin>>>,
     locals_name_index: Rc<LocalNameIndexSnapshot>,
     self_name_slot: Option<u16>,
 
     upvalues: Vec<UpvalueDescriptor>,
+    upvalue_binding_origins: Vec<Option<BindingOrigin>>,
 }
 
 #[derive(Debug, Clone)]
@@ -787,6 +970,7 @@ struct LazyFunctionCompileRecipe {
     params: Vec<Parameter>,
     body: Vec<Stmt>,
     source_text_slice: Option<Rc<String>>,
+    source_span: Option<Span>,
     sub_enclosing: Vec<EnclosingFrame>,
     _parent_locals: Rc<Vec<LocalDescriptor>>,
     parent_locals_name_index: Rc<LocalNameIndexSnapshot>,
@@ -813,8 +997,10 @@ struct FunctionProtoBuildParts {
     constants: ConstantsPool,
     locals: Vec<LocalDescriptor>,
     upvalues: Vec<UpvalueDescriptor>,
+    upvalue_binding_origins: Vec<Option<BindingOrigin>>,
     line_starts: Rc<Vec<u32>>,
     source_map: Vec<(usize, Span)>,
+    call_method_sites: Vec<CallMethodSite>,
     construct_tags: Vec<(usize, &'static str)>,
     source_url: String,
     strict: bool,
@@ -860,6 +1046,44 @@ struct ModuleWrapperBodySequenceInventory {
 }
 
 impl LazyFunctionCompileRecipe {
+    const ASSIGNMENT_TARGET_CAPTURE_PREFIX: &'static str = "\0assign-target:";
+
+    fn assignment_target_capture_candidate(name: &str) -> String {
+        let mut candidate =
+            String::with_capacity(Self::ASSIGNMENT_TARGET_CAPTURE_PREFIX.len() + name.len());
+        candidate.push_str(Self::ASSIGNMENT_TARGET_CAPTURE_PREFIX);
+        candidate.push_str(name);
+        candidate
+    }
+
+    fn capture_candidate_name(candidate: &str) -> &str {
+        candidate
+            .strip_prefix(Self::ASSIGNMENT_TARGET_CAPTURE_PREFIX)
+            .unwrap_or(candidate)
+    }
+
+    fn capture_candidate_is_assignment_target(candidate: &str) -> bool {
+        candidate.starts_with(Self::ASSIGNMENT_TARGET_CAPTURE_PREFIX)
+    }
+
+    fn profile_capture_resolution_miss(&self, reason: &str, name: &str, span: Span) {
+        if !std::env::var_os("CRUFT_PROFILE_FBM147_CAPTURE_CHAIN_DETAILS")
+            .is_some_and(|value| value != "0")
+        {
+            return;
+        }
+        let parent_local = self.parent_locals_name_index.get(name).is_some();
+        let parent_snapshot_local = self._parent_locals.iter().any(|local| local.name == name);
+        eprintln!(
+            "cruft-profile-fbm147-capture-resolution-miss: reason={} name={} parent_index={} parent_snapshot={} strict={} span={:?}",
+            reason, name, parent_local, parent_snapshot_local, self.strict, span
+        );
+    }
+
+    fn unresolved_capture_can_remain_global(&self) -> bool {
+        !self.strict
+    }
+
     fn simple_identifier_params(&self) -> Option<Vec<String>> {
         self.params
             .iter()
@@ -875,10 +1099,31 @@ impl LazyFunctionCompileRecipe {
             .collect()
     }
 
-    fn preflight_simple_ordinary_upvalues(&self) -> Option<Vec<UpvalueDescriptor>> {
+    fn has_module_wrapper_parameter_shape(&self) -> bool {
+        self.simple_identifier_params().is_some_and(|params| {
+            params.iter().any(|name| {
+                matches!(
+                    name.as_str(),
+                    "module" | "exports" | "__webpack_require__" | "require"
+                )
+            })
+        })
+    }
+
+    fn preflight_simple_ordinary_upvalues(
+        &self,
+    ) -> Option<(Vec<UpvalueDescriptor>, Vec<Option<BindingOrigin>>)> {
         let params = self.simple_identifier_params()?;
         let plan = self.simple_body_plan()?;
         let mut in_scope: std::collections::HashSet<String> = params.into_iter().collect();
+        if !self.is_arrow {
+            in_scope.insert("arguments".to_string());
+            if matches!(self.self_name_mode, FunctionSelfNameMode::Expression) {
+                if let Some(name) = &self.name {
+                    in_scope.insert(name.name.clone());
+                }
+            }
+        }
         let local_decl_names: std::collections::HashSet<String> = plan
             .declarations
             .iter()
@@ -903,12 +1148,13 @@ impl LazyFunctionCompileRecipe {
         sub.script_deletable_binding_names = self.script_deletable_binding_names.clone();
 
         for decl in &plan.declarations {
-            for name in Self::simple_return_capture_candidates(decl.init)? {
-                if local_decl_names.contains(&name) && !initialized_locals.contains(&name) {
+            for candidate in Self::simple_return_capture_candidates(decl.init)? {
+                let name = Self::capture_candidate_name(&candidate);
+                if local_decl_names.contains(name) && !initialized_locals.contains(name) {
                     return None;
                 }
-                if !in_scope.contains(&name) {
-                    sub.resolve_upvalue(&name)?;
+                if !in_scope.contains(name) {
+                    sub.resolve_upvalue(name)?;
                 }
             }
             initialized_locals.insert(decl.name.clone());
@@ -931,48 +1177,77 @@ impl LazyFunctionCompileRecipe {
         for (_, effect) in &middle {
             match effect {
                 MiddleEffect::Assign(assignment) => {
+                    if matches!(
+                        local_decl_kinds.get(&assignment.target),
+                        Some(VariableKind::Const)
+                    ) {
+                        return None;
+                    }
+                    for candidate in Self::simple_return_capture_candidates(assignment.value)? {
+                        let name = Self::capture_candidate_name(&candidate);
+                        if local_decl_names.contains(name) && !initialized_locals.contains(name) {
+                            return None;
+                        }
+                        if !in_scope.contains(name) {
+                            sub.resolve_upvalue(name)?;
+                        }
+                    }
                     if !in_scope.contains(&assignment.target)
-                        || matches!(
-                            local_decl_kinds.get(&assignment.target),
-                            Some(VariableKind::Const)
-                        )
+                        && sub.resolve_upvalue(&assignment.target).is_none()
+                        && self.strict
                     {
                         return None;
                     }
-                    for name in Self::simple_return_capture_candidates(assignment.value)? {
-                        if local_decl_names.contains(&name) && !initialized_locals.contains(&name) {
-                            return None;
-                        }
-                        if !in_scope.contains(&name) {
-                            sub.resolve_upvalue(&name)?;
-                        }
-                    }
                 }
                 MiddleEffect::ExprStmt(expr) => {
-                    for name in Self::simple_return_capture_candidates(expr)? {
-                        if !in_scope.contains(&name) {
-                            sub.resolve_upvalue(&name)?;
+                    for candidate in Self::simple_return_capture_candidates(expr)? {
+                        let name = Self::capture_candidate_name(&candidate);
+                        if !in_scope.contains(name)
+                            && sub.resolve_upvalue(name).is_none()
+                            && !(Self::capture_candidate_is_assignment_target(&candidate)
+                                && !self.strict)
+                        {
+                            return None;
                         }
                     }
                 }
             }
         }
         if let Some(expr) = plan.return_expr {
-            for name in Self::simple_return_capture_candidates(expr)? {
-                if !in_scope.contains(&name) {
-                    sub.resolve_upvalue(&name)?;
+            for candidate in Self::simple_return_capture_candidates(expr)? {
+                let name = Self::capture_candidate_name(&candidate);
+                if !in_scope.contains(name)
+                    && sub.resolve_upvalue(name).is_none()
+                    && !(Self::capture_candidate_is_assignment_target(&candidate) && !self.strict)
+                {
+                    return None;
                 }
             }
         }
-        Some(sub.upvalues)
+        Some((sub.upvalues, sub.upvalue_binding_origins))
     }
 
-    fn preflight_ordered_module_wrapper_upvalues(&self) -> Option<Vec<UpvalueDescriptor>> {
+    fn preflight_ordered_module_wrapper_upvalues(
+        &self,
+    ) -> Option<(Vec<UpvalueDescriptor>, Vec<Option<BindingOrigin>>)> {
         let params = self.simple_identifier_params()?;
         let mut in_scope: std::collections::HashSet<String> = params.into_iter().collect();
+        if !self.is_arrow {
+            in_scope.insert("arguments".to_string());
+            if matches!(self.self_name_mode, FunctionSelfNameMode::Expression) {
+                if let Some(name) = &self.name {
+                    in_scope.insert(name.name.clone());
+                }
+            }
+        }
         let mut var_names = std::collections::HashSet::new();
         let mut function_names = std::collections::HashSet::new();
         let mut class_names = std::collections::HashSet::new();
+        let mut hoisted_var_names = Vec::new();
+        for stmt in &self.body {
+            collect_hoisted_var_names(stmt, &mut hoisted_var_names);
+        }
+        var_names.extend(hoisted_var_names.into_iter().map(|(name, _)| name));
         for stmt in &self.body {
             match stmt {
                 Stmt::Variable(var) => {
@@ -1032,16 +1307,51 @@ impl LazyFunctionCompileRecipe {
                 Stmt::Variable(var) => {
                     for declarator in &var.declarators {
                         if let Some(init) = declarator.init.as_ref() {
-                            for name in Self::simple_return_capture_candidates(init)? {
-                                if !in_scope.contains(&name)
-                                    && !Self::is_lazy_materializer_ambient_global(&name)
+                            let mut names = Vec::new();
+                            Self::collect_module_wrapper_expression_capture_candidates(
+                                init, &mut names,
+                            )?;
+                            let mut seen = std::collections::HashSet::new();
+                            names.retain(|name| seen.insert(name.clone()));
+                            let mut sloppy_assignment_globals = std::collections::HashSet::new();
+                            for candidate in names {
+                                let name = Self::capture_candidate_name(&candidate);
+                                if !in_scope.contains(name)
+                                    && !sloppy_assignment_globals.contains(name)
                                 {
-                                    if sub.resolve_upvalue(&name).is_none() {
+                                    if sub.resolve_upvalue(name).is_none()
+                                        && !Self::is_lazy_materializer_ambient_global(name)
+                                    {
+                                        if Self::capture_candidate_is_assignment_target(&candidate)
+                                            && !self.strict
+                                        {
+                                            sloppy_assignment_globals.insert(name.to_string());
+                                            continue;
+                                        }
+                                        if self.unresolved_capture_can_remain_global() {
+                                            continue;
+                                        }
                                         if profile_rejections {
+                                            let reason =
+                                                Self::lazy_materializer_unresolved_capture_label(
+                                                    "unresolved_variable_capture",
+                                                    name,
+                                                );
                                             eprintln!(
-                                                "cruft-profile-fbm147-ordered-preflight-rejection: reason=unresolved_variable_capture name={} span={:?}",
+                                                "cruft-profile-fbm147-ordered-preflight-rejection: reason={} name={} span={:?}",
+                                                reason,
                                                 name,
                                                 init.span()
+                                            );
+                                            Self::profile_lazy_materializer_unresolved_capture_snippet(
+                                            self.source_text.as_ref(),
+                                            init.span(),
+                                            name,
+                                        );
+                                            self.profile_capture_resolution_miss(
+                                                "unresolved_variable_capture",
+                                                name,
+                                                init.span(),
                                             );
                                         }
                                         return None;
@@ -1052,16 +1362,46 @@ impl LazyFunctionCompileRecipe {
                     }
                 }
                 Stmt::Expression { expr, .. } => {
-                    for name in Self::simple_return_capture_candidates(expr)? {
-                        if !in_scope.contains(&name)
-                            && !Self::is_lazy_materializer_ambient_global(&name)
-                        {
-                            if sub.resolve_upvalue(&name).is_none() {
+                    let mut names = Vec::new();
+                    Self::collect_module_wrapper_expression_capture_candidates(expr, &mut names)?;
+                    let mut seen = std::collections::HashSet::new();
+                    names.retain(|name| seen.insert(name.clone()));
+                    let mut sloppy_assignment_globals = std::collections::HashSet::new();
+                    for candidate in names {
+                        let name = Self::capture_candidate_name(&candidate);
+                        if !in_scope.contains(name) && !sloppy_assignment_globals.contains(name) {
+                            if sub.resolve_upvalue(name).is_none()
+                                && !Self::is_lazy_materializer_ambient_global(name)
+                            {
+                                if Self::capture_candidate_is_assignment_target(&candidate)
+                                    && !self.strict
+                                {
+                                    sloppy_assignment_globals.insert(name.to_string());
+                                    continue;
+                                }
+                                if self.unresolved_capture_can_remain_global() {
+                                    continue;
+                                }
                                 if profile_rejections {
+                                    let reason = Self::lazy_materializer_unresolved_capture_label(
+                                        "unresolved_expression_capture",
+                                        name,
+                                    );
                                     eprintln!(
-                                        "cruft-profile-fbm147-ordered-preflight-rejection: reason=unresolved_expression_capture name={} span={:?}",
+                                        "cruft-profile-fbm147-ordered-preflight-rejection: reason={} name={} span={:?}",
+                                        reason,
                                         name,
                                         expr.span()
+                                    );
+                                    Self::profile_lazy_materializer_unresolved_capture_snippet(
+                                        self.source_text.as_ref(),
+                                        expr.span(),
+                                        name,
+                                    );
+                                    self.profile_capture_resolution_miss(
+                                        "unresolved_expression_capture",
+                                        name,
+                                        expr.span(),
                                     );
                                 }
                                 return None;
@@ -1069,25 +1409,60 @@ impl LazyFunctionCompileRecipe {
                         }
                     }
                 }
-                Stmt::If { .. } | Stmt::Block { .. } => {
+                Stmt::If { .. }
+                | Stmt::Block { .. }
+                | Stmt::For { .. }
+                | Stmt::While { .. }
+                | Stmt::DoWhile { .. }
+                | Stmt::ForIn { .. }
+                | Stmt::ForOf { await_: false, .. } => {
                     let mut local_names = std::collections::HashSet::new();
                     let mut names = Vec::new();
                     Self::collect_helper_arrow_body_statement_capture_candidates(
                         stmt,
                         &mut names,
                         &mut local_names,
+                        true,
                     )?;
-                    for name in names {
-                        if !in_scope.contains(&name)
-                            && !local_names.contains(&name)
-                            && !Self::is_lazy_materializer_ambient_global(&name)
+                    let mut sloppy_assignment_globals = std::collections::HashSet::new();
+                    for candidate in names {
+                        let name = Self::capture_candidate_name(&candidate);
+                        if !in_scope.contains(name)
+                            && !local_names.contains(name)
+                            && !sloppy_assignment_globals.contains(name)
                         {
-                            if sub.resolve_upvalue(&name).is_none() {
+                            if sub.resolve_upvalue(name).is_none()
+                                && !Self::is_lazy_materializer_ambient_global(name)
+                            {
+                                if Self::capture_candidate_is_assignment_target(&candidate)
+                                    && !self.strict
+                                {
+                                    sloppy_assignment_globals.insert(name.to_string());
+                                    continue;
+                                }
+                                if self.unresolved_capture_can_remain_global() {
+                                    continue;
+                                }
                                 if profile_rejections {
+                                    let reason = Self::lazy_materializer_unresolved_capture_label(
+                                        "unresolved_statement_capture",
+                                        name,
+                                    );
                                     eprintln!(
-                                        "cruft-profile-fbm147-ordered-preflight-rejection: reason=unresolved_statement_capture name={} span={:?}",
+                                        "cruft-profile-fbm147-ordered-preflight-rejection: reason={} name={} span={:?}",
+                                        reason,
                                         name,
                                         stmt.span()
+                                    );
+                                    Self::profile_lazy_materializer_unresolved_capture_snippet(
+                                        self.source_text.as_ref(),
+                                        stmt.span(),
+                                        name,
+                                    );
+                                    self.profile_capture_resolution_miss(
+                                        "unresolved_statement_capture",
+                                        name,
+                                        stmt.span(),
                                     );
                                 }
                                 return None;
@@ -1097,16 +1472,50 @@ impl LazyFunctionCompileRecipe {
                 }
                 Stmt::Return { argument, .. } if idx + 1 == self.body.len() => {
                     if let Some(expr) = argument {
-                        for name in Self::simple_return_capture_candidates(expr)? {
-                            if !in_scope.contains(&name)
-                                && !Self::is_lazy_materializer_ambient_global(&name)
+                        let mut names = Vec::new();
+                        Self::collect_module_wrapper_expression_capture_candidates(
+                            expr, &mut names,
+                        )?;
+                        let mut seen = std::collections::HashSet::new();
+                        names.retain(|name| seen.insert(name.clone()));
+                        let mut sloppy_assignment_globals = std::collections::HashSet::new();
+                        for candidate in names {
+                            let name = Self::capture_candidate_name(&candidate);
+                            if !in_scope.contains(name) && !sloppy_assignment_globals.contains(name)
                             {
-                                if sub.resolve_upvalue(&name).is_none() {
+                                if sub.resolve_upvalue(name).is_none()
+                                    && !Self::is_lazy_materializer_ambient_global(name)
+                                {
+                                    if Self::capture_candidate_is_assignment_target(&candidate)
+                                        && !self.strict
+                                    {
+                                        sloppy_assignment_globals.insert(name.to_string());
+                                        continue;
+                                    }
+                                    if self.unresolved_capture_can_remain_global() {
+                                        continue;
+                                    }
                                     if profile_rejections {
+                                        let reason =
+                                            Self::lazy_materializer_unresolved_capture_label(
+                                                "unresolved_return_capture",
+                                                name,
+                                            );
                                         eprintln!(
-                                            "cruft-profile-fbm147-ordered-preflight-rejection: reason=unresolved_return_capture name={} span={:?}",
+                                            "cruft-profile-fbm147-ordered-preflight-rejection: reason={} name={} span={:?}",
+                                            reason,
                                             name,
                                             expr.span()
+                                        );
+                                        Self::profile_lazy_materializer_unresolved_capture_snippet(
+                                            self.source_text.as_ref(),
+                                            expr.span(),
+                                            name,
+                                        );
+                                        self.profile_capture_resolution_miss(
+                                            "unresolved_return_capture",
+                                            name,
+                                            expr.span(),
                                         );
                                     }
                                     return None;
@@ -1136,36 +1545,72 @@ impl LazyFunctionCompileRecipe {
                         return None;
                     }
                     let mut nested_names = Vec::new();
-                    let params =
-                        Self::collect_parameter_capture_candidates(params, &mut nested_names)?;
+                    let params = Self::collect_parameter_capture_candidates(
+                        params,
+                        &mut nested_names,
+                        true,
+                    )?;
                     let mut nested_locals: std::collections::HashSet<String> =
                         std::iter::once(name.name.clone()).collect();
+                    nested_locals.insert("arguments".to_string());
+                    Self::seed_function_scope_hoisted_names(body, &mut nested_locals);
                     if let Some(plan) = Self::simple_body_plan_for_body(body) {
                         nested_locals
                             .extend(plan.declarations.iter().map(|decl| decl.name.clone()));
                         Self::collect_simple_body_plan_capture_candidates(
                             &plan,
                             &mut nested_names,
+                            true,
                         )?;
                     } else {
                         Self::collect_helper_arrow_body_capture_candidates(
                             body,
                             &mut nested_names,
                             &mut nested_locals,
+                            true,
                         )?;
                     }
-                    for name in nested_names {
-                        if !params.contains(&name)
-                            && !nested_locals.contains(&name)
-                            && !in_scope.contains(&name)
-                            && !Self::is_lazy_materializer_ambient_global(&name)
+                    let mut sloppy_assignment_globals = std::collections::HashSet::new();
+                    for candidate in nested_names {
+                        let name = Self::capture_candidate_name(&candidate);
+                        if !params.contains(name)
+                            && !nested_locals.contains(name)
+                            && !in_scope.contains(name)
+                            && !sloppy_assignment_globals.contains(name)
                         {
-                            if sub.resolve_upvalue(&name).is_none() {
+                            if sub.resolve_upvalue(name).is_none()
+                                && !Self::is_lazy_materializer_ambient_global(name)
+                                && !Self::is_lazy_materializer_browser_or_umd_probe_name(name)
+                            {
+                                if Self::capture_candidate_is_assignment_target(&candidate)
+                                    && !self.strict
+                                {
+                                    sloppy_assignment_globals.insert(name.to_string());
+                                    continue;
+                                }
+                                if self.unresolved_capture_can_remain_global() {
+                                    continue;
+                                }
                                 if profile_rejections {
+                                    let reason = Self::lazy_materializer_unresolved_capture_label(
+                                        "unresolved_function_decl_body_capture",
+                                        name,
+                                    );
                                     eprintln!(
-                                        "cruft-profile-fbm147-ordered-preflight-rejection: reason=unresolved_function_decl_body_capture name={} span={:?}",
+                                        "cruft-profile-fbm147-ordered-preflight-rejection: reason={} name={} span={:?}",
+                                        reason,
                                         name,
                                         stmt.span()
+                                    );
+                                    Self::profile_lazy_materializer_unresolved_capture_snippet(
+                                        self.source_text.as_ref(),
+                                        stmt.span(),
+                                        name,
+                                    );
+                                    self.profile_capture_resolution_miss(
+                                        "unresolved_function_decl_body_capture",
+                                        name,
+                                        stmt.span(),
                                     );
                                 }
                                 return None;
@@ -1181,80 +1626,177 @@ impl LazyFunctionCompileRecipe {
                 _ => return None,
             }
         }
-        Some(sub.upvalues)
+        Some((sub.upvalues, sub.upvalue_binding_origins))
     }
 
     fn is_lazy_materializer_ambient_global(name: &str) -> bool {
+        Self::is_lazy_materializer_feature_probe_name(name)
+            || matches!(
+                name,
+                "Array"
+                    | "ArrayBuffer"
+                    | "Atomics"
+                    | "BigInt"
+                    | "BigInt64Array"
+                    | "BigUint64Array"
+                    | "Boolean"
+                    | "Buffer"
+                    | "DataView"
+                    | "Date"
+                    | "Error"
+                    | "EvalError"
+                    | "Float32Array"
+                    | "Float64Array"
+                    | "Function"
+                    | "Infinity"
+                    | "Int16Array"
+                    | "Int32Array"
+                    | "Int8Array"
+                    | "Intl"
+                    | "JSON"
+                    | "Map"
+                    | "Math"
+                    | "NaN"
+                    | "Number"
+                    | "Object"
+                    | "Promise"
+                    | "Proxy"
+                    | "RangeError"
+                    | "ReferenceError"
+                    | "Reflect"
+                    | "RegExp"
+                    | "Set"
+                    | "SharedArrayBuffer"
+                    | "String"
+                    | "Symbol"
+                    | "SyntaxError"
+                    | "TypeError"
+                    | "URIError"
+                    | "Uint16Array"
+                    | "Uint32Array"
+                    | "Uint8Array"
+                    | "Uint8ClampedArray"
+                    | "WeakMap"
+                    | "WeakRef"
+                    | "WeakSet"
+                    | "__template_object__"
+                    | "clearImmediate"
+                    | "clearInterval"
+                    | "clearTimeout"
+                    | "console"
+                    | "decodeURI"
+                    | "decodeURIComponent"
+                    | "encodeURI"
+                    | "encodeURIComponent"
+                    | "eval"
+                    | "global"
+                    | "globalThis"
+                    | "isFinite"
+                    | "isNaN"
+                    | "parseFloat"
+                    | "parseInt"
+                    | "process"
+                    | "queueMicrotask"
+                    | "setImmediate"
+                    | "setInterval"
+                    | "setTimeout"
+
+                    | "toString"
+                    | "undefined"
+            )
+    }
+
+    fn lazy_materializer_unresolved_capture_label(base: &str, name: &str) -> String {
+        let class = if Self::is_lazy_materializer_browser_or_umd_probe_name(name) {
+            "ambient"
+        } else {
+            "local_candidate"
+        };
+        format!("{}_{}", class, base)
+    }
+
+    fn profile_lazy_materializer_unresolved_capture_snippet(src: &str, span: Span, name: &str) {
+        let detail = std::env::var_os("CRUFT_PROFILE_FBM147_HELPER_BODY_REJECTION_DETAILS")
+            .is_some_and(|value| value != "0");
+        if !detail {
+            return;
+        }
+        let start = span.start().min(src.len());
+        let end = span.end().min(src.len());
+        if start >= end {
+            return;
+        }
+        let Some(slice) = src.get(start..end) else {
+            return;
+        };
+        let Some(relative) = Self::find_identifier_like(slice, name) else {
+            return;
+        };
+        let absolute = start + relative;
+        let context_start = absolute.saturating_sub(180);
+        let context_end = (absolute + name.len() + 220).min(src.len());
+        let snippet = src
+            .get(context_start..context_end)
+            .unwrap_or("")
+            .escape_debug()
+            .to_string();
+        eprintln!(
+            "cruft-profile-fbm147-ordered-preflight-rejection-detail: name={} identifier_offset={} context_span={:?} snippet={}",
+            name,
+            absolute,
+            Span::new(context_start, context_end),
+            snippet
+        );
+    }
+
+    fn find_identifier_like(haystack: &str, needle: &str) -> Option<usize> {
+        if needle.is_empty() {
+            return None;
+        }
+        let mut offset = 0usize;
+        while let Some(relative) = haystack[offset..].find(needle) {
+            let start = offset + relative;
+            let end = start + needle.len();
+            let before = haystack[..start].chars().next_back();
+            let after = haystack[end..].chars().next();
+            if !before.is_some_and(Self::is_ascii_identifier_continue_char)
+                && !after.is_some_and(Self::is_ascii_identifier_continue_char)
+            {
+                return Some(start);
+            }
+            offset = end;
+        }
+        None
+    }
+
+    fn is_ascii_identifier_continue_char(ch: char) -> bool {
+        ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+    }
+
+    fn is_lazy_materializer_browser_or_umd_probe_name(name: &str) -> bool {
         matches!(
             name,
-            "Array"
-                | "ArrayBuffer"
-                | "Atomics"
-                | "BigInt"
-                | "BigInt64Array"
-                | "BigUint64Array"
-                | "Boolean"
-                | "Buffer"
-                | "DataView"
-                | "Date"
-                | "Error"
-                | "EvalError"
-                | "Float32Array"
-                | "Float64Array"
-                | "Function"
-                | "Infinity"
-                | "Int16Array"
-                | "Int32Array"
-                | "Int8Array"
-                | "Intl"
-                | "JSON"
-                | "Map"
-                | "Math"
-                | "NaN"
-                | "Number"
-                | "Object"
-                | "Promise"
-                | "Proxy"
-                | "RangeError"
-                | "ReferenceError"
-                | "Reflect"
-                | "RegExp"
-                | "Set"
-                | "SharedArrayBuffer"
-                | "String"
-                | "Symbol"
-                | "SyntaxError"
-                | "TypeError"
-                | "URIError"
-                | "Uint16Array"
-                | "Uint32Array"
-                | "Uint8Array"
-                | "Uint8ClampedArray"
-                | "WeakMap"
-                | "WeakRef"
-                | "WeakSet"
-                | "__template_object__"
-                | "clearImmediate"
-                | "clearInterval"
-                | "clearTimeout"
-                | "console"
-                | "decodeURI"
-                | "decodeURIComponent"
-                | "encodeURI"
-                | "encodeURIComponent"
-                | "global"
-                | "globalThis"
-                | "isFinite"
-                | "isNaN"
-                | "parseFloat"
-                | "parseInt"
-                | "process"
-                | "queueMicrotask"
-                | "setImmediate"
-                | "setInterval"
-                | "setTimeout"
-                | "undefined"
+            "Base64"
+                | "HTMLElement"
+                | "MessageChannel"
+                | "MOZ_SourceMap"
+                | "XMLSerializer"
+                | "XMLHttpRequest"
+                | "atob"
+                | "btoa"
+                | "chrome"
+                | "define"
+                | "document"
+                | "location"
+                | "navigator"
+                | "print"
+                | "self"
+                | "window"
         )
+    }
+
+    fn is_lazy_materializer_feature_probe_name(name: &str) -> bool {
+        Self::is_lazy_materializer_browser_or_umd_probe_name(name) || matches!(name, "__e" | "__g")
     }
 
     fn is_cjs_wrapper_parameter_name(name: &str) -> bool {
@@ -1328,6 +1870,7 @@ impl LazyFunctionCompileRecipe {
                         stmt,
                         &mut names,
                         &mut local_names,
+                        true,
                     )
                     .is_none()
                     {
@@ -1421,7 +1964,7 @@ impl LazyFunctionCompileRecipe {
                         return None;
                     };
                     assignments.push(SimpleLazyAssignment {
-                        target: name.clone(),
+                        target: name.to_string(),
                         value,
                         stmt_index: idx,
                     });
@@ -1772,6 +2315,300 @@ impl LazyFunctionCompileRecipe {
         }
     }
 
+    fn detailed_module_wrapper_expression_rejection_reason(
+        expr: &Expr,
+        allow_this: bool,
+    ) -> String {
+        match expr_without_parentheses(expr) {
+            Expr::Arrow {
+                is_async,
+                params,
+                body,
+                ..
+            } => {
+                if *is_async {
+                    return "module_wrapper.expression.arrow.async".to_string();
+                }
+                let body_stmts = match body {
+                    ArrowBody::Block(stmts) => stmts.clone(),
+                    ArrowBody::Expression(expr) => vec![Stmt::Return {
+                        argument: Some((**expr).clone()),
+                        span: expr.span(),
+                    }],
+                };
+                if body_contains_direct_eval(&body_stmts) {
+                    return "module_wrapper.expression.arrow.direct_eval".to_string();
+                }
+                let mut scratch = Vec::new();
+                if Self::collect_parameter_capture_candidates(params, &mut scratch, false).is_none()
+                {
+                    return "module_wrapper.expression.arrow.params".to_string();
+                }
+                if let Some(plan) = Self::simple_body_plan_for_body(&body_stmts) {
+                    scratch.clear();
+                    if Self::collect_simple_body_plan_capture_candidates(&plan, &mut scratch, false)
+                        .is_none()
+                    {
+                        return "module_wrapper.expression.arrow.simple_body_capture".to_string();
+                    }
+                    return "module_wrapper.expression.arrow.unknown".to_string();
+                }
+                if let Some(reason) =
+                    Self::simple_body_plan_rejection_reason_after_directives(&body_stmts)
+                {
+                    if reason == "module_wrapper.statement.if" {
+                        if let Some(stmt) = body_stmts
+                            .iter()
+                            .find(|stmt| matches!(stmt, Stmt::If { .. }))
+                        {
+                            return format!(
+                                "module_wrapper.expression.arrow.{}",
+                                Self::detailed_module_wrapper_statement_rejection_reason(
+                                    stmt, false
+                                )
+                            );
+                        }
+                    }
+                    return format!("module_wrapper.expression.arrow.{}", reason);
+                }
+                "module_wrapper.expression.arrow.helper_body".to_string()
+            }
+            Expr::Function {
+                is_async,
+                is_generator,
+                params,
+                body,
+                ..
+            } => {
+                if *is_async {
+                    return "module_wrapper.expression.function.async".to_string();
+                }
+                if *is_generator {
+                    return "module_wrapper.expression.function.generator".to_string();
+                }
+                if body_contains_direct_eval(body) {
+                    return "module_wrapper.expression.function.direct_eval".to_string();
+                }
+                let mut scratch = Vec::new();
+                if Self::collect_parameter_capture_candidates(params, &mut scratch, true).is_none()
+                {
+                    return "module_wrapper.expression.function.params".to_string();
+                }
+                if let Some(plan) = Self::simple_body_plan_for_body(body) {
+                    scratch.clear();
+                    if Self::collect_simple_body_plan_capture_candidates(&plan, &mut scratch, true)
+                        .is_none()
+                    {
+                        return "module_wrapper.expression.function.simple_body_capture"
+                            .to_string();
+                    }
+                    return "module_wrapper.expression.function.unknown".to_string();
+                }
+                if let Some(reason) = Self::simple_body_plan_rejection_reason_after_directives(body)
+                {
+                    if reason == "module_wrapper.statement.if" {
+                        if let Some(stmt) = body.iter().find(|stmt| matches!(stmt, Stmt::If { .. }))
+                        {
+                            return format!(
+                                "module_wrapper.expression.function.{}",
+                                Self::detailed_module_wrapper_statement_rejection_reason(
+                                    stmt, true
+                                )
+                            );
+                        }
+                    }
+                    return format!("module_wrapper.expression.function.{}", reason);
+                }
+                "module_wrapper.expression.function.helper_body".to_string()
+            }
+            Expr::Call {
+                callee,
+                arguments,
+                optional,
+                ..
+            } => {
+                if *optional {
+                    return "module_wrapper.expression.call.optional".to_string();
+                }
+                if !allow_this
+                    && Self::is_ambient_member_call_with_nested_call_argument(callee, arguments)
+                {
+                    return "module_wrapper.expression.call.ambient_nested_call_argument"
+                        .to_string();
+                }
+                let mut scratch = Vec::new();
+                match Self::collect_simple_nested_function_callee_capture_candidates(
+                    callee,
+                    &mut scratch,
+                ) {
+                    Some(true) => {}
+                    Some(false) => {
+                        scratch.clear();
+                        match Self::collect_simple_nested_arrow_callee_capture_candidates(
+                            callee,
+                            &mut scratch,
+                        ) {
+                            Some(true) => {}
+                            Some(false) => {
+                                scratch.clear();
+                                if Self::collect_simple_return_capture_candidates_with_options(
+                                    callee,
+                                    &mut scratch,
+                                    allow_this,
+                                )
+                                .is_none()
+                                {
+                                    return format!(
+                                        "module_wrapper.expression.call.callee.{}",
+                                        Self::module_wrapper_expression_rejection_reason(callee)
+                                    );
+                                }
+                            }
+                            None => {
+                                return format!(
+                                    "module_wrapper.expression.call.callee.{}",
+                                    Self::module_wrapper_expression_rejection_reason(callee)
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        return format!(
+                            "module_wrapper.expression.call.callee.{}",
+                            Self::module_wrapper_expression_rejection_reason(callee)
+                        );
+                    }
+                }
+                for arg in arguments {
+                    scratch.clear();
+                    let arg_expr = match arg {
+                        Argument::Expr(expr) | Argument::Spread { expr, .. } => expr,
+                    };
+                    if Self::collect_simple_return_capture_candidates_with_options(
+                        arg_expr,
+                        &mut scratch,
+                        allow_this,
+                    )
+                    .is_none()
+                    {
+                        let prefix = match arg {
+                            Argument::Expr(_) => "argument",
+                            Argument::Spread { .. } => "spread_argument",
+                        };
+                        return format!(
+                            "module_wrapper.expression.call.{}.{}",
+                            prefix,
+                            Self::detailed_module_wrapper_expression_rejection_reason(
+                                arg_expr, allow_this
+                            )
+                        );
+                    }
+                }
+                "module_wrapper.expression.call.unknown".to_string()
+            }
+            Expr::Assign {
+                operator,
+                target,
+                value,
+                ..
+            } => {
+                if !matches!(operator, AssignOp::Assign)
+                    && !Self::is_simple_compound_assignment_operator(*operator)
+                {
+                    return "module_wrapper.expression.assign.operator".to_string();
+                }
+                let mut scratch = Vec::new();
+                if Self::collect_simple_assignment_target_capture_candidates(
+                    target,
+                    &mut scratch,
+                    allow_this,
+                )
+                .is_none()
+                {
+                    return format!(
+                        "module_wrapper.expression.assign.target.{}",
+                        Self::module_wrapper_expression_rejection_reason(target)
+                    );
+                }
+                scratch.clear();
+                if Self::collect_simple_return_capture_candidates_with_options(
+                    value,
+                    &mut scratch,
+                    allow_this,
+                )
+                .is_none()
+                {
+                    return format!(
+                        "module_wrapper.expression.assign.value.{}",
+                        Self::detailed_module_wrapper_expression_rejection_reason(
+                            value, allow_this
+                        )
+                    );
+                }
+                "module_wrapper.expression.assign.unknown".to_string()
+            }
+            other => Self::module_wrapper_expression_rejection_reason(other).to_string(),
+        }
+    }
+
+    fn detailed_module_wrapper_statement_rejection_reason(stmt: &Stmt, allow_this: bool) -> String {
+        match stmt {
+            Stmt::If {
+                test,
+                consequent,
+                alternate,
+                ..
+            } => {
+                let mut scratch = Vec::new();
+                if Self::collect_simple_return_capture_candidates_with_options(
+                    test,
+                    &mut scratch,
+                    allow_this,
+                )
+                .is_none()
+                {
+                    return format!(
+                        "module_wrapper.statement.if.test.{}",
+                        Self::detailed_module_wrapper_expression_rejection_reason(test, allow_this)
+                    );
+                }
+                let mut locals = std::collections::HashSet::new();
+                scratch.clear();
+                if Self::collect_helper_arrow_body_statement_capture_candidates(
+                    consequent.as_ref(),
+                    &mut scratch,
+                    &mut locals,
+                    allow_this,
+                )
+                .is_none()
+                {
+                    return format!(
+                        "module_wrapper.statement.if.consequent.{}",
+                        Self::module_wrapper_statement_rejection_reason(consequent.as_ref())
+                    );
+                }
+                if let Some(alternate) = alternate {
+                    scratch.clear();
+                    if Self::collect_helper_arrow_body_statement_capture_candidates(
+                        alternate.as_ref(),
+                        &mut scratch,
+                        &mut locals,
+                        allow_this,
+                    )
+                    .is_none()
+                    {
+                        return format!(
+                            "module_wrapper.statement.if.alternate.{}",
+                            Self::module_wrapper_statement_rejection_reason(alternate.as_ref())
+                        );
+                    }
+                }
+                "module_wrapper.statement.if.unknown".to_string()
+            }
+            other => Self::module_wrapper_statement_rejection_reason(other).to_string(),
+        }
+    }
+
     fn module_wrapper_statement_rejection_reason(stmt: &Stmt) -> &'static str {
         match stmt {
             Stmt::Block { .. } => "module_wrapper.statement.block",
@@ -1832,16 +2669,41 @@ impl LazyFunctionCompileRecipe {
         expr: &Expr,
         names: &mut Vec<String>,
     ) -> Option<()> {
+        Self::collect_simple_return_capture_candidates_with_options(expr, names, false)
+    }
+
+    fn collect_module_wrapper_expression_capture_candidates(
+        expr: &Expr,
+        names: &mut Vec<String>,
+    ) -> Option<()> {
+        Self::collect_simple_return_capture_candidates_with_options(expr, names, true)
+    }
+
+    fn collect_simple_return_capture_candidates_with_options(
+        expr: &Expr,
+        names: &mut Vec<String>,
+        allow_this: bool,
+    ) -> Option<()> {
         match expr {
-            Expr::Identifier { name, .. } => names.push(name.clone()),
+            Expr::Identifier { name, .. } => names.push(name.to_string()),
             Expr::Parenthesized { expr, .. } => {
-                Self::collect_simple_return_capture_candidates(expr, names)?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    expr, names, allow_this,
+                )?;
             }
-            Expr::Unary { argument, .. } => {
-                Self::collect_simple_return_capture_candidates(argument, names)?;
+            Expr::Unary {
+                operator, argument, ..
+            } => {
+                if !Self::is_typeof_browser_or_umd_probe(*operator, argument) {
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        argument, names, allow_this,
+                    )?;
+                }
             }
             Expr::Update { argument, .. } => {
-                Self::collect_simple_return_capture_candidates(argument, names)?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    argument, names, allow_this,
+                )?;
             }
             Expr::Binary {
                 left,
@@ -1849,11 +2711,37 @@ impl LazyFunctionCompileRecipe {
                 operator,
                 ..
             } => {
-                Self::collect_simple_return_capture_candidates(left, names)?;
-                if !matches!(operator, BinaryOp::LogicalAnd)
-                    || !Self::is_static_falsy_capture_gate(left)
-                {
-                    Self::collect_simple_return_capture_candidates(right, names)?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    left, names, allow_this,
+                )?;
+                let left_truthy = Self::module_wrapper_static_truthiness(left);
+                if matches!(operator, BinaryOp::LogicalAnd) && left_truthy == Some(false) {
+                    return Some(());
+                }
+                if matches!(operator, BinaryOp::LogicalOr) && left_truthy == Some(true) {
+                    return Some(());
+                }
+                let guarded_names = if matches!(operator, BinaryOp::LogicalAnd) {
+                    Self::feature_probe_names_guarded_by(left)
+                } else {
+                    Vec::new()
+                };
+                if guarded_names.is_empty() {
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        right, names, allow_this,
+                    )?;
+                } else {
+                    let mut right_names = Vec::new();
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        right,
+                        &mut right_names,
+                        allow_this,
+                    )?;
+                    names.extend(
+                        right_names
+                            .into_iter()
+                            .filter(|name| !guarded_names.iter().any(|guarded| guarded == name)),
+                    );
                 }
             }
             Expr::Conditional {
@@ -1862,18 +2750,50 @@ impl LazyFunctionCompileRecipe {
                 alternate,
                 ..
             } => {
-                Self::collect_simple_return_capture_candidates(test, names)?;
-                Self::collect_simple_return_capture_candidates(consequent, names)?;
-                Self::collect_simple_return_capture_candidates(alternate, names)?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    test, names, allow_this,
+                )?;
+                if let Some(truthy) = Self::module_wrapper_static_truthiness(test) {
+                    let live_arm = if truthy { consequent } else { alternate };
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        live_arm, names, allow_this,
+                    )?;
+                    return Some(());
+                }
+                let guarded_names = Self::feature_probe_names_guarded_by(test);
+                if guarded_names.is_empty() {
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        consequent, names, allow_this,
+                    )?;
+                } else {
+                    let mut consequent_names = Vec::new();
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        consequent,
+                        &mut consequent_names,
+                        allow_this,
+                    )?;
+                    names.extend(
+                        consequent_names
+                            .into_iter()
+                            .filter(|name| !guarded_names.iter().any(|guarded| guarded == name)),
+                    );
+                }
+                Self::collect_simple_return_capture_candidates_with_options(
+                    alternate, names, allow_this,
+                )?;
             }
             Expr::Sequence { expressions, .. } => {
                 for expr in expressions {
-                    Self::collect_simple_return_capture_candidates(expr, names)?;
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        expr, names, allow_this,
+                    )?;
                 }
             }
             Expr::TemplateLiteral { expressions, .. } => {
                 for expr in expressions {
-                    Self::collect_simple_return_capture_candidates(expr, names)?;
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        expr, names, allow_this,
+                    )?;
                 }
             }
             Expr::Array { elements, .. } => {
@@ -1881,10 +2801,14 @@ impl LazyFunctionCompileRecipe {
                     match element {
                         ArrayElement::Elision { .. } => {}
                         ArrayElement::Expr(expr) => {
-                            Self::collect_simple_return_capture_candidates(expr, names)?;
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                expr, names, allow_this,
+                            )?;
                         }
                         ArrayElement::Spread { expr, .. } => {
-                            Self::collect_simple_return_capture_candidates(expr, names)?;
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                expr, names, allow_this,
+                            )?;
                         }
                     }
                 }
@@ -1898,9 +2822,13 @@ impl LazyFunctionCompileRecipe {
                 if *optional {
                     return None;
                 }
-                Self::collect_simple_return_capture_candidates(object, names)?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    object, names, allow_this,
+                )?;
                 if let MemberProperty::Computed { expr, .. } = property.as_ref() {
-                    Self::collect_simple_return_capture_candidates(expr, names)?;
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        expr, names, allow_this,
+                    )?;
                 }
             }
             Expr::Call {
@@ -1912,49 +2840,87 @@ impl LazyFunctionCompileRecipe {
                 if *optional {
                     return None;
                 }
-                if Self::is_ambient_member_call_with_nested_call_argument(callee, arguments) {
+                if !allow_this
+                    && Self::is_ambient_member_call_with_nested_call_argument(callee, arguments)
+                {
                     return None;
                 }
                 if !Self::collect_simple_nested_function_callee_capture_candidates(callee, names)?
                     && !Self::collect_simple_nested_arrow_callee_capture_candidates(callee, names)?
                 {
-                    Self::collect_simple_return_capture_candidates(callee, names)?;
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        callee, names, allow_this,
+                    )?;
                 }
                 for arg in arguments {
                     match arg {
                         Argument::Expr(expr) => {
-                            Self::collect_simple_return_capture_candidates(expr, names)?;
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                expr, names, allow_this,
+                            )?;
                         }
-                        Argument::Spread { .. } => return None,
+                        Argument::Spread { expr, .. } => {
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                expr, names, allow_this,
+                            )?;
+                        }
                     }
                 }
             }
             Expr::New {
                 callee, arguments, ..
             } => {
-                Self::collect_simple_return_capture_candidates(callee, names)?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    callee, names, allow_this,
+                )?;
                 for arg in arguments {
                     match arg {
                         Argument::Expr(expr) => {
-                            Self::collect_simple_return_capture_candidates(expr, names)?;
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                expr, names, allow_this,
+                            )?;
                         }
-                        Argument::Spread { .. } => return None,
+                        Argument::Spread { expr, .. } => {
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                expr, names, allow_this,
+                            )?;
+                        }
                     }
                 }
             }
             Expr::Assign {
-                operator: AssignOp::Assign,
+                operator,
                 target,
                 value,
                 ..
             } => {
+                if matches!(operator, AssignOp::Assign) {
 
-                if matches!(expr_without_parentheses(target), Expr::Member { .. }) {
-                    Self::collect_simple_assignment_target_capture_candidates(target, names)?;
-                    Self::collect_simple_return_capture_candidates(value, names)?;
+                    if matches!(expr_without_parentheses(target), Expr::Member { .. }) {
+                        Self::collect_simple_assignment_target_capture_candidates(
+                            target, names, allow_this,
+                        )?;
+                        Self::collect_simple_return_capture_candidates_with_options(
+                            value, names, allow_this,
+                        )?;
+                    } else {
+                        Self::collect_simple_return_capture_candidates_with_options(
+                            value, names, allow_this,
+                        )?;
+                        Self::collect_simple_assignment_target_capture_candidates(
+                            target, names, allow_this,
+                        )?;
+                    }
+                } else if Self::is_simple_compound_assignment_operator(*operator) {
+
+                    Self::collect_simple_assignment_target_capture_candidates(
+                        target, names, allow_this,
+                    )?;
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        value, names, allow_this,
+                    )?;
                 } else {
-                    Self::collect_simple_return_capture_candidates(value, names)?;
-                    Self::collect_simple_assignment_target_capture_candidates(target, names)?;
+                    return None;
                 }
             }
             Expr::Arrow { .. } => {
@@ -1977,7 +2943,11 @@ impl LazyFunctionCompileRecipe {
                     return None;
                 }
                 if let Some(super_class) = super_class {
-                    Self::collect_simple_return_capture_candidates(super_class, names)?;
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        super_class,
+                        names,
+                        allow_this,
+                    )?;
                 }
             }
             Expr::Object { properties, .. } => {
@@ -1990,12 +2960,18 @@ impl LazyFunctionCompileRecipe {
                                 return None;
                             }
                             if let ObjectKey::Computed { expr, .. } = key {
-                                Self::collect_simple_return_capture_candidates(expr, names)?;
+                                Self::collect_simple_return_capture_candidates_with_options(
+                                    expr, names, allow_this,
+                                )?;
                             }
-                            Self::collect_simple_return_capture_candidates(value, names)?;
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                value, names, allow_this,
+                            )?;
                         }
                         ObjectProperty::Spread { expr, .. } => {
-                            Self::collect_simple_return_capture_candidates(expr, names)?;
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                expr, names, allow_this,
+                            )?;
                         }
                     }
                 }
@@ -2007,6 +2983,7 @@ impl LazyFunctionCompileRecipe {
             | Expr::StringLiteral { .. }
             | Expr::WtfStringLiteral { .. }
             | Expr::RegExp { .. } => {}
+            Expr::This { .. } if allow_this => {}
             _ => return None,
         }
         Some(())
@@ -2086,23 +3063,284 @@ impl LazyFunctionCompileRecipe {
         }
     }
 
-    fn is_static_falsy_capture_gate(expr: &Expr) -> bool {
-        match expr {
-            Expr::BoolLiteral { value, .. } => !*value,
-            Expr::NullLiteral { .. } => true,
-            Expr::NumberLiteral { value, .. } => *value == 0.0 || value.is_nan(),
-            Expr::Identifier { name, .. } => name == "undefined" || name == "NaN",
-            Expr::Parenthesized { expr, .. } => Self::is_static_falsy_capture_gate(expr),
-            _ => false,
+    fn module_wrapper_static_truthiness(expr: &Expr) -> Option<bool> {
+        match expr_without_parentheses(expr) {
+            Expr::BoolLiteral { value, .. } => Some(*value),
+            Expr::NullLiteral { .. } => Some(false),
+            Expr::NumberLiteral { value, .. } => Some(*value != 0.0 && !value.is_nan()),
+            Expr::StringLiteral { value, .. } => Some(!value.is_empty()),
+            Expr::Identifier { name, .. } if name == "undefined" || name == "NaN" => Some(false),
+            Expr::Identifier { name, .. } if Self::is_cjs_wrapper_parameter_name(name) => {
+                Some(true)
+            }
+            Expr::Identifier { name, .. }
+                if matches!(
+                    name.as_str(),
+                    "Buffer" | "console" | "global" | "globalThis" | "process"
+                ) =>
+            {
+                Some(true)
+            }
+            Expr::Member {
+                object,
+                property,
+                optional: false,
+                ..
+            } => Self::module_wrapper_static_member_truthiness(object, property.as_ref()),
+            Expr::Unary {
+                operator: UnaryOp::LogicalNot,
+                argument,
+                ..
+            } => Self::module_wrapper_static_truthiness(argument).map(|value| !value),
+            Expr::Binary {
+                left,
+                right,
+                operator: BinaryOp::LogicalAnd,
+                ..
+            } => match Self::module_wrapper_static_truthiness(left) {
+                Some(false) => Some(false),
+                Some(true) => Self::module_wrapper_static_truthiness(right),
+                None => None,
+            },
+            Expr::Binary {
+                left,
+                right,
+                operator: BinaryOp::LogicalOr,
+                ..
+            } => match Self::module_wrapper_static_truthiness(left) {
+                Some(true) => Some(true),
+                Some(false) => Self::module_wrapper_static_truthiness(right),
+                None => None,
+            },
+            Expr::Binary {
+                left,
+                right,
+                operator,
+                ..
+            } if matches!(
+                operator,
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq | BinaryOp::StrictNe
+            ) =>
+            {
+                let eq = Self::module_wrapper_static_equality(left, right)?;
+                Some(if matches!(operator, BinaryOp::Eq | BinaryOp::StrictEq) {
+                    eq
+                } else {
+                    !eq
+                })
+            }
+            _ => None,
         }
+    }
+
+    fn module_wrapper_static_member_truthiness(
+        object: &Expr,
+        property: &MemberProperty,
+    ) -> Option<bool> {
+        let Expr::Identifier { name, .. } = expr_without_parentheses(object) else {
+            return None;
+        };
+        match property {
+            MemberProperty::Identifier { name: prop, .. }
+                if name == "module" && prop == "exports" =>
+            {
+                Some(true)
+            }
+            MemberProperty::Identifier { name: prop, .. } if name == "console" && prop == "log" => {
+                Some(true)
+            }
+            MemberProperty::Identifier { name: prop, .. } if name == "Buffer" && prop == "from" => {
+                Some(true)
+            }
+            MemberProperty::Identifier { name: prop, .. }
+                if prop == "document" && Self::is_module_wrapper_global_alias_name(name) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_module_wrapper_global_alias_name(name: &str) -> bool {
+        matches!(name, "global" | "globalThis" | "commonjsGlobal" | "_global")
+    }
+
+    fn module_wrapper_static_equality(left: &Expr, right: &Expr) -> Option<bool> {
+        if let Some(value) = Self::module_wrapper_typeof_string_equality(left, right) {
+            return Some(value);
+        }
+        if let Some(value) = Self::module_wrapper_typeof_string_equality(right, left) {
+            return Some(value);
+        }
+        match (
+            expr_without_parentheses(left),
+            expr_without_parentheses(right),
+        ) {
+            _ if Self::module_wrapper_static_member_identity(left).is_some()
+                && Self::module_wrapper_static_member_identity(right).is_some() =>
+            {
+                Some(
+                    Self::module_wrapper_static_member_identity(left)
+                        == Self::module_wrapper_static_member_identity(right),
+                )
+            }
+            (Expr::StringLiteral { value: left, .. }, Expr::StringLiteral { value: right, .. }) => {
+                Some(left == right)
+            }
+            (Expr::BoolLiteral { value: left, .. }, Expr::BoolLiteral { value: right, .. }) => {
+                Some(left == right)
+            }
+            _ => None,
+        }
+    }
+
+    fn module_wrapper_static_member_identity(expr: &Expr) -> Option<&'static str> {
+        let Expr::Member {
+            object,
+            property,
+            optional: false,
+            ..
+        } = expr_without_parentheses(expr)
+        else {
+            return None;
+        };
+        let Expr::Identifier { name, .. } = expr_without_parentheses(object) else {
+            return None;
+        };
+        match property.as_ref() {
+            MemberProperty::Identifier { name: prop, .. } if name == "Buffer" && prop == "from" => {
+                Some("Buffer.from")
+            }
+            MemberProperty::Identifier { name: prop, .. }
+                if name == "Uint8Array" && prop == "from" =>
+            {
+                Some("Uint8Array.from")
+            }
+            _ => None,
+        }
+    }
+
+    fn module_wrapper_typeof_string_equality(left: &Expr, right: &Expr) -> Option<bool> {
+        let Expr::Unary {
+            operator: UnaryOp::Typeof,
+            argument,
+            ..
+        } = expr_without_parentheses(left)
+        else {
+            return None;
+        };
+        let Expr::Identifier { name, .. } = expr_without_parentheses(argument) else {
+            return None;
+        };
+        let Expr::StringLiteral { value, .. } = expr_without_parentheses(right) else {
+            return None;
+        };
+        let present = Self::module_wrapper_name_is_present(name)?;
+        if value == "undefined" {
+            Some(!present)
+        } else if !present {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn module_wrapper_name_is_present(name: &str) -> Option<bool> {
+        if Self::is_cjs_wrapper_parameter_name(name)
+            || matches!(
+                name,
+                "Buffer" | "console" | "global" | "globalThis" | "process"
+            )
+        {
+            Some(true)
+        } else if Self::is_lazy_materializer_browser_or_umd_probe_name(name) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn is_typeof_browser_or_umd_probe(operator: UnaryOp, argument: &Expr) -> bool {
+        matches!(operator, UnaryOp::Typeof)
+            && matches!(
+                expr_without_parentheses(argument),
+                Expr::Identifier { name, .. }
+                    if Self::is_lazy_materializer_feature_probe_name(name)
+            )
+    }
+
+    fn feature_probe_names_guarded_by(expr: &Expr) -> Vec<String> {
+        let mut names = Vec::new();
+        Self::collect_feature_probe_names_guarded_by(expr, &mut names);
+        let mut seen = std::collections::HashSet::new();
+        names.retain(|name| seen.insert(name.clone()));
+        names
+    }
+
+    fn collect_feature_probe_names_guarded_by(expr: &Expr, names: &mut Vec<String>) {
+        match expr_without_parentheses(expr) {
+            Expr::Unary {
+                operator: UnaryOp::Typeof,
+                argument,
+                ..
+            } => {
+                if let Expr::Identifier { name, .. } = expr_without_parentheses(argument) {
+                    if Self::is_lazy_materializer_feature_probe_name(name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+            Expr::Binary {
+                left,
+                right,
+                operator:
+                    BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::StrictEq
+                    | BinaryOp::StrictNe
+                    | BinaryOp::LogicalAnd
+                    | BinaryOp::LogicalOr,
+                ..
+            } => {
+                Self::collect_feature_probe_names_guarded_by(left, names);
+                Self::collect_feature_probe_names_guarded_by(right, names);
+            }
+            Expr::Member {
+                object, property, ..
+            } => {
+                Self::collect_feature_probe_names_guarded_by(object, names);
+                if let MemberProperty::Computed { expr, .. } = property.as_ref() {
+                    Self::collect_feature_probe_names_guarded_by(expr, names);
+                }
+            }
+            Expr::Parenthesized { expr, .. } => {
+                Self::collect_feature_probe_names_guarded_by(expr, names);
+            }
+            _ => {}
+        }
+    }
+
+    fn extend_capture_candidates_except_guarded(
+        names: &mut Vec<String>,
+        candidates: Vec<String>,
+        guarded_names: &[String],
+    ) {
+        names.extend(
+            candidates
+                .into_iter()
+                .filter(|name| !guarded_names.iter().any(|guarded| guarded == name)),
+        );
     }
 
     fn collect_simple_assignment_target_capture_candidates(
         target: &Expr,
         names: &mut Vec<String>,
+        allow_this: bool,
     ) -> Option<()> {
         match expr_without_parentheses(target) {
-            Expr::Identifier { name, .. } => names.push(name.clone()),
+            Expr::Identifier { name, .. } => {
+                names.push(Self::assignment_target_capture_candidate(name))
+            }
             Expr::Member {
                 object,
                 property,
@@ -2112,9 +3350,56 @@ impl LazyFunctionCompileRecipe {
                 if *optional {
                     return None;
                 }
-                Self::collect_simple_return_capture_candidates(object, names)?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    object, names, allow_this,
+                )?;
                 if let MemberProperty::Computed { expr, .. } = property.as_ref() {
-                    Self::collect_simple_return_capture_candidates(expr, names)?;
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        expr, names, allow_this,
+                    )?;
+                }
+            }
+            Expr::Array { elements, .. } => {
+                for element in elements {
+                    match element {
+                        ArrayElement::Elision { .. } => {}
+                        ArrayElement::Expr(expr) => {
+                            Self::collect_simple_assignment_target_element_capture_candidates(
+                                expr, names, allow_this,
+                            )?;
+                        }
+                        ArrayElement::Spread { expr, .. } => {
+                            Self::collect_simple_assignment_target_capture_candidates(
+                                expr, names, allow_this,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Expr::Object { properties, .. } => {
+                for property in properties {
+                    match property {
+                        ObjectProperty::Property {
+                            key, value, kind, ..
+                        } => {
+                            if !matches!(kind, ObjectPropertyKind::Init) {
+                                return None;
+                            }
+                            if let ObjectKey::Computed { expr, .. } = key {
+                                Self::collect_simple_return_capture_candidates_with_options(
+                                    expr, names, allow_this,
+                                )?;
+                            }
+                            Self::collect_simple_assignment_target_element_capture_candidates(
+                                value, names, allow_this,
+                            )?;
+                        }
+                        ObjectProperty::Spread { expr, .. } => {
+                            Self::collect_simple_assignment_target_capture_candidates(
+                                expr, names, allow_this,
+                            )?;
+                        }
+                    }
                 }
             }
             _ => return None,
@@ -2122,12 +3407,59 @@ impl LazyFunctionCompileRecipe {
         Some(())
     }
 
+    fn collect_simple_assignment_target_element_capture_candidates(
+        target: &Expr,
+        names: &mut Vec<String>,
+        allow_this: bool,
+    ) -> Option<()> {
+        match expr_without_parentheses(target) {
+            Expr::Assign {
+                operator,
+                target,
+                value,
+                ..
+            } if matches!(operator, AssignOp::Assign) => {
+                Self::collect_simple_assignment_target_capture_candidates(
+                    target, names, allow_this,
+                )?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    value, names, allow_this,
+                )?;
+                Some(())
+            }
+            _ => {
+                Self::collect_simple_assignment_target_capture_candidates(target, names, allow_this)
+            }
+        }
+    }
+
+    fn is_simple_compound_assignment_operator(operator: AssignOp) -> bool {
+        matches!(
+            operator,
+            AssignOp::AddAssign
+                | AssignOp::SubAssign
+                | AssignOp::MulAssign
+                | AssignOp::DivAssign
+                | AssignOp::ModAssign
+                | AssignOp::PowAssign
+                | AssignOp::ShlAssign
+                | AssignOp::ShrAssign
+                | AssignOp::UShrAssign
+                | AssignOp::BitAndAssign
+                | AssignOp::BitOrAssign
+                | AssignOp::BitXorAssign
+        )
+    }
+
     fn collect_simple_body_plan_capture_candidates(
         plan: &SimpleLazyBodyPlan<'_>,
         names: &mut Vec<String>,
+        allow_this: bool,
     ) -> Option<()> {
         for decl in &plan.declarations {
-            Self::collect_simple_return_capture_candidates(decl.init, names)?;
+            Self::collect_simple_return_capture_candidates_with_options(
+                decl.init, names, allow_this,
+            )?;
         }
 
         enum MiddleCapture<'p, 'a> {
@@ -2147,16 +3479,24 @@ impl LazyFunctionCompileRecipe {
             match effect {
                 MiddleCapture::Assign(assignment) => {
 
-                    Self::collect_simple_return_capture_candidates(assignment.value, names)?;
-                    names.push(assignment.target.clone());
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        assignment.value,
+                        names,
+                        allow_this,
+                    )?;
+                    names.push(Self::assignment_target_capture_candidate(
+                        &assignment.target,
+                    ));
                 }
                 MiddleCapture::ExprStmt(expr) => {
-                    Self::collect_simple_return_capture_candidates(expr, names)?;
+                    Self::collect_simple_return_capture_candidates_with_options(
+                        expr, names, allow_this,
+                    )?;
                 }
             }
         }
         if let Some(expr) = plan.return_expr {
-            Self::collect_simple_return_capture_candidates(expr, names)?;
+            Self::collect_simple_return_capture_candidates_with_options(expr, names, allow_this)?;
         }
         Some(())
     }
@@ -2165,6 +3505,7 @@ impl LazyFunctionCompileRecipe {
         body: &[Stmt],
         names: &mut Vec<String>,
         local_names: &mut std::collections::HashSet<String>,
+        allow_this: bool,
     ) -> Option<()> {
         let profile_rejections =
             std::env::var_os("CRUFT_PROFILE_FBM147_HELPER_BODY_REJECTIONS").is_some();
@@ -2183,6 +3524,7 @@ impl LazyFunctionCompileRecipe {
                         if Self::collect_binding_pattern_capture_candidates(
                             &declarator.target,
                             names,
+                            allow_this,
                         )
                         .is_none()
                         {
@@ -2195,12 +3537,17 @@ impl LazyFunctionCompileRecipe {
                             return None;
                         }
                         if let Some(init) = declarator.init.as_ref() {
-                            if Self::collect_simple_return_capture_candidates(init, names).is_none()
+                            if Self::collect_simple_return_capture_candidates_with_options(
+                                init, names, allow_this,
+                            )
+                            .is_none()
                             {
                                 if profile_rejections {
                                     eprintln!(
                                         "cruft-profile-fbm147-helper-body-rejection: reason=variable_init.{} span={:?}",
-                                        Self::module_wrapper_expression_rejection_reason(init),
+                                        Self::detailed_module_wrapper_expression_rejection_reason(
+                                            init, allow_this
+                                        ),
                                         init.span()
                                     );
                                 }
@@ -2210,11 +3557,17 @@ impl LazyFunctionCompileRecipe {
                     }
                 }
                 Stmt::Expression { expr, .. } => {
-                    if Self::collect_simple_return_capture_candidates(expr, names).is_none() {
+                    if Self::collect_simple_return_capture_candidates_with_options(
+                        expr, names, allow_this,
+                    )
+                    .is_none()
+                    {
                         if profile_rejections {
                             eprintln!(
                                 "cruft-profile-fbm147-helper-body-rejection: reason=expression.{} span={:?}",
-                                Self::module_wrapper_expression_rejection_reason(expr),
+                                Self::detailed_module_wrapper_expression_rejection_reason(
+                                    expr, allow_this
+                                ),
                                 expr.span()
                             );
                         }
@@ -2223,28 +3576,31 @@ impl LazyFunctionCompileRecipe {
                 }
                 Stmt::Return { argument, .. } => {
                     if let Some(expr) = argument {
-                        if Self::collect_simple_return_capture_candidates(expr, names).is_none() {
+                        if Self::collect_simple_return_capture_candidates_with_options(
+                            expr, names, allow_this,
+                        )
+                        .is_none()
+                        {
                             if profile_rejections {
                                 eprintln!(
-                                    "cruft-profile-fbm147-helper-body-rejection: reason=return.{} span={:?}",
-                                    Self::module_wrapper_expression_rejection_reason(expr),
-                                    expr.span()
-                                );
+                                        "cruft-profile-fbm147-helper-body-rejection: reason=return.{} span={:?}",
+                                        Self::detailed_module_wrapper_expression_rejection_reason(
+                                            expr, allow_this
+                                        ),
+                                        expr.span()
+                                    );
                             }
                             return None;
                         }
                     }
                 }
                 Stmt::Block { body, .. } => {
-                    if Self::block_contains_lexical_declaration(body) {
-                        if profile_rejections {
-                            eprintln!(
-                                "cruft-profile-fbm147-helper-body-rejection: reason=block_lexical_declaration"
-                            );
-                        }
-                        return None;
-                    }
-                    Self::collect_helper_arrow_body_capture_candidates(body, names, local_names)?;
+                    Self::collect_helper_arrow_body_capture_candidates(
+                        body,
+                        names,
+                        local_names,
+                        allow_this,
+                    )?;
                 }
                 Stmt::FunctionDecl {
                     name,
@@ -2283,27 +3639,47 @@ impl LazyFunctionCompileRecipe {
                         return None;
                     }
                     let mut nested_names = Vec::new();
-                    let params =
-                        Self::collect_parameter_capture_candidates(params, &mut nested_names)?;
+                    let params = Self::collect_parameter_capture_candidates(
+                        params,
+                        &mut nested_names,
+                        true,
+                    )?;
                     let mut nested_locals: std::collections::HashSet<String> =
                         std::iter::once(name.name.clone()).collect();
+                    nested_locals.insert("arguments".to_string());
+                    Self::seed_function_scope_hoisted_names(body, &mut nested_locals);
                     if let Some(plan) = Self::simple_body_plan_for_body(body) {
                         nested_locals
                             .extend(plan.declarations.iter().map(|decl| decl.name.clone()));
                         Self::collect_simple_body_plan_capture_candidates(
                             &plan,
                             &mut nested_names,
+                            true,
                         )?;
                     } else {
                         Self::collect_helper_arrow_body_capture_candidates(
                             body,
                             &mut nested_names,
                             &mut nested_locals,
+                            true,
                         )?;
                     }
-                    for nested_name in nested_names {
-                        if !params.contains(&nested_name) && !nested_locals.contains(&nested_name) {
-                            names.push(nested_name);
+                    for candidate in nested_names {
+                        let nested_name = Self::capture_candidate_name(&candidate);
+                        if !params.contains(nested_name) && !nested_locals.contains(nested_name) {
+                            if !Self::is_lazy_materializer_browser_or_umd_probe_name(nested_name) {
+                                if std::env::var_os("CRUFT_PROFILE_FBM147_CAPTURE_CHAIN_DETAILS")
+                                    .is_some_and(|value| value != "0")
+                                {
+                                    eprintln!(
+                                        "cruft-profile-fbm147-capture-chain: boundary=helper_function_decl_propagate function={} name={} params_contains=false locals_contains=false span={:?}",
+                                        name.name,
+                                        nested_name,
+                                        stmt.span()
+                                    );
+                                }
+                                names.push(candidate);
+                            }
                         }
                     }
                 }
@@ -2330,8 +3706,12 @@ impl LazyFunctionCompileRecipe {
                     }
                     local_names.insert(name.name.clone());
                     if let Some(super_class) = super_class {
-                        if Self::collect_simple_return_capture_candidates(super_class, names)
-                            .is_none()
+                        if Self::collect_simple_return_capture_candidates_with_options(
+                            super_class,
+                            names,
+                            allow_this,
+                        )
+                        .is_none()
                         {
                             if profile_rejections {
                                 eprintln!(
@@ -2350,7 +3730,56 @@ impl LazyFunctionCompileRecipe {
                     alternate,
                     ..
                 } => {
-                    if Self::collect_simple_return_capture_candidates(test, names).is_none() {
+                    if let Some(truthy) = Self::module_wrapper_static_truthiness(test) {
+                        let mut test_names = Vec::new();
+                        if Self::collect_simple_return_capture_candidates_with_options(
+                            test,
+                            &mut test_names,
+                            allow_this,
+                        )
+                        .is_none()
+                        {
+                            if profile_rejections {
+                                eprintln!(
+                                    "cruft-profile-fbm147-helper-body-rejection: reason=if_test.{} span={:?}",
+                                    Self::module_wrapper_expression_rejection_reason(test),
+                                    test.span()
+                                );
+                            }
+                            return None;
+                        }
+                        let guarded_names = Self::feature_probe_names_guarded_by(test);
+                        Self::extend_capture_candidates_except_guarded(
+                            names,
+                            test_names,
+                            &guarded_names,
+                        );
+                        if truthy {
+                            Self::collect_helper_arrow_body_statement_capture_candidates(
+                                consequent.as_ref(),
+                                names,
+                                local_names,
+                                allow_this,
+                            )?;
+                        } else if let Some(alternate) = alternate {
+                            Self::collect_helper_arrow_body_statement_capture_candidates(
+                                alternate.as_ref(),
+                                names,
+                                local_names,
+                                allow_this,
+                            )?;
+                        }
+                        continue;
+                    }
+                    let guarded_names = Self::feature_probe_names_guarded_by(test);
+                    let mut test_names = Vec::new();
+                    if Self::collect_simple_return_capture_candidates_with_options(
+                        test,
+                        &mut test_names,
+                        allow_this,
+                    )
+                    .is_none()
+                    {
                         if profile_rejections {
                             eprintln!(
                                 "cruft-profile-fbm147-helper-body-rejection: reason=if_test.{} span={:?}",
@@ -2360,16 +3789,29 @@ impl LazyFunctionCompileRecipe {
                         }
                         return None;
                     }
+                    Self::extend_capture_candidates_except_guarded(
+                        names,
+                        test_names,
+                        &guarded_names,
+                    );
+                    let mut consequent_names = Vec::new();
                     Self::collect_helper_arrow_body_statement_capture_candidates(
                         consequent.as_ref(),
-                        names,
+                        &mut consequent_names,
                         local_names,
+                        allow_this,
                     )?;
+                    Self::extend_capture_candidates_except_guarded(
+                        names,
+                        consequent_names,
+                        &guarded_names,
+                    );
                     if let Some(alternate) = alternate {
                         Self::collect_helper_arrow_body_statement_capture_candidates(
                             alternate.as_ref(),
                             names,
                             local_names,
+                            allow_this,
                         )?;
                     }
                 }
@@ -2378,7 +3820,12 @@ impl LazyFunctionCompileRecipe {
                     cases,
                     ..
                 } => {
-                    if Self::collect_simple_return_capture_candidates(discriminant, names).is_none()
+                    if Self::collect_simple_return_capture_candidates_with_options(
+                        discriminant,
+                        names,
+                        allow_this,
+                    )
+                    .is_none()
                     {
                         if profile_rejections {
                             eprintln!(
@@ -2391,7 +3838,10 @@ impl LazyFunctionCompileRecipe {
                     }
                     for case in cases {
                         if let Some(test) = case.test.as_ref() {
-                            if Self::collect_simple_return_capture_candidates(test, names).is_none()
+                            if Self::collect_simple_return_capture_candidates_with_options(
+                                test, names, allow_this,
+                            )
+                            .is_none()
                             {
                                 if profile_rejections {
                                     eprintln!(
@@ -2407,6 +3857,7 @@ impl LazyFunctionCompileRecipe {
                             &case.consequent,
                             names,
                             local_names,
+                            allow_this,
                         )?;
                     }
                 }
@@ -2420,14 +3871,17 @@ impl LazyFunctionCompileRecipe {
                         block.as_ref(),
                         names,
                         local_names,
+                        allow_this,
                     )?;
                     if let Some(handler) = handler {
                         if let Some(param) = handler.param.as_ref() {
                             for id in param.collect_names() {
                                 local_names.insert(id.name.clone());
                             }
-                            if Self::collect_binding_pattern_capture_candidates(param, names)
-                                .is_none()
+                            if Self::collect_binding_pattern_capture_candidates(
+                                param, names, allow_this,
+                            )
+                            .is_none()
                             {
                                 if profile_rejections {
                                     eprintln!(
@@ -2442,6 +3896,7 @@ impl LazyFunctionCompileRecipe {
                             handler.body.as_ref(),
                             names,
                             local_names,
+                            allow_this,
                         )?;
                     }
                     if let Some(finalizer) = finalizer {
@@ -2449,11 +3904,16 @@ impl LazyFunctionCompileRecipe {
                             finalizer.as_ref(),
                             names,
                             local_names,
+                            allow_this,
                         )?;
                     }
                 }
                 Stmt::While { test, body, .. } => {
-                    if Self::collect_simple_return_capture_candidates(test, names).is_none() {
+                    if Self::collect_simple_return_capture_candidates_with_options(
+                        test, names, allow_this,
+                    )
+                    .is_none()
+                    {
                         if profile_rejections {
                             eprintln!(
                                 "cruft-profile-fbm147-helper-body-rejection: reason=while_test.{} span={:?}",
@@ -2467,6 +3927,7 @@ impl LazyFunctionCompileRecipe {
                         body.as_ref(),
                         names,
                         local_names,
+                        allow_this,
                     )?;
                 }
                 Stmt::DoWhile { body, test, .. } => {
@@ -2474,8 +3935,13 @@ impl LazyFunctionCompileRecipe {
                         body.as_ref(),
                         names,
                         local_names,
+                        allow_this,
                     )?;
-                    if Self::collect_simple_return_capture_candidates(test, names).is_none() {
+                    if Self::collect_simple_return_capture_candidates_with_options(
+                        test, names, allow_this,
+                    )
+                    .is_none()
+                    {
                         if profile_rejections {
                             eprintln!(
                                 "cruft-profile-fbm147-helper-body-rejection: reason=do_while_test.{} span={:?}",
@@ -2494,7 +3960,7 @@ impl LazyFunctionCompileRecipe {
                     ..
                 } => {
                     if let Some(init) = init {
-                        match init {
+                        match init.as_ref() {
                             ForInit::Variable(var)
                                 if matches!(
                                     var.kind,
@@ -2508,16 +3974,19 @@ impl LazyFunctionCompileRecipe {
                                     Self::collect_binding_pattern_capture_candidates(
                                         &declarator.target,
                                         names,
+                                        allow_this,
                                     )?;
                                     if let Some(init) = declarator.init.as_ref() {
-                                        Self::collect_simple_return_capture_candidates(
-                                            init, names,
+                                        Self::collect_simple_return_capture_candidates_with_options(
+                                            init, names, allow_this,
                                         )?;
                                     }
                                 }
                             }
                             ForInit::Expression(expr) => {
-                                Self::collect_simple_return_capture_candidates(expr, names)?;
+                                Self::collect_simple_return_capture_candidates_with_options(
+                                    expr, names, allow_this,
+                                )?;
                             }
                             _ => {
                                 if profile_rejections {
@@ -2531,15 +4000,20 @@ impl LazyFunctionCompileRecipe {
                         }
                     }
                     if let Some(test) = test {
-                        Self::collect_simple_return_capture_candidates(test, names)?;
+                        Self::collect_simple_return_capture_candidates_with_options(
+                            test, names, allow_this,
+                        )?;
                     }
                     if let Some(update) = update {
-                        Self::collect_simple_return_capture_candidates(update, names)?;
+                        Self::collect_simple_return_capture_candidates_with_options(
+                            update, names, allow_this,
+                        )?;
                     }
                     Self::collect_helper_arrow_body_statement_capture_candidates(
                         body.as_ref(),
                         names,
                         local_names,
+                        allow_this,
                     )?;
                 }
                 Stmt::ForIn {
@@ -2552,22 +4026,11 @@ impl LazyFunctionCompileRecipe {
                     await_: false,
                     ..
                 } => {
-                    let rusty_js_ast::ForBinding::Decl {
-                        kind: VariableKind::Var | VariableKind::Let | VariableKind::Const,
-                        target: BindingPattern::Identifier(id),
-                        ..
-                    } = left
-                    else {
-                        if profile_rejections {
-                            eprintln!(
-                                "cruft-profile-fbm147-helper-body-rejection: reason=for_binding span={:?}",
-                                stmt.span()
-                            );
-                        }
-                        return None;
-                    };
-                    local_names.insert(id.name.clone());
-                    if Self::collect_simple_return_capture_candidates(right, names).is_none() {
+                    if Self::collect_simple_return_capture_candidates_with_options(
+                        right, names, allow_this,
+                    )
+                    .is_none()
+                    {
                         if profile_rejections {
                             eprintln!(
                                 "cruft-profile-fbm147-helper-body-rejection: reason=for_right.{} span={:?}",
@@ -2577,14 +4040,62 @@ impl LazyFunctionCompileRecipe {
                         }
                         return None;
                     }
+                    match left.as_ref() {
+                        rusty_js_ast::ForBinding::Decl {
+                            kind: VariableKind::Var | VariableKind::Let | VariableKind::Const,
+                            target,
+                            ..
+                        } => {
+                            for id in target.collect_names() {
+                                local_names.insert(id.name.clone());
+                            }
+                            Self::collect_binding_pattern_capture_candidates(
+                                target, names, allow_this,
+                            )?;
+                        }
+                        rusty_js_ast::ForBinding::Pattern(pattern) => {
+                            Self::collect_preexisting_binding_pattern_capture_candidates(
+                                pattern, names, allow_this,
+                            )?;
+                        }
+                        rusty_js_ast::ForBinding::AssignmentTarget(target) => {
+                            if Self::collect_simple_assignment_target_capture_candidates(
+                                target, names, allow_this,
+                            )
+                            .is_none()
+                            {
+                                if profile_rejections {
+                                    eprintln!(
+                                        "cruft-profile-fbm147-helper-body-rejection: reason=for_binding span={:?}",
+                                        stmt.span()
+                                    );
+                                }
+                                return None;
+                            }
+                        }
+                        _ => {
+                            if profile_rejections {
+                                eprintln!(
+                                    "cruft-profile-fbm147-helper-body-rejection: reason=for_binding span={:?}",
+                                    stmt.span()
+                                );
+                            }
+                            return None;
+                        }
+                    }
                     Self::collect_helper_arrow_body_statement_capture_candidates(
                         body.as_ref(),
                         names,
                         local_names,
+                        allow_this,
                     )?;
                 }
                 Stmt::Throw { argument, .. } => {
-                    if Self::collect_simple_return_capture_candidates(argument, names).is_none() {
+                    if Self::collect_simple_return_capture_candidates_with_options(
+                        argument, names, allow_this,
+                    )
+                    .is_none()
+                    {
                         if profile_rejections {
                             eprintln!(
                                 "cruft-profile-fbm147-helper-body-rejection: reason=throw.{} span={:?}",
@@ -2599,6 +4110,14 @@ impl LazyFunctionCompileRecipe {
                 | Stmt::Continue { .. }
                 | Stmt::Debugger { .. }
                 | Stmt::Empty { .. } => {}
+                Stmt::Labelled { body, .. } => {
+                    Self::collect_helper_arrow_body_statement_capture_candidates(
+                        body.as_ref(),
+                        names,
+                        local_names,
+                        allow_this,
+                    )?;
+                }
                 _ => {
                     if profile_rejections {
                         eprintln!(
@@ -2610,107 +4129,112 @@ impl LazyFunctionCompileRecipe {
                     return None;
                 }
             }
+            if Self::module_wrapper_statement_always_exits(stmt) {
+                break;
+            }
         }
         Some(())
     }
 
-    fn block_contains_lexical_declaration(body: &[Stmt]) -> bool {
-        body.iter().any(|stmt| match stmt {
-            Stmt::Variable(var) => matches!(var.kind, VariableKind::Let | VariableKind::Const),
-            Stmt::ClassDecl { .. } => true,
-            Stmt::Block { body, .. } => Self::block_contains_lexical_declaration(body),
+    fn module_wrapper_statement_always_exits(stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Return { .. } | Stmt::Throw { .. } => true,
+            Stmt::Block { body, .. } => Self::module_wrapper_body_always_exits(body),
             Stmt::If {
                 consequent,
-                alternate,
+                alternate: Some(alternate),
                 ..
             } => {
-                Self::statement_contains_lexical_declaration(consequent)
-                    || alternate
-                        .as_ref()
-                        .is_some_and(|stmt| Self::statement_contains_lexical_declaration(stmt))
+                Self::module_wrapper_statement_always_exits(consequent.as_ref())
+                    && Self::module_wrapper_statement_always_exits(alternate.as_ref())
             }
-            Stmt::Try {
-                block,
-                handler,
-                finalizer,
-                ..
-            } => {
-                Self::statement_contains_lexical_declaration(block)
-                    || handler.as_ref().is_some_and(|handler| {
-                        handler.param.is_some()
-                            || Self::statement_contains_lexical_declaration(&handler.body)
-                    })
-                    || finalizer
-                        .as_ref()
-                        .is_some_and(|stmt| Self::statement_contains_lexical_declaration(stmt))
-            }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                Self::statement_contains_lexical_declaration(body)
-            }
-            Stmt::For { init, body, .. } => {
-                init.as_ref().is_some_and(|init| {
-                    matches!(
-                        init,
-                        ForInit::Variable(VariableStatement {
-                            kind: VariableKind::Let | VariableKind::Const,
-                            ..
-                        })
-                    )
-                }) || Self::statement_contains_lexical_declaration(body)
-            }
-            Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
-                matches!(
-                    left,
-                    ForBinding::Decl {
-                        kind: VariableKind::Let | VariableKind::Const,
-                        ..
-                    }
-                ) || Self::statement_contains_lexical_declaration(body)
-            }
-            Stmt::Switch { cases, .. } => cases
-                .iter()
-                .any(|case| Self::block_contains_lexical_declaration(&case.consequent)),
+            Stmt::Switch { cases, .. } => Self::module_wrapper_switch_always_exits(cases),
             _ => false,
-        })
+        }
     }
 
-    fn statement_contains_lexical_declaration(stmt: &Stmt) -> bool {
-        match stmt {
-            Stmt::Block { body, .. } => Self::block_contains_lexical_declaration(body),
-            other => Self::block_contains_lexical_declaration(std::slice::from_ref(other)),
+    fn module_wrapper_body_always_exits(body: &[Stmt]) -> bool {
+        body.iter().any(Self::module_wrapper_statement_always_exits)
+    }
+
+    fn module_wrapper_switch_always_exits(cases: &[rusty_js_ast::SwitchCase]) -> bool {
+        if cases.is_empty() || !cases.iter().any(|case| case.test.is_none()) {
+            return false;
         }
+        for start in 0..cases.len() {
+            let mut exits = false;
+            for case in cases.iter().skip(start) {
+                if Self::module_wrapper_body_always_exits(&case.consequent) {
+                    exits = true;
+                    break;
+                }
+            }
+            if !exits {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn seed_function_scope_hoisted_names(
+        body: &[Stmt],
+        local_names: &mut std::collections::HashSet<String>,
+    ) {
+        let mut var_names = Vec::new();
+        for stmt in body {
+            collect_hoisted_var_names(stmt, &mut var_names);
+            if let Stmt::FunctionDecl {
+                name: Some(name), ..
+            } = stmt
+            {
+                local_names.insert(name.name.clone());
+            }
+        }
+        local_names.extend(var_names.into_iter().map(|(name, _)| name));
     }
 
     fn collect_binding_pattern_capture_candidates(
         pattern: &BindingPattern,
         names: &mut Vec<String>,
+        allow_this: bool,
     ) -> Option<()> {
         match pattern {
             BindingPattern::Identifier(_) => {}
             BindingPattern::Array(array) => {
                 for element in &array.elements {
                     if let Some(element) = element {
-                        Self::collect_binding_pattern_capture_candidates(&element.target, names)?;
+                        Self::collect_binding_pattern_capture_candidates(
+                            &element.target,
+                            names,
+                            allow_this,
+                        )?;
                         if let Some(default) = element.default.as_ref() {
-                            Self::collect_simple_return_capture_candidates(default, names)?;
+                            Self::collect_simple_return_capture_candidates_with_options(
+                                default, names, allow_this,
+                            )?;
                         }
                     }
                 }
                 if let Some(rest) = array.rest.as_ref() {
-                    Self::collect_binding_pattern_capture_candidates(rest, names)?;
+                    Self::collect_binding_pattern_capture_candidates(rest, names, allow_this)?;
                 }
             }
             BindingPattern::Object(object) => {
                 for property in &object.properties {
                     if let PropertyKey::Computed(expr) = &property.key {
-                        Self::collect_simple_return_capture_candidates(expr, names)?;
+                        Self::collect_simple_return_capture_candidates_with_options(
+                            expr, names, allow_this,
+                        )?;
                     }
                     Self::collect_binding_pattern_capture_candidates(
                         &property.value.target,
                         names,
+                        allow_this,
                     )?;
                     if let Some(default) = property.value.default.as_ref() {
-                        Self::collect_simple_return_capture_candidates(default, names)?;
+                        Self::collect_simple_return_capture_candidates_with_options(
+                            default, names, allow_this,
+                        )?;
                     }
                 }
             }
@@ -2718,18 +4242,32 @@ impl LazyFunctionCompileRecipe {
         Some(())
     }
 
+    fn collect_preexisting_binding_pattern_capture_candidates(
+        pattern: &BindingPattern,
+        names: &mut Vec<String>,
+        allow_this: bool,
+    ) -> Option<()> {
+        for id in pattern.collect_names() {
+            names.push(id.name.clone());
+        }
+        Self::collect_binding_pattern_capture_candidates(pattern, names, allow_this)
+    }
+
     fn collect_parameter_capture_candidates(
         params: &[Parameter],
         names: &mut Vec<String>,
+        allow_this: bool,
     ) -> Option<std::collections::HashSet<String>> {
         let mut param_names = std::collections::HashSet::new();
         for param in params {
             for id in param.target.collect_names() {
                 param_names.insert(id.name.clone());
             }
-            Self::collect_binding_pattern_capture_candidates(&param.target, names)?;
+            Self::collect_binding_pattern_capture_candidates(&param.target, names, allow_this)?;
             if let Some(default) = param.default.as_ref() {
-                Self::collect_simple_return_capture_candidates(default, names)?;
+                Self::collect_simple_return_capture_candidates_with_options(
+                    default, names, allow_this,
+                )?;
             }
         }
         Some(param_names)
@@ -2739,18 +4277,20 @@ impl LazyFunctionCompileRecipe {
         stmt: &Stmt,
         names: &mut Vec<String>,
         local_names: &mut std::collections::HashSet<String>,
+        allow_this: bool,
     ) -> Option<()> {
         match stmt {
-            Stmt::Block { body, .. } => {
-                if Self::block_contains_lexical_declaration(body) {
-                    return None;
-                }
-                Self::collect_helper_arrow_body_capture_candidates(body, names, local_names)
-            }
+            Stmt::Block { body, .. } => Self::collect_helper_arrow_body_capture_candidates(
+                body,
+                names,
+                local_names,
+                allow_this,
+            ),
             other => Self::collect_helper_arrow_body_capture_candidates(
                 std::slice::from_ref(other),
                 names,
                 local_names,
+                allow_this,
             ),
         }
     }
@@ -2766,6 +4306,7 @@ impl LazyFunctionCompileRecipe {
             is_method: _,
             params,
             body,
+            span,
             ..
         } = expr_without_parentheses(callee)
         else {
@@ -2775,22 +4316,39 @@ impl LazyFunctionCompileRecipe {
             return None;
         }
         let mut nested_names = Vec::new();
-        let params = Self::collect_parameter_capture_candidates(params, &mut nested_names)?;
+        let params = Self::collect_parameter_capture_candidates(params, &mut nested_names, true)?;
         let mut local_names: std::collections::HashSet<String> =
             function_name.iter().map(|name| name.name.clone()).collect();
+        local_names.insert("arguments".to_string());
+        local_names.insert("this".to_string());
+        Self::seed_function_scope_hoisted_names(body, &mut local_names);
         if let Some(plan) = Self::simple_body_plan_for_body(body) {
             local_names.extend(plan.declarations.iter().map(|decl| decl.name.clone()));
-            Self::collect_simple_body_plan_capture_candidates(&plan, &mut nested_names)?;
+            Self::collect_simple_body_plan_capture_candidates(&plan, &mut nested_names, true)?;
         } else {
             Self::collect_helper_arrow_body_capture_candidates(
                 body,
                 &mut nested_names,
                 &mut local_names,
+                true,
             )?;
         }
-        for name in nested_names {
-            if !params.contains(&name) && !local_names.contains(&name) {
-                names.push(name);
+        for candidate in nested_names {
+            let name = Self::capture_candidate_name(&candidate);
+            if !params.contains(name) && !local_names.contains(name) {
+                if std::env::var_os("CRUFT_PROFILE_FBM147_CAPTURE_CHAIN_DETAILS")
+                    .is_some_and(|value| value != "0")
+                {
+                    let function_display = function_name
+                        .as_ref()
+                        .map(|name| name.name.as_str())
+                        .unwrap_or("<anonymous>");
+                    eprintln!(
+                        "cruft-profile-fbm147-capture-chain: boundary=function_expr_propagate function={} name={} params_contains=false locals_contains=false span={:?}",
+                        function_display, name, span
+                    );
+                }
+                names.push(candidate);
             }
         }
         Some(true)
@@ -2804,6 +4362,7 @@ impl LazyFunctionCompileRecipe {
             is_async,
             params,
             body,
+            span,
             ..
         } = expr_without_parentheses(callee)
         else {
@@ -2820,21 +4379,32 @@ impl LazyFunctionCompileRecipe {
             return None;
         }
         let mut nested_names = Vec::new();
-        let params = Self::collect_parameter_capture_candidates(params, &mut nested_names)?;
+        let params = Self::collect_parameter_capture_candidates(params, &mut nested_names, false)?;
         let mut local_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        Self::seed_function_scope_hoisted_names(&body_stmts, &mut local_names);
         if let Some(plan) = Self::simple_body_plan_for_body(&body_stmts) {
             local_names.extend(plan.declarations.iter().map(|decl| decl.name.clone()));
-            Self::collect_simple_body_plan_capture_candidates(&plan, &mut nested_names)?;
+            Self::collect_simple_body_plan_capture_candidates(&plan, &mut nested_names, false)?;
         } else {
             Self::collect_helper_arrow_body_capture_candidates(
                 &body_stmts,
                 &mut nested_names,
                 &mut local_names,
+                false,
             )?;
         }
-        for name in nested_names {
-            if !params.contains(&name) && !local_names.contains(&name) {
-                names.push(name);
+        for candidate in nested_names {
+            let name = Self::capture_candidate_name(&candidate);
+            if !params.contains(name) && !local_names.contains(name) {
+                if std::env::var_os("CRUFT_PROFILE_FBM147_CAPTURE_CHAIN_DETAILS")
+                    .is_some_and(|value| value != "0")
+                {
+                    eprintln!(
+                        "cruft-profile-fbm147-capture-chain: boundary=arrow_propagate function=<arrow> name={} params_contains=false locals_contains=false span={:?}",
+                        name, span
+                    );
+                }
+                names.push(candidate);
             }
         }
         Some(true)
@@ -2860,6 +4430,7 @@ impl LazyFunctionCompileRecipe {
         parent.source_line_starts = Rc::clone(&self.source_line_starts);
         parent.source_url = self.source_url.clone();
         parent.source_text = Rc::clone(&self.source_text);
+        parent.next_compile_source_span = self.source_span;
         parent.with_depth = self.inherited_with_depth;
         parent.inherited_with_depth = self.inherited_with_depth;
         parent.strict = self.strict;
@@ -2903,7 +4474,10 @@ impl LazyFunctionCompileRecipe {
         is_method: bool,
         arguments_forbidden: bool,
         is_class_constructor: bool,
+        declaration_binding_origin: Option<BindingOrigin>,
     ) -> FunctionProto {
+        let mut parts = parts;
+        fuse_local_i32_predicate_jump_envelopes(&mut parts.bytecode);
         FunctionProto {
             bytecode: parts.bytecode,
             constants: parts.constants,
@@ -2914,6 +4488,8 @@ impl LazyFunctionCompileRecipe {
             locals: parts.locals,
             catch_param_names,
             upvalues: parts.upvalues,
+            upvalue_binding_origins: Some(parts.upvalue_binding_origins),
+            declaration_binding_origin,
             rest_param_slot,
             arguments_slot,
             self_name_slot,
@@ -2922,6 +4498,7 @@ impl LazyFunctionCompileRecipe {
             is_generator,
             line_starts: parts.line_starts,
             source_map: parts.source_map,
+            call_method_sites: parts.call_method_sites,
             construct_tags: parts.construct_tags,
             source_url: parts.source_url,
             source_text: self.source_text_slice.clone(),
@@ -2967,11 +4544,23 @@ fn lazy_arrow_capture_descriptors(
 
 fn add_upvalue_to(
     table: &mut Vec<UpvalueDescriptor>,
+    origins: &mut Vec<Option<BindingOrigin>>,
     src: UpvalueSource,
     name: String,
     is_fn_self_name: bool,
+    origin: Option<BindingOrigin>,
 ) -> u16 {
     if let Some(i) = table.iter().position(|u| u.source == src) {
+
+        if origins.len() < table.len() {
+            origins.resize(table.len(), None);
+        }
+
+        if origins.get(i) != Some(&origin) {
+            if let Some(existing) = origins.get_mut(i) {
+                *existing = None;
+            }
+        }
         return i as u16;
     }
     let idx = table.len() as u16;
@@ -2980,6 +4569,7 @@ fn add_upvalue_to(
         name,
         is_fn_self_name,
     });
+    origins.push(origin);
     idx
 }
 
@@ -3022,7 +4612,7 @@ fn directive_has_use_strict(body: &[Stmt], source_text: &str) -> bool {
                 expr: Expr::StringLiteral { value, span },
                 ..
             } => {
-                let raw = source_text.get(span.start..span.end).unwrap_or("");
+                let raw = source_text.get(span.start()..span.end()).unwrap_or("");
                 if value == "use strict" && (raw == "\"use strict\"" || raw == "'use strict'") {
                     return true;
                 }
@@ -3092,7 +4682,7 @@ fn collect_global_escape_facts(
             continue;
         };
         match op {
-            Op::LoadGlobal | Op::StoreGlobal | Op::LoadGlobalOrUndef => {
+            Op::LoadGlobal | Op::StoreGlobal | Op::LoadGlobalOrUndef | Op::ScriptGlobalBind => {
                 if off + 2 < bytecode.len() {
                     let idx = decode_u16(bytecode, off + 1);
                     if let Some(Constant::String(s)) = constants.get(idx) {
@@ -3178,15 +4768,15 @@ fn class_method_source_span(src: &str, span: Span, is_static: bool) -> Span {
     if !is_static {
         return span;
     }
-    let Some(slice) = src.get(span.start..span.end) else {
+    let Some(slice) = src.get(span.start()..span.end()) else {
         return span;
     };
     let Some(rest) = slice.strip_prefix("static") else {
         return span;
     };
     Span::new(
-        span.start + "static".len() + leading_trivia_len(rest),
-        span.end,
+        span.start() + "static".len() + leading_trivia_len(rest),
+        span.end(),
     )
 }
 
@@ -3246,9 +4836,9 @@ fn stmt_contains_closure(stmt: &Stmt) -> bool {
             body,
             ..
         } => {
-            init.as_ref().is_some_and(for_init_contains_closure)
-                || test.as_ref().is_some_and(expr_contains_closure)
-                || update.as_ref().is_some_and(expr_contains_closure)
+            init.as_deref().is_some_and(for_init_contains_closure)
+                || test.as_deref().is_some_and(expr_contains_closure)
+                || update.as_deref().is_some_and(expr_contains_closure)
                 || stmt_contains_closure(body)
         }
         Stmt::ForIn {
@@ -3700,17 +5290,17 @@ fn class_field_initializer_call_expr(
                 span,
             });
             arguments.push(Argument::Expr(Expr::Identifier {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 span,
             }));
         }
     }
     let initializer = Expr::Function {
 
-        name: Some(BindingIdentifier {
+        name: Some(Box::new(BindingIdentifier {
             name: "__cruft_field_init__".to_string(),
             span,
-        }),
+        })),
         is_async: false,
         is_generator: false,
         is_method: false,
@@ -3725,7 +5315,7 @@ fn class_field_initializer_call_expr(
         callee: Box::new(Expr::Member {
             object: Box::new(initializer),
             property: Box::new(MemberProperty::Identifier {
-                name: "call".to_string(),
+                name: "call".into(),
                 span,
             }),
             optional: false,
@@ -3772,12 +5362,19 @@ thread_local! {
     static EVAL_COMPLETION_STASH: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 
+    static EVAL_EXPRESSION_COMPLETION_RETURN: std::cell::RefCell<bool> =
+        const { std::cell::RefCell::new(false) };
+
     static TEMPLATE_SOURCE_SALT: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
 pub fn set_eval_completion_stash(name: Option<String>) {
     EVAL_COMPLETION_STASH.with(|c| *c.borrow_mut() = name);
+}
+
+pub fn set_eval_expression_completion_return(enabled: bool) {
+    EVAL_EXPRESSION_COMPLETION_RETURN.with(|c| *c.borrow_mut() = enabled);
 }
 
 pub fn set_template_source_salt(salt: Option<String>) {
@@ -3794,7 +5391,9 @@ impl Compiler {
             bytecode: Vec::new(),
             constants: ConstantsPool::new_with_narrow_operand_seed(),
             locals: Vec::new(),
+            local_binding_origins: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             self_name_slot: None,
             loop_stack: Vec::new(),
             fn_finalizer_stack: Vec::new(),
@@ -3804,12 +5403,14 @@ impl Compiler {
             pending_labels: Vec::new(),
             enclosing: Vec::new(),
             upvalues: Vec::new(),
+            upvalue_binding_origins: Vec::new(),
             class_stack: Vec::new(),
             eval_outer_local_names: Vec::new(),
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             class_seq: 0,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -3822,6 +5423,12 @@ impl Compiler {
             source_line_starts: std::rc::Rc::new(Vec::new()),
             source_url: String::new(),
             source_text: std::rc::Rc::new(String::new()),
+            owner_source_text: std::rc::Rc::new(String::new()),
+            owner_source_start: 0,
+            owner_source_fingerprint_memo: Default::default(),
+            owner_provenance_admissible: false,
+            owner_lexical_path: Vec::new(),
+            next_owner_lexical_scope: 0,
             next_compile_source_span: None,
             block_depth: 0,
             block_pre_slots: Vec::new(),
@@ -3835,6 +5442,8 @@ impl Compiler {
             next_compile_is_arrow: false,
 
             eval_completion_global: EVAL_COMPLETION_STASH.with(|c| c.borrow_mut().take()),
+            eval_expression_completion_return: EVAL_EXPRESSION_COMPLETION_RETURN
+                .with(|c| std::mem::replace(&mut *c.borrow_mut(), false)),
             opt_chain_sinks: None,
             with_depth: 0,
             inherited_with_depth: 0,
@@ -4080,6 +5689,85 @@ impl Compiler {
         self.locals_snapshot = None;
     }
 
+    fn alloc_module_import_local(&mut self, desc: LocalDescriptor) -> u16 {
+        let idx = self.locals.len();
+        assert!(idx < u16::MAX as usize, "too many locals");
+        self.locals.push(desc);
+        self.local_binding_origins.push(None);
+        self.invalidate_locals_snapshot();
+        idx as u16
+    }
+
+    fn set_local_binding_origin(&mut self, slot: u16, origin: BindingOrigin) {
+        let entry = self
+            .local_binding_origins
+            .get_mut(slot as usize)
+            .expect("binding-origin slot must be allocated with its local");
+        *entry = Some(origin);
+    }
+
+    fn module_binding_origin(
+        &self,
+        name: &BindingIdentifier,
+        kind: BindingOriginKind,
+    ) -> BindingOrigin {
+        let fingerprint = self.owner_source_fingerprint_of(&self.source_text);
+        BindingOrigin::module_declared(name, kind, &self.source_text, fingerprint)
+    }
+
+    fn owner_source_fingerprint_of(&self, source: &std::rc::Rc<String>) -> (u64, u32) {
+        let key = (std::rc::Rc::as_ptr(source) as usize, source.len());
+        let mut memo = self.owner_source_fingerprint_memo.borrow_mut();
+        if let Some(&(_, fingerprint)) = memo.iter().find(|(k, _)| *k == key) {
+            return fingerprint;
+        }
+        let fingerprint = lazy_function_source_fingerprint(Some(source.as_str()));
+        if memo.len() >= 8 {
+            memo.remove(0);
+        }
+        memo.push((key, fingerprint));
+        fingerprint
+    }
+
+    fn current_owner_binding_origin(
+        &self,
+        name: &BindingIdentifier,
+        kind: BindingOriginKind,
+    ) -> Option<BindingOrigin> {
+        if !self.owner_provenance_admissible {
+            return None;
+        }
+        let fingerprint = self.owner_source_fingerprint_of(&self.owner_source_text);
+        let mut origin = BindingOrigin::owner_declared(
+            name,
+            kind,
+            &self.owner_source_text,
+            self.owner_source_start,
+            fingerprint,
+        )?;
+        origin.lexical_path = self.owner_lexical_path.clone();
+        Some(origin)
+    }
+
+    fn enter_owner_lexical_scope(&mut self) -> bool {
+        if !self.owner_provenance_admissible {
+            return false;
+        }
+        let Some(next) = self.next_owner_lexical_scope.checked_add(1) else {
+            self.owner_provenance_admissible = false;
+            return false;
+        };
+        self.owner_lexical_path.push(self.next_owner_lexical_scope);
+        self.next_owner_lexical_scope = next;
+        true
+    }
+
+    fn leave_owner_lexical_scope(&mut self, entered: bool) {
+        if entered {
+            self.owner_lexical_path.pop();
+        }
+    }
+
     fn capture_lazy_function_compile_recipe(
         &mut self,
         name: Option<BindingIdentifier>,
@@ -4091,6 +5779,7 @@ impl Compiler {
         params: &[Parameter],
         body: &[Stmt],
         source_text_slice: Option<Rc<String>>,
+        source_span: Option<Span>,
         direct_eval_parent_locals: Vec<String>,
         is_class_element: bool,
         is_class_constructor: bool,
@@ -4098,13 +5787,17 @@ impl Compiler {
     ) -> LazyFunctionCompileRecipe {
         let mut sub_enclosing: Vec<EnclosingFrame> = self.enclosing.iter().cloned().collect();
         let parent_locals = self.locals_snapshot();
+        let parent_local_binding_origins = Rc::new(self.local_binding_origins.clone());
         let parent_locals_name_index = self.locals_name_index_snapshot();
         let parent_upvalues = self.upvalues.clone();
+        let parent_upvalue_binding_origins = self.upvalue_binding_origins.clone();
         sub_enclosing.push(EnclosingFrame {
             locals: Rc::clone(&parent_locals),
+            local_binding_origins: Rc::clone(&parent_local_binding_origins),
             locals_name_index: Rc::clone(&parent_locals_name_index),
             self_name_slot: self.self_name_slot,
             upvalues: parent_upvalues.clone(),
+            upvalue_binding_origins: parent_upvalue_binding_origins.clone(),
         });
         LazyFunctionCompileRecipe {
             name,
@@ -4116,6 +5809,7 @@ impl Compiler {
             params: params.to_vec(),
             body: body.to_vec(),
             source_text_slice,
+            source_span,
             sub_enclosing,
             _parent_locals: parent_locals,
             parent_locals_name_index,
@@ -4184,7 +5878,7 @@ impl Compiler {
 
     fn source_slice_for_span(&self, span: Span) -> Option<Rc<String>> {
         self.source_text
-            .get(span.start..span.end)
+            .get(span.start()..span.end())
             .map(canonical_function_source_slice)
             .map(|s| Rc::new(s.to_string()))
     }
@@ -4215,6 +5909,8 @@ impl Compiler {
             .unwrap_or_default();
         let strict = self.strict;
         let source_text_slice = self.source_slice_for_span(span);
+        let (source_fingerprint, source_byte_len) =
+            lazy_function_source_fingerprint(source_text_slice.as_deref().map(String::as_str));
         let recipe = self.capture_lazy_function_compile_recipe(
             name,
             display_name_hint,
@@ -4225,20 +5921,20 @@ impl Compiler {
             params,
             body,
             source_text_slice,
+            Some(span),
             Vec::new(),
             false,
             false,
             false,
         );
-        let metadata = FunctionConstantMetadata {
-            display_name: display_name.clone(),
-            function_length: params.len() as u16,
-            is_async: false,
-            is_generator: false,
-            is_method: false,
-            strict,
-        };
-        let Some(captures) = recipe.preflight_simple_ordinary_upvalues() else {
+        let Some((captures, capture_binding_origins)) =
+            recipe.preflight_simple_ordinary_upvalues().or_else(|| {
+                recipe
+                    .has_module_wrapper_parameter_shape()
+                    .then(|| recipe.preflight_ordered_module_wrapper_upvalues())
+                    .flatten()
+            })
+        else {
             return false;
         };
         if captures
@@ -4247,6 +5943,18 @@ impl Compiler {
         {
             return false;
         }
+        let metadata = FunctionConstantMetadata {
+            display_name: display_name.clone(),
+            function_length: params.len() as u16,
+            parameter_count: params.len() as u16,
+            source_fingerprint,
+            source_byte_len,
+            recipe_fingerprint: lazy_function_recipe_fingerprint(params, body, &captures),
+            is_async: false,
+            is_generator: false,
+            is_method: false,
+            strict,
+        };
 
         for capture in &captures {
             if matches!(capture.source, UpvalueSource::Upvalue(_)) {
@@ -4254,13 +5962,20 @@ impl Compiler {
             }
         }
         let materializer_recipe = recipe.clone();
-        let lazy = LazyFunctionConstant::new_fallible_with_metadata_and_captures(
+        let materialization_captures = captures.clone();
+        let materialization_origins = capture_binding_origins.clone();
+        let lazy = LazyFunctionConstant::new_fallible_with_metadata_and_captures_and_origins(
             metadata,
             captures.clone(),
+            capture_binding_origins,
             move || {
-                materializer_recipe
-                    .materialize_via_eager_compiler()
-                    .map(Rc::new)
+                let mut proto = materializer_recipe.materialize_via_eager_compiler()?;
+                assert_eq!(
+                    proto.upvalues, materialization_captures,
+                    "lazy materialization must retain preflight capture descriptors"
+                );
+                proto.upvalue_binding_origins = Some(materialization_origins.clone());
+                Ok(Rc::new(proto))
             },
         );
         let idx = self.constants.intern(Constant::LazyFunction(lazy));
@@ -4290,7 +6005,12 @@ impl Compiler {
         {
             return None;
         }
+        if body.iter().any(|stmt| matches!(stmt, Stmt::If { .. })) {
+            return None;
+        }
         let source_text_slice = self.source_slice_for_span(span);
+        let (source_fingerprint, source_byte_len) =
+            lazy_function_source_fingerprint(source_text_slice.as_deref().map(String::as_str));
         let recipe = self.capture_lazy_function_compile_recipe(
             None,
             display_name_hint,
@@ -4301,18 +6021,23 @@ impl Compiler {
             params,
             body,
             source_text_slice,
+            Some(span),
             Vec::new(),
             false,
             false,
             false,
         );
-        let captures = recipe
+        let (captures, capture_binding_origins) = recipe
             .preflight_simple_ordinary_upvalues()
             .or_else(|| recipe.preflight_ordered_module_wrapper_upvalues())?;
         if captures
             .iter()
             .any(|capture| LazyFunctionCompileRecipe::is_cjs_wrapper_parameter_name(&capture.name))
         {
+            return None;
+        }
+        if !self.imports.is_empty() {
+
             return None;
         }
         for capture in &captures {
@@ -4323,19 +6048,30 @@ impl Compiler {
         let metadata = FunctionConstantMetadata {
             display_name: display_name_hint.unwrap_or_default().to_string(),
             function_length: params.len() as u16,
+            parameter_count: params.len() as u16,
+            source_fingerprint,
+            source_byte_len,
+            recipe_fingerprint: lazy_function_recipe_fingerprint(params, body, &captures),
             is_async: false,
             is_generator: false,
             is_method: false,
             strict: recipe.strict,
         };
         let materializer_recipe = recipe.clone();
-        let lazy = LazyFunctionConstant::new_fallible_with_metadata_and_captures(
+        let materialization_captures = captures.clone();
+        let materialization_origins = capture_binding_origins.clone();
+        let lazy = LazyFunctionConstant::new_fallible_with_metadata_and_captures_and_origins(
             metadata,
             captures.clone(),
+            capture_binding_origins,
             move || {
-                materializer_recipe
-                    .materialize_via_eager_compiler()
-                    .map(Rc::new)
+                let mut proto = materializer_recipe.materialize_via_eager_compiler()?;
+                assert_eq!(
+                    proto.upvalues, materialization_captures,
+                    "lazy materialization must retain preflight capture descriptors"
+                );
+                proto.upvalue_binding_origins = Some(materialization_origins.clone());
+                Ok(Rc::new(proto))
             },
         );
         let idx = self.constants.intern(Constant::LazyFunction(lazy));
@@ -4407,6 +6143,7 @@ impl Compiler {
             params,
             &body_stmts,
             self.source_slice_for_span(expr.span()),
+            Some(expr.span()),
             Vec::new(),
             false,
             false,
@@ -4526,6 +6263,8 @@ impl Compiler {
 
     pub fn set_source_text(&mut self, src: &str) {
         self.source_text = std::rc::Rc::new(src.to_string());
+        self.owner_source_text = std::rc::Rc::clone(&self.source_text);
+        self.owner_source_start = 0;
     }
 
     fn private_in_key_from_lowered_lhs(&self, expr: &Expr) -> Option<String> {
@@ -4535,7 +6274,7 @@ impl Compiler {
         if !value.starts_with('#') {
             return None;
         }
-        let src = self.source_text.get(span.start..span.end)?;
+        let src = self.source_text.get(span.start()..span.end())?;
         if src.starts_with('#') {
             Some(format!("{PRIVATE_IN_PREFIX}{value}"))
         } else {
@@ -4573,7 +6312,9 @@ impl Compiler {
 
         let is_mjs_url = !self.script_mode && self.source_url.ends_with(".mjs");
 
-        let is_cjs_wrapper = m.body.len() == 1
+        let is_cjs_wrapper = self.source_text.starts_with(
+            "export default (function (exports, require, module, __filename, __dirname) { ",
+        ) || (m.body.len() == 1
             && match m.body.first() {
                 Some(ModuleItem::Export(rusty_js_ast::ExportDeclaration::Default {
                     body: rusty_js_ast::DefaultExportBody::Expression { expr },
@@ -4586,12 +6327,12 @@ impl Compiler {
                     };
                     matches!(inner, rusty_js_ast::Expr::Function { params, .. }
                     if params.len() == 5
-                    && params.iter().zip(["exports","module","require","__filename","__dirname"].iter())
+                    && params.iter().zip(["exports","require","module","__filename","__dirname"].iter())
                         .all(|(p, expected)| matches!(&p.target,
                             rusty_js_ast::BindingPattern::Identifier(id) if id.name == **expected)))
                 }
                 _ => false,
-            };
+            });
         self.strict = self.force_strict
             || ((!is_cjs_wrapper)
                 && (is_mjs_url
@@ -4659,6 +6400,25 @@ impl Compiler {
         for item in &m.body {
             if let ModuleItem::Import(imp) = item {
                 let module_request = imp.specifier.value.clone();
+                let attributes = imp
+                    .attributes
+                    .iter()
+                    .map(|attribute| {
+                        let key = match &attribute.key {
+                            ModuleExportName::Ident(binding) => binding.name.clone(),
+                            ModuleExportName::String { value, .. } => value.clone(),
+                        };
+                        (key, attribute.value.clone())
+                    })
+                    .collect::<Vec<_>>();
+                let request = ModuleRequest {
+                    specifier: module_request.clone(),
+                    attributes,
+                    source_phase: imp.source_phase,
+                };
+                if !self.module_requests.contains(&request) {
+                    self.module_requests.push(request);
+                }
 
                 let type_attr = imp.attributes.iter().find_map(|a| {
                     let k = match &a.key {
@@ -4675,7 +6435,7 @@ impl Compiler {
                     self.side_effect_imports.push(module_request.clone());
                 }
                 if let Some(def) = &imp.default_binding {
-                    let slot = self.alloc_local(LocalDescriptor {
+                    let slot = self.alloc_module_import_local(LocalDescriptor {
                         name: def.name.clone(),
                         kind: VariableKind::Const,
                         depth: 0,
@@ -4695,7 +6455,7 @@ impl Compiler {
                     });
                 }
                 if let Some(ns) = &imp.namespace_binding {
-                    let slot = self.alloc_local(LocalDescriptor {
+                    let slot = self.alloc_module_import_local(LocalDescriptor {
                         name: ns.name.clone(),
                         kind: VariableKind::Const,
                         depth: 0,
@@ -4719,7 +6479,7 @@ impl Compiler {
                         ModuleExportName::Ident(b) => b.name.clone(),
                         ModuleExportName::String { value, .. } => value.clone(),
                     };
-                    let slot = self.alloc_local(LocalDescriptor {
+                    let slot = self.alloc_module_import_local(LocalDescriptor {
                         name: spec.local.name.clone(),
                         kind: VariableKind::Const,
                         depth: 0,
@@ -4765,14 +6525,24 @@ impl Compiler {
             };
             if let Some(n) = fn_name {
                 if !fn_pre_slots.contains_key(&n.name) {
-                    let slot = self.alloc_local(LocalDescriptor {
-                        name: n.name.clone(),
-                        kind: VariableKind::Var,
-                        depth: 0,
-                        top_level_lexical: false,
-                        script_global_var: false,
-                        pure_local_no_mirror: false,
-                    });
+
+                    let slot = if let Some(slot) = self.pre_allocated_slots.get(&n.name).copied() {
+                        slot
+                    } else {
+                        let slot = self.alloc_local(LocalDescriptor {
+                            name: n.name.clone(),
+                            kind: VariableKind::Var,
+                            depth: 0,
+                            top_level_lexical: false,
+                            script_global_var: false,
+                            pure_local_no_mirror: false,
+                        });
+                        self.set_local_binding_origin(
+                            slot,
+                            self.module_binding_origin(n, BindingOriginKind::Function),
+                        );
+                        slot
+                    };
                     fn_pre_slots.insert(n.name.clone(), slot);
                 }
                 continue;
@@ -4805,6 +6575,10 @@ impl Compiler {
                         script_global_var: false,
                         pure_local_no_mirror: false,
                     });
+                    self.set_local_binding_origin(
+                        slot,
+                        self.module_binding_origin(n, BindingOriginKind::Class),
+                    );
                     self.pre_allocated_slots.insert(n.name.clone(), slot);
                 }
                 continue;
@@ -4841,6 +6615,19 @@ impl Compiler {
                                 script_global_var: false,
                                 pure_local_no_mirror: false,
                             });
+                            self.set_local_binding_origin(
+                                slot,
+                                self.module_binding_origin(
+                                    id,
+                                    match v.kind {
+                                        VariableKind::Var => BindingOriginKind::Var,
+                                        VariableKind::Let => BindingOriginKind::Let,
+                                        VariableKind::Const => BindingOriginKind::Const,
+                                        VariableKind::Using => BindingOriginKind::Using,
+                                        VariableKind::AwaitUsing => BindingOriginKind::AwaitUsing,
+                                    },
+                                ),
+                            );
                             self.pre_allocated_slots.insert(id.name.clone(), slot);
                         }
                     }
@@ -4880,39 +6667,13 @@ impl Compiler {
                 global_var_names.extend(vars.into_iter().map(|(name, _)| name));
             }
             for name in global_var_names {
-                let helper_idx = self
-                    .constants
-                    .intern(Constant::String("__script_var_global_bind".into()));
-                encode_op(&mut self.bytecode, Op::LoadGlobal);
-                encode_u16(&mut self.bytecode, helper_idx);
-                let name_idx = self.constants.intern(Constant::String(name));
-                encode_op(&mut self.bytecode, Op::PushConst);
-                encode_u16(&mut self.bytecode, name_idx);
-                encode_op(&mut self.bytecode, Op::PushUndef);
-                encode_op(&mut self.bytecode, Op::PushFalse);
-                encode_op(&mut self.bytecode, Op::PushFalse);
-                encode_op(&mut self.bytecode, Op::Call);
-                encode_u8(&mut self.bytecode, 4);
-                encode_op(&mut self.bytecode, Op::Pop);
+                self.emit_script_global_bind(&name, None, crate::op::SCRIPT_GLOBAL_BIND_PREDECLARE);
             }
 
             let fn_global_names: std::collections::BTreeSet<String> =
                 fn_pre_slots.keys().cloned().collect();
             for name in fn_global_names {
-                let helper_idx = self
-                    .constants
-                    .intern(Constant::String("__script_var_global_bind".into()));
-                encode_op(&mut self.bytecode, Op::LoadGlobal);
-                encode_u16(&mut self.bytecode, helper_idx);
-                let name_idx = self.constants.intern(Constant::String(name));
-                encode_op(&mut self.bytecode, Op::PushConst);
-                encode_u16(&mut self.bytecode, name_idx);
-                encode_op(&mut self.bytecode, Op::PushUndef);
-                encode_op(&mut self.bytecode, Op::PushFalse);
-                encode_op(&mut self.bytecode, Op::PushFalse);
-                encode_op(&mut self.bytecode, Op::Call);
-                encode_u8(&mut self.bytecode, 4);
-                encode_op(&mut self.bytecode, Op::Pop);
+                self.emit_script_global_bind(&name, None, crate::op::SCRIPT_GLOBAL_BIND_PREDECLARE);
             }
         }
         if let Some(t) = t_prealloc {
@@ -4968,28 +6729,16 @@ impl Compiler {
                 encode_op(&mut self.bytecode, Op::StoreLocalHoistedFunc);
                 encode_u16(&mut self.bytecode, slot);
                 if self.script_var_env_is_global() {
-                    let helper_idx = self
-                        .constants
-                        .intern(Constant::String("__script_var_global_bind".into()));
-                    encode_op(&mut self.bytecode, Op::LoadGlobal);
-                    encode_u16(&mut self.bytecode, helper_idx);
-                    let name_idx = self.constants.intern(Constant::String(n.name.clone()));
-                    encode_op(&mut self.bytecode, Op::PushConst);
-                    encode_u16(&mut self.bytecode, name_idx);
-                    encode_op(&mut self.bytecode, Op::LoadLocal);
-                    encode_u16(&mut self.bytecode, slot);
-                    encode_op(
-                        &mut self.bytecode,
-                        if self.script_var_deletable {
-                            Op::PushTrue
-                        } else {
-                            Op::PushFalse
-                        },
+                    self.emit_script_global_bind(
+                        &n.name,
+                        Some(slot),
+                        crate::op::SCRIPT_GLOBAL_BIND_INITIALIZE
+                            | if self.script_var_deletable {
+                                crate::op::SCRIPT_GLOBAL_BIND_DELETABLE
+                            } else {
+                                0
+                            },
                     );
-                    encode_op(&mut self.bytecode, Op::PushTrue);
-                    encode_op(&mut self.bytecode, Op::Call);
-                    encode_u8(&mut self.bytecode, 4);
-                    encode_op(&mut self.bytecode, Op::Pop);
                 }
                 self.module_hoisted_functions.push(ModuleHoistedFunction {
                     slot,
@@ -5023,6 +6772,21 @@ impl Compiler {
                                     script_global_var: false,
                                     pure_local_no_mirror: false,
                                 });
+                                self.set_local_binding_origin(
+                                    slot,
+                                    self.module_binding_origin(
+                                        id,
+                                        match v.kind {
+                                            VariableKind::Var => BindingOriginKind::Var,
+                                            VariableKind::Let => BindingOriginKind::Let,
+                                            VariableKind::Const => BindingOriginKind::Const,
+                                            VariableKind::Using => BindingOriginKind::Using,
+                                            VariableKind::AwaitUsing => {
+                                                BindingOriginKind::AwaitUsing
+                                            }
+                                        },
+                                    ),
+                                );
                                 self.pre_allocated_slots.insert(id.name.clone(), slot);
                             }
                         }
@@ -5046,6 +6810,21 @@ impl Compiler {
                                         script_global_var: false,
                                         pure_local_no_mirror: false,
                                     });
+                                    self.set_local_binding_origin(
+                                        slot,
+                                        self.module_binding_origin(
+                                            id,
+                                            match v.kind {
+                                                VariableKind::Var => BindingOriginKind::Var,
+                                                VariableKind::Let => BindingOriginKind::Let,
+                                                VariableKind::Const => BindingOriginKind::Const,
+                                                VariableKind::Using => BindingOriginKind::Using,
+                                                VariableKind::AwaitUsing => {
+                                                    BindingOriginKind::AwaitUsing
+                                                }
+                                            },
+                                        ),
+                                    );
                                     self.pre_allocated_slots.insert(id.name.clone(), slot);
                                 }
                             }
@@ -5185,7 +6964,11 @@ impl Compiler {
             }
         }
 
-        encode_op(&mut self.bytecode, Op::ReturnUndef);
+        if self.eval_expression_completion_return {
+            encode_op(&mut self.bytecode, Op::Return);
+        } else {
+            encode_op(&mut self.bytecode, Op::ReturnUndef);
+        }
         if let Some(t) = t_exports {
             crate::compile_profile::add(
                 &crate::compile_profile::COMPILE_MODULE_EXPORTS_NS,
@@ -5220,6 +7003,7 @@ impl Compiler {
             .iter()
             .filter_map(|slot| self.locals.get(*slot as usize).map(|d| d.name.clone()))
             .collect();
+        fuse_local_i32_predicate_jump_envelopes(&mut self.bytecode);
 
         self.constants.drop_dedup_index();
         self.constants.shrink_to_fit();
@@ -5230,10 +7014,13 @@ impl Compiler {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             locals: std::mem::take(&mut self.locals),
+            binding_origins: std::mem::take(&mut self.local_binding_origins),
             catch_param_names,
             source_map: std::mem::take(&mut self.source_map),
+            call_method_sites: std::mem::take(&mut self.call_method_sites),
             source_text: Some(self.source_text.clone()),
             imports: std::mem::take(&mut self.imports),
+            module_requests: std::mem::take(&mut self.module_requests),
             exports: std::mem::take(&mut self.exports),
             reexport_sources: std::mem::take(&mut self.reexport_sources),
             side_effect_imports: std::mem::take(&mut self.side_effect_imports),
@@ -5245,6 +7032,7 @@ impl Compiler {
             eval_var_env_is_global: self.script_var_env_is_global(),
             global_env_alias: self.script_var_env_is_global() && self.script_global_env_alias,
             script_var_deletable: self.script_var_deletable,
+            eval_expression_completion_return: self.eval_expression_completion_return,
         };
         if std::env::var_os("CRUFT_PROTO_SIZE_DUMP").is_some() {
             dump_module_size_accounting(&cm);
@@ -5292,6 +7080,14 @@ impl Compiler {
                 ..
             } => {
                 let source_specifier = src.value.clone();
+                let request = ModuleRequest {
+                    specifier: source_specifier.clone(),
+                    attributes: Vec::new(),
+                    source_phase: false,
+                };
+                if !self.module_requests.contains(&request) {
+                    self.module_requests.push(request);
+                }
                 if !self.reexport_sources.iter().any(|s| s == &source_specifier) {
                     self.reexport_sources.push(source_specifier.clone());
                 }
@@ -5313,6 +7109,14 @@ impl Compiler {
             }
             ExportDeclaration::StarFrom { source, .. } => {
                 let source_specifier = source.value.clone();
+                let request = ModuleRequest {
+                    specifier: source_specifier.clone(),
+                    attributes: Vec::new(),
+                    source_phase: false,
+                };
+                if !self.module_requests.contains(&request) {
+                    self.module_requests.push(request);
+                }
                 if !self.reexport_sources.iter().any(|s| s == &source_specifier) {
                     self.reexport_sources.push(source_specifier.clone());
                 }
@@ -5322,6 +7126,14 @@ impl Compiler {
                 source, exported, ..
             } => {
                 let source_specifier = source.value.clone();
+                let request = ModuleRequest {
+                    specifier: source_specifier.clone(),
+                    attributes: Vec::new(),
+                    source_phase: false,
+                };
+                if !self.module_requests.contains(&request) {
+                    self.module_requests.push(request);
+                }
                 if !self.reexport_sources.iter().any(|s| s == &source_specifier) {
                     self.reexport_sources.push(source_specifier.clone());
                 }
@@ -5465,7 +7277,7 @@ impl Compiler {
 
                         let class_expr = Expr::Class {
                             decorators: Vec::new(),
-                            name: name.clone(),
+                            name: name.clone().map(Box::new),
                             super_class: super_class.clone().map(Box::new),
                             members: members.clone(),
                             span: *span,
@@ -5530,6 +7342,13 @@ impl Compiler {
     }
 
     fn compile_stmt(&mut self, s: &Stmt) -> Result<(), CompileError> {
+
+        if rusty_js_parser::parse_deadline_exceeded() {
+            return Err(CompileError {
+                span: s.span(),
+                message: rusty_js_parser::PARSE_DEADLINE_EXCEEDED.into(),
+            });
+        }
         let prof = crate::compile_profile::enabled();
         let stmt_profile =
             prof.then(|| (Self::stmt_profile_counters(s), std::time::Instant::now()));
@@ -5693,7 +7512,15 @@ impl Compiler {
                 {
                     self.profile_function_body_call_new_expr = true;
                 }
-                let expr_result = self.compile_expr(expr);
+                let expression_update_result_discarded = !self.eval_expression_completion_return
+                    && self.eval_completion_global.is_none()
+                    && matches!(expr, Expr::Update { .. })
+                    && self.compile_expr_update_discard_result(expr)?;
+                let expr_result = if expression_update_result_discarded {
+                    Ok(())
+                } else {
+                    self.compile_expr(expr)
+                };
                 self.profile_function_body_call_new_expr = prior_function_body_call_new_profile;
                 let profile_pd123_flowerrors_raise_expr_compile_detail = false;
                 if profile_pd123_flowerrors_raise_expr_compile_detail {
@@ -5703,8 +7530,8 @@ impl Compiler {
                         self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                         Self::profile_pd123_expr_shape(expr),
                         t.elapsed().as_nanos() as u64,
-                        expr.span().start,
-                        expr.span().end,
+                        expr.span().start(),
+                        expr.span().end(),
                         self.profile_source_line_excerpt(expr.span())
                     );
                     }
@@ -5725,8 +7552,8 @@ impl Compiler {
                             self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                             Self::profile_pd123_expr_shape(expr),
                             t.elapsed().as_nanos() as u64,
-                            expr.span().start,
-                            expr.span().end,
+                            expr.span().start(),
+                            expr.span().end(),
                             self.profile_source_line_excerpt(expr.span())
                         );
                     }
@@ -5737,8 +7564,8 @@ impl Compiler {
                         self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                         Self::profile_pd123_expr_shape(expr),
                         t.elapsed().as_nanos() as u64,
-                        expr.span().start,
-                        expr.span().end,
+                        expr.span().start(),
+                        expr.span().end(),
                         self.profile_source_line_excerpt(expr.span())
                     );
                 }
@@ -5786,10 +7613,14 @@ impl Compiler {
                 }
                 expr_result?;
 
-                if let Some(stash) = self.eval_completion_global.clone() {
+                if self.eval_expression_completion_return {
+
+                } else if let Some(stash) = self.eval_completion_global.clone() {
                     let idx = self.constants.intern(Constant::String(stash));
                     encode_op(&mut self.bytecode, Op::StoreGlobal);
                     encode_u16(&mut self.bytecode, idx);
+                } else if expression_update_result_discarded {
+
                 } else {
                     let profile_pd123_flowerrors_raise_stmt_pop_detail = false;
                     let exact_pd123_flowerrors_raise_pop_timer =
@@ -5804,8 +7635,8 @@ impl Compiler {
                             self.profile_pd123_proto_context
                                 .as_deref()
                                 .unwrap_or("<none>"),
-                            expr.span().start,
-                            expr.span().end,
+                            expr.span().start(),
+                            expr.span().end(),
                             self.profile_source_line_excerpt(expr.span())
                         );
                     }
@@ -5815,8 +7646,8 @@ impl Compiler {
                             "cruft-profile-pd123-parsemaybeassign-this-raise-expression-statement-detail: context={} phase=pop-emit opcode=Pop elapsed_ns={} span={}..{} source_line={}",
                             self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                             t.elapsed().as_nanos() as u64,
-                            expr.span().start,
-                            expr.span().end,
+                            expr.span().start(),
+                            expr.span().end(),
                             self.profile_source_line_excerpt(expr.span())
                         );
                     }
@@ -5873,8 +7704,8 @@ impl Compiler {
                                 .as_deref()
                                 .unwrap_or("<none>"),
                             name,
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             self.tail_ctx,
                             self.tail_eligible,
                             self.strict,
@@ -5903,7 +7734,7 @@ impl Compiler {
                         babel_var_arrow_return_arg_family =
                             Self::babel_var_arrow_return_arg_family(e);
                         let span = e.span();
-                        babel_var_arrow_return_arg_span = (span.start, span.end);
+                        babel_var_arrow_return_arg_span = (span.start(), span.end());
                     }
                     let t_babel_arg_compile = babel_var_arrow_return_name
                         .is_some()
@@ -6202,6 +8033,7 @@ impl Compiler {
 
                 let snapshot = self.locals.len();
                 self.block_depth += 1;
+                let entered_owner_scope = self.enter_owner_lexical_scope();
                 if let Some(t) = t_direct_if_cons_block_total {
                     crate::compile_profile::add(
                         &crate::compile_profile::ARROW_RETURN_NAMED_CLASS_METHOD_IF_CONS_BLOCK_BODY_IF_CONS_BLOCK_SETUP_NS,
@@ -6237,7 +8069,12 @@ impl Compiler {
                             continue;
                         }
                         for d in &v.declarators {
-                            if let rusty_js_ast::BindingPattern::Identifier(id) = &d.target {
+
+                            let bound: Vec<&rusty_js_ast::BindingIdentifier> = match &d.target {
+                                rusty_js_ast::BindingPattern::Identifier(id) => vec![id],
+                                pattern => pattern.collect_names(),
+                            };
+                            for id in bound {
                                 let pre = pre.get_or_insert_with(std::collections::HashMap::new);
                                 if pre.contains_key(&id.name) {
                                     continue;
@@ -6250,6 +8087,19 @@ impl Compiler {
                                     script_global_var: false,
                                     pure_local_no_mirror: false,
                                 });
+
+                                if !self.enclosing.is_empty() {
+                                    let origin_kind = match v.kind {
+                                        VariableKind::Let => BindingOriginKind::Let,
+                                        VariableKind::Const => BindingOriginKind::Const,
+                                        _ => unreachable!("block prescan admits only let/const"),
+                                    };
+                                    if let Some(origin) =
+                                        self.current_owner_binding_origin(id, origin_kind)
+                                    {
+                                        self.set_local_binding_origin(slot, origin);
+                                    }
+                                }
                                 pre.insert(id.name.clone(), slot);
                             }
                         }
@@ -6480,6 +8330,22 @@ impl Compiler {
                 let t_method_block_if_parent_direct_if_clause_block_prebind =
                     profile_method_block_if_parent_direct_if_clause_block_branch
                         .map(|_| std::time::Instant::now());
+                for s in body.iter() {
+                    if let Some((n, _, _, _, _, _)) = labelled_function_decl(s) {
+                        let pre = pre.get_or_insert_with(std::collections::HashMap::new);
+                        if !pre.contains_key(&n.name) {
+                            let slot = self.alloc_local(LocalDescriptor {
+                                name: n.name.clone(),
+                                kind: VariableKind::Let,
+                                depth: 0,
+                                top_level_lexical: false,
+                                script_global_var: false,
+                                pure_local_no_mirror: false,
+                            });
+                            pre.insert(n.name.clone(), slot);
+                        }
+                    }
+                }
                 for s in body.iter() {
                     if let Some((n, is_async, is_generator, params, fn_body, span)) =
                         labelled_function_decl(s)
@@ -6867,8 +8733,8 @@ impl Compiler {
                             branch,
                             Self::profile_pd123_stmt_shape_label(shape_index),
                             elapsed,
-                            s.span().start,
-                            s.span().end,
+                            s.span().start(),
+                            s.span().end(),
                             self.profile_source_line_excerpt(s.span())
                         );
                     }
@@ -6881,8 +8747,8 @@ impl Compiler {
                             branch,
                             expr_shape,
                             t.elapsed().as_nanos() as u64,
-                            s.span().start,
-                            s.span().end
+                            s.span().start(),
+                            s.span().end()
                         );
                     }
                     self.profile_pd123_direct_if_consequent_block_nested_if_consequent_block_body_if_consequent_expr =
@@ -6946,8 +8812,8 @@ impl Compiler {
                                 Self::profile_pd123_stmt_shape(s),
                                 pd123_method_if_branch_body_len,
                                 elapsed,
-                                s.span().start,
-                                s.span().end,
+                                s.span().start(),
+                                s.span().end(),
                                 source_line
                             );
                         }
@@ -7014,8 +8880,8 @@ impl Compiler {
                                 pd123_method_if_branch_body_stmt_profile
                                     .map(|t| t.elapsed().as_nanos() as u64)
                                     .unwrap_or(0),
-                                s.span().start,
-                                s.span().end,
+                                s.span().start(),
+                                s.span().end(),
                                 source_line
                             );
                         }
@@ -7060,8 +8926,8 @@ impl Compiler {
                                 pd123_nested_if_branch_body_stmt_profile
                                     .map(|t| t.elapsed().as_nanos() as u64)
                                     .unwrap_or(0),
-                                s.span().start,
-                                s.span().end,
+                                s.span().start(),
+                                s.span().end(),
                                 source_line
                             );
                         }
@@ -7106,8 +8972,8 @@ impl Compiler {
                                 pd123_recursive_if_branch_body_stmt_profile
                                     .map(|t| t.elapsed().as_nanos() as u64)
                                     .unwrap_or(0),
-                                s.span().start,
-                                s.span().end,
+                                s.span().start(),
+                                s.span().end(),
                                 source_line
                             );
                         }
@@ -7124,6 +8990,7 @@ impl Compiler {
                 body_result?;
                 self.block_pre_slots.pop();
                 self.block_depth -= 1;
+                self.leave_owner_lexical_scope(entered_owner_scope);
                 if let Some(t) = t_direct_if_cons_block_total {
                     crate::compile_profile::add(
                         &crate::compile_profile::ARROW_RETURN_NAMED_CLASS_METHOD_IF_CONS_BLOCK_BODY_IF_CONS_BLOCK_THROUGH_BODY_NS,
@@ -7609,6 +9476,26 @@ impl Compiler {
                                 local_slots.insert(id.name.clone(), s);
                                 s
                             };
+                            if self.block_depth == 0
+                                && !self.enclosing.is_empty()
+                                && self
+                                    .local_binding_origins
+                                    .get(slot as usize)
+                                    .is_some_and(Option::is_none)
+                            {
+                                let origin_kind = match v.kind {
+                                    VariableKind::Var => BindingOriginKind::Var,
+                                    VariableKind::Let => BindingOriginKind::Let,
+                                    VariableKind::Const => BindingOriginKind::Const,
+                                    VariableKind::Using => BindingOriginKind::Using,
+                                    VariableKind::AwaitUsing => BindingOriginKind::AwaitUsing,
+                                };
+                                if let Some(origin) =
+                                    self.current_owner_binding_origin(id, origin_kind)
+                                {
+                                    self.set_local_binding_origin(slot, origin);
+                                }
+                            }
                             if let Some(t0) = t_target {
                                 let elapsed = t0.elapsed().as_nanos() as u64;
                                 if profile_babel_default_var_decl {
@@ -7948,40 +9835,20 @@ impl Compiler {
                                 && (d.init.is_some() || !self.script_var_deletable)
                             {
                                 let t_mirror = prof.then(std::time::Instant::now);
-                                let helper_idx = self
-                                    .constants
-                                    .intern(Constant::String("__script_var_global_bind".into()));
-                                encode_op(&mut self.bytecode, Op::LoadGlobal);
-                                encode_u16(&mut self.bytecode, helper_idx);
-                                let name_idx =
-                                    self.constants.intern(Constant::String(id.name.clone()));
-                                encode_op(&mut self.bytecode, Op::PushConst);
-                                encode_u16(&mut self.bytecode, name_idx);
-                                if d.init.is_some() {
-                                    encode_op(&mut self.bytecode, Op::LoadLocal);
-                                    encode_u16(&mut self.bytecode, slot);
+                                let mode = if d.init.is_some() {
+                                    crate::op::SCRIPT_GLOBAL_BIND_INITIALIZE
                                 } else {
-                                    encode_op(&mut self.bytecode, Op::PushUndef);
-                                }
-                                encode_op(
-                                    &mut self.bytecode,
-                                    if self.script_var_deletable {
-                                        Op::PushTrue
-                                    } else {
-                                        Op::PushFalse
-                                    },
+                                    crate::op::SCRIPT_GLOBAL_BIND_PREDECLARE
+                                } | if self.script_var_deletable {
+                                    crate::op::SCRIPT_GLOBAL_BIND_DELETABLE
+                                } else {
+                                    0
+                                };
+                                self.emit_script_global_bind(
+                                    &id.name,
+                                    d.init.is_some().then_some(slot),
+                                    mode,
                                 );
-                                encode_op(
-                                    &mut self.bytecode,
-                                    if d.init.is_some() {
-                                        Op::PushTrue
-                                    } else {
-                                        Op::PushFalse
-                                    },
-                                );
-                                encode_op(&mut self.bytecode, Op::Call);
-                                encode_u8(&mut self.bytecode, 4);
-                                encode_op(&mut self.bytecode, Op::Pop);
                                 if let Some(t0) = t_mirror {
                                     let elapsed = t0.elapsed().as_nanos() as u64;
                                     cp::add(&cp::VAR_SCRIPT_GLOBAL_MIRROR_NS, elapsed);
@@ -8025,6 +9892,16 @@ impl Compiler {
                             for id in pat.collect_names() {
                                 if pre_reuse_ok && self.pre_allocated_slots.contains_key(&id.name) {
 
+                                    continue;
+                                }
+
+                                if matches!(v.kind, VariableKind::Let | VariableKind::Const)
+                                    && self
+                                        .block_pre_slots
+                                        .last()
+                                        .and_then(|m| m.as_ref())
+                                        .is_some_and(|m| m.contains_key(&id.name))
+                                {
                                     continue;
                                 }
                                 self.alloc_local(LocalDescriptor {
@@ -8094,8 +9971,8 @@ impl Compiler {
                                 self.source_url,
                                 target_name,
                                 init_variant,
-                                d.span.start,
-                                d.span.end,
+                                d.span.start(),
+                                d.span.end(),
                                 elapsed,
                                 babel_default_var_target_ns,
                                 babel_default_var_init_ns,
@@ -8139,7 +10016,7 @@ impl Compiler {
                     }
                 }
             }
-            Stmt::Throw { argument, .. } => {
+            Stmt::Throw { argument, span } => {
                 let exact_pd123_flowerrors_adjacent_throw_stmt = self
                     .profile_pd123_proto_context
                     .as_deref()
@@ -8170,12 +10047,14 @@ impl Compiler {
                         self.profile_pd123_proto_context
                             .as_deref()
                             .unwrap_or("<none>"),
-                        argument.span().start,
-                        argument.span().end,
+                        argument.span().start(),
+                        argument.span().end(),
                         self.profile_source_line_excerpt(argument.span())
                     );
                 }
                 self.compile_expr(argument)?;
+
+                self.record_span(*span);
                 encode_op(&mut self.bytecode, Op::Throw);
             }
             Stmt::Debugger { .. } => {
@@ -8367,8 +10246,8 @@ impl Compiler {
                                         .as_deref()
                                         .map(Self::profile_pd123_stmt_shape)
                                         .unwrap_or("<none>"),
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     elapsed,
                                     self.profile_source_line_excerpt(*span)
                                 );
@@ -8498,8 +10377,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             source_line
                         );
@@ -8524,8 +10403,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             self.profile_source_line_excerpt(*span)
                         );
@@ -8558,8 +10437,8 @@ impl Compiler {
                             .as_deref()
                             .map(Self::profile_pd123_stmt_shape)
                             .unwrap_or("<none>"),
-                        span.start,
-                        span.end,
+                        span.start(),
+                        span.end(),
                         elapsed,
                         self.profile_source_line_excerpt(*span)
                     );
@@ -8704,8 +10583,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             source_line
                         );
@@ -8730,8 +10609,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             self.profile_source_line_excerpt(*span)
                         );
@@ -8755,8 +10634,8 @@ impl Compiler {
                             .as_deref()
                             .map(Self::profile_pd123_stmt_shape)
                             .unwrap_or("<none>"),
-                        span.start,
-                        span.end,
+                        span.start(),
+                        span.end(),
                         elapsed,
                         self.profile_source_line_excerpt(*span)
                     );
@@ -9035,8 +10914,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             source_line
                         );
@@ -9061,8 +10940,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             self.profile_source_line_excerpt(*span)
                         );
@@ -9095,8 +10974,8 @@ impl Compiler {
                             .as_deref()
                             .map(Self::profile_pd123_stmt_shape)
                             .unwrap_or("<none>"),
-                        span.start,
-                        span.end,
+                        span.start(),
+                        span.end(),
                         elapsed,
                         self.profile_source_line_excerpt(*span)
                     );
@@ -9197,8 +11076,8 @@ impl Compiler {
                                     .as_deref()
                                     .map(Self::profile_pd123_stmt_shape)
                                     .unwrap_or("<none>"),
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 elapsed,
                                 source_line
                             );
@@ -9223,8 +11102,8 @@ impl Compiler {
                                     .as_deref()
                                     .map(Self::profile_pd123_stmt_shape)
                                     .unwrap_or("<none>"),
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 elapsed,
                                 self.profile_source_line_excerpt(*span)
                             );
@@ -9248,8 +11127,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             self.profile_source_line_excerpt(*span)
                         );
@@ -9480,8 +11359,8 @@ impl Compiler {
                                     .as_deref()
                                     .map(Self::profile_pd123_stmt_shape)
                                     .unwrap_or("<none>"),
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 elapsed,
                                 source_line
                             );
@@ -9506,8 +11385,8 @@ impl Compiler {
                                     .as_deref()
                                     .map(Self::profile_pd123_stmt_shape)
                                     .unwrap_or("<none>"),
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 elapsed,
                                 self.profile_source_line_excerpt(*span)
                             );
@@ -9540,8 +11419,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             self.profile_source_line_excerpt(*span)
                         );
@@ -9647,8 +11526,8 @@ impl Compiler {
                                     .as_deref()
                                     .map(Self::profile_pd123_stmt_shape)
                                     .unwrap_or("<none>"),
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 elapsed,
                                 source_line
                             );
@@ -9673,8 +11552,8 @@ impl Compiler {
                                     .as_deref()
                                     .map(Self::profile_pd123_stmt_shape)
                                     .unwrap_or("<none>"),
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 elapsed,
                                 self.profile_source_line_excerpt(*span)
                             );
@@ -9698,8 +11577,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             self.profile_source_line_excerpt(*span)
                         );
@@ -9799,8 +11678,8 @@ impl Compiler {
                                     .as_deref()
                                     .map(Self::profile_pd123_stmt_shape)
                                     .unwrap_or("<none>"),
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 elapsed,
                                 source_line
                             );
@@ -9825,8 +11704,8 @@ impl Compiler {
                                     .as_deref()
                                     .map(Self::profile_pd123_stmt_shape)
                                     .unwrap_or("<none>"),
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 elapsed,
                                 self.profile_source_line_excerpt(*span)
                             );
@@ -9850,8 +11729,8 @@ impl Compiler {
                                 .as_deref()
                                 .map(Self::profile_pd123_stmt_shape)
                                 .unwrap_or("<none>"),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             self.profile_source_line_excerpt(*span)
                         );
@@ -9889,8 +11768,8 @@ impl Compiler {
                             .map(Self::profile_pd123_stmt_shape)
                             .unwrap_or("<none>"),
                         alternate.is_some(),
-                        span.start,
-                        span.end
+                        span.start(),
+                        span.end()
                     );
                 }
                 if profile_method_block_if_consequent_block_body_direct_if {
@@ -9912,8 +11791,8 @@ impl Compiler {
                             .map(Self::profile_pd123_stmt_shape)
                             .unwrap_or("<none>"),
                         alternate.is_some(),
-                        span.start,
-                        span.end
+                        span.start(),
+                        span.end()
                     );
                 }
                 if profile_method_block_if_recursive_if {
@@ -9935,8 +11814,8 @@ impl Compiler {
                             .map(Self::profile_pd123_stmt_shape)
                             .unwrap_or("<none>"),
                         alternate.is_some(),
-                        span.start,
-                        span.end
+                        span.start(),
+                        span.end()
                     );
                 }
             }
@@ -10028,7 +11907,7 @@ impl Compiler {
 
                 let mut per_iter_slots: Vec<u16> = Vec::new();
                 if let Some(init) = init {
-                    match init {
+                    match init.as_ref() {
                         ForInit::Variable(v) => {
                             let needs_per_iter = matches!(
                                 v.kind,
@@ -10102,8 +11981,10 @@ impl Compiler {
                     self.patch_jump_at(site);
                 }
                 if let Some(u) = update {
-                    self.compile_expr(u)?;
-                    encode_op(&mut self.bytecode, Op::Pop);
+                    if !self.compile_expr_update_discard_result(u)? {
+                        self.compile_expr(u)?;
+                        encode_op(&mut self.bytecode, Op::Pop);
+                    }
                 }
                 self.emit_back_jump(test_pos);
                 if let Some(j) = jump_if_false {
@@ -10132,7 +12013,7 @@ impl Compiler {
                 ..
             } => {
 
-                if let rusty_js_ast::ForBinding::Decl { kind, target, .. } = left {
+                if let rusty_js_ast::ForBinding::Decl { kind, target, .. } = left.as_ref() {
                     if matches!(kind, VariableKind::Let | VariableKind::Const) {
                         let head_names: Vec<String> = target
                             .collect_names()
@@ -10185,7 +12066,7 @@ impl Compiler {
                     Option<rusty_js_ast::BindingPattern>,
                     bool,
                     Option<rusty_js_ast::Expr>,
-                ) = match left {
+                ) = match left.as_ref() {
                     rusty_js_ast::ForBinding::Decl { kind, target, .. } => {
                         match target {
                             rusty_js_ast::BindingPattern::Identifier(id) => {
@@ -10239,7 +12120,10 @@ impl Compiler {
                                     });
                                 }
                                 let s = self.alloc_temp("<forof.src>");
-                                let fresh = matches!(kind, VariableKind::Let | VariableKind::Const);
+
+                                let fresh = matches!(kind, VariableKind::Let | VariableKind::Const)
+                                    && (stmt_contains_closure(body)
+                                        || stmt_contains_direct_eval(body));
                                 (s, Some(pat.clone()), fresh, None)
                             }
                         }
@@ -10281,6 +12165,9 @@ impl Compiler {
                         continue;
                     }
                     if matches!(kind, VariableKind::Let | VariableKind::Const) {
+
+                        encode_op(&mut self.bytecode, Op::ResetLocalCell);
+                        encode_u16(&mut self.bytecode, i as u16);
                         encode_op(&mut self.bytecode, Op::PushTDZ);
                         encode_op(&mut self.bytecode, Op::InitLocal);
                         encode_u16(&mut self.bytecode, i as u16);
@@ -10426,7 +12313,7 @@ impl Compiler {
                 if let Some(pat) = &destr_pat {
 
                     let is_assignment_pattern = matches!(
-                        left,
+                        left.as_ref(),
                         rusty_js_ast::ForBinding::Pattern(rusty_js_ast::BindingPattern::Array(_))
                             | rusty_js_ast::ForBinding::Pattern(
                                 rusty_js_ast::BindingPattern::Object(_)
@@ -10685,28 +12572,16 @@ impl Compiler {
                         encode_u16(&mut self.bytecode, slot);
 
                         if self.block_depth == 0 && self.script_var_env_is_global() {
-                            let helper_idx = self
-                                .constants
-                                .intern(Constant::String("__script_var_global_bind".into()));
-                            encode_op(&mut self.bytecode, Op::LoadGlobal);
-                            encode_u16(&mut self.bytecode, helper_idx);
-                            let name_idx = self.constants.intern(Constant::String(n.name.clone()));
-                            encode_op(&mut self.bytecode, Op::PushConst);
-                            encode_u16(&mut self.bytecode, name_idx);
-                            encode_op(&mut self.bytecode, Op::LoadLocal);
-                            encode_u16(&mut self.bytecode, slot);
-                            encode_op(
-                                &mut self.bytecode,
-                                if self.script_var_deletable {
-                                    Op::PushTrue
-                                } else {
-                                    Op::PushFalse
-                                },
+                            self.emit_script_global_bind(
+                                &n.name,
+                                Some(slot),
+                                crate::op::SCRIPT_GLOBAL_BIND_INITIALIZE
+                                    | if self.script_var_deletable {
+                                        crate::op::SCRIPT_GLOBAL_BIND_DELETABLE
+                                    } else {
+                                        0
+                                    },
                             );
-                            encode_op(&mut self.bytecode, Op::PushTrue);
-                            encode_op(&mut self.bytecode, Op::Call);
-                            encode_u8(&mut self.bytecode, 4);
-                            encode_op(&mut self.bytecode, Op::Pop);
                         }
                     }
 
@@ -10766,6 +12641,7 @@ impl Compiler {
 
                     let scope_snapshot = self.locals.len();
                     self.block_depth += 1;
+                    let entered_owner_scope = self.enter_owner_lexical_scope();
 
                     if let Some(p) = &h.param {
                         match p {
@@ -10778,6 +12654,11 @@ impl Compiler {
                                     script_global_var: false,
                                     pure_local_no_mirror: false,
                                 });
+                                if let Some(origin) = self
+                                    .current_owner_binding_origin(id, BindingOriginKind::Parameter)
+                                {
+                                    self.set_local_binding_origin(slot, origin);
+                                }
                                 self.catch_param_slots.insert(slot);
                                 encode_op(&mut self.bytecode, Op::StoreLocal);
                                 encode_u16(&mut self.bytecode, slot);
@@ -10831,6 +12712,7 @@ impl Compiler {
                         self.try_block_depth = self.try_block_depth.saturating_sub(1);
                     }
                     self.block_depth -= 1;
+                    self.leave_owner_lexical_scope(entered_owner_scope);
                     for i in scope_snapshot..self.locals.len() {
                         let nm = &self.locals[i].name;
                         if !nm.starts_with('<') {
@@ -11020,7 +12902,7 @@ impl Compiler {
                 if selected_hoist_decl_body {
                     self.profile_function_body_method_call_arg_function_proto_hoist_decl_proto_body_class = true;
                 }
-                self.compile_class(*span, name.as_ref(), super_class.as_ref(), members)?;
+                self.compile_class(*span, name.as_ref(), super_class.as_deref(), members)?;
                 self.profile_function_body_method_call_arg_function_proto_hoist_decl_proto_body_class =
                     old_selected_body_class;
                 if let Some(t0) = t_class_compile {
@@ -11195,7 +13077,7 @@ impl Compiler {
                 left, right, body, ..
             } => {
 
-                if let rusty_js_ast::ForBinding::Decl { kind, target, .. } = left {
+                if let rusty_js_ast::ForBinding::Decl { kind, target, .. } = left.as_ref() {
                     if matches!(kind, VariableKind::Let | VariableKind::Const) {
                         let head_names: Vec<String> = target
                             .collect_names()
@@ -11239,7 +13121,7 @@ impl Compiler {
                     Option<rusty_js_ast::BindingPattern>,
                     bool,
                     Option<rusty_js_ast::Expr>,
-                ) = match left {
+                ) = match left.as_ref() {
                     rusty_js_ast::ForBinding::Decl { kind, target, .. } => match target {
                         rusty_js_ast::BindingPattern::Identifier(id) => {
                             let s = if matches!(kind, VariableKind::Var) {
@@ -11426,7 +13308,7 @@ impl Compiler {
 
                 if let Some(pat) = &destr_pat {
                     let is_assignment_pattern = matches!(
-                        left,
+                        left.as_ref(),
                         rusty_js_ast::ForBinding::Pattern(rusty_js_ast::BindingPattern::Array(_))
                             | rusty_js_ast::ForBinding::Pattern(
                                 rusty_js_ast::BindingPattern::Object(_)
@@ -15259,7 +17141,7 @@ impl Compiler {
                         }
                         rusty_js_ast::PropertyKey::Number(n) => {
                             let name = number_property_key(*n);
-                            let k = self.constants.intern(Constant::String(name.clone()));
+                            let k = self.constants.intern(Constant::String(name.to_string()));
                             encode_op(&mut self.bytecode, Op::PushConst);
                             encode_u16(&mut self.bytecode, k);
                             self.emit_object_rest_exclusion_append(
@@ -15371,6 +17253,16 @@ impl Compiler {
             done_skip_end = Some(self.emit_jump(Op::Jump));
             self.patch_jump(j_not_done);
         }
+        let fast_path = done_slot.map(|slot| {
+            let value_slot = self.alloc_temp("<destr.iter.fast.value>");
+            let op_off = self.bytecode.len();
+            encode_op(&mut self.bytecode, Op::ForOfFastNext);
+            encode_u16(&mut self.bytecode, iter_slot);
+            encode_u16(&mut self.bytecode, value_slot);
+            encode_i32(&mut self.bytecode, 0);
+            self.bytecode.extend_from_slice(&[0u8, 0u8]);
+            (slot, value_slot, op_off)
+        });
         let step_idx = self
             .constants
             .intern(Constant::String("__destr_iter_step".into()));
@@ -15403,6 +17295,33 @@ impl Compiler {
         encode_op(&mut self.bytecode, Op::Pop);
         encode_op(&mut self.bytecode, Op::PushUndef);
         self.patch_jump(j_end);
+        let mut fast_done_end: Option<usize> = None;
+        let mut slow_end: Option<usize> = None;
+        if let Some((done_slot, value_slot, op_off)) = fast_path {
+            slow_end = Some(self.emit_jump(Op::Jump));
+            let fast_done_target = self.bytecode.len();
+            encode_op(&mut self.bytecode, Op::PushTrue);
+            encode_op(&mut self.bytecode, Op::StoreLocal);
+            encode_u16(&mut self.bytecode, done_slot);
+            encode_op(&mut self.bytecode, Op::PushUndef);
+            fast_done_end = Some(self.emit_jump(Op::Jump));
+            let fast_value_target = self.bytecode.len();
+            encode_op(&mut self.bytecode, Op::LoadLocal);
+            encode_u16(&mut self.bytecode, value_slot);
+
+            let after_operand = op_off + 11;
+            let done_disp = (fast_done_target as i32) - (after_operand as i32);
+            self.bytecode[op_off + 5..op_off + 9].copy_from_slice(&done_disp.to_le_bytes());
+            let value_disp = (fast_value_target as i32) - (after_operand as i32);
+            let value_disp_i16 = value_disp as i16;
+            self.bytecode[op_off + 9..op_off + 11].copy_from_slice(&value_disp_i16.to_le_bytes());
+        }
+        if let Some(j_end) = slow_end {
+            self.patch_jump(j_end);
+        }
+        if let Some(j_end) = fast_done_end {
+            self.patch_jump(j_end);
+        }
         if let Some(j_end) = done_skip_end {
             self.patch_jump(j_end);
         }
@@ -15673,6 +17592,7 @@ impl Compiler {
         assert!(idx < u16::MAX as usize, "too many locals");
         let index_name = desc.name.clone();
         self.locals.push(desc);
+        self.local_binding_origins.push(None);
         self.invalidate_locals_vector_snapshot();
         self.append_local_to_name_index_snapshot(index_name, idx as u16);
         idx as u16
@@ -15718,8 +17638,8 @@ impl Compiler {
 
     fn profile_source_line_excerpt(&self, span: Span) -> String {
         let src = self.source_text.as_ref();
-        let start = span.start.min(src.len());
-        let end = span.end.min(src.len());
+        let start = span.start().min(src.len());
+        let end = span.end().min(src.len());
         if start > end {
             return "<invalid-span>".to_string();
         }
@@ -16456,8 +18376,8 @@ impl Compiler {
                     branch,
                     Self::profile_pd123_stmt_shape(stmt),
                     t.elapsed().as_nanos() as u64,
-                    stmt.span().start,
-                    stmt.span().end
+                    stmt.span().start(),
+                    stmt.span().end()
                 );
             }
             if let Some((branch, t)) = pd123_method_block_if_parent_direct_if_clause_profile {
@@ -16467,8 +18387,8 @@ impl Compiler {
                     branch,
                     Self::profile_pd123_stmt_shape(stmt),
                     t.elapsed().as_nanos() as u64,
-                    stmt.span().start,
-                    stmt.span().end
+                    stmt.span().start(),
+                    stmt.span().end()
                 );
             }
             if let Some((branch, t)) = pd123_method_if_branch_clause_profile {
@@ -16486,8 +18406,8 @@ impl Compiler {
                         branch,
                         Self::profile_pd123_stmt_shape(stmt),
                         compile_elapsed,
-                        stmt.span().start,
-                        stmt.span().end
+                        stmt.span().start(),
+                        stmt.span().end()
                     );
                 }
                 if Self::profile_pd123_detail_rows_enabled() {
@@ -16500,8 +18420,8 @@ impl Compiler {
                         branch,
                         Self::profile_pd123_stmt_shape(stmt),
                         source_line_elapsed,
-                        stmt.span().start,
-                        stmt.span().end
+                        stmt.span().start(),
+                        stmt.span().end()
                     );
                     let t_filter = std::time::Instant::now();
                     let profile_pd123_primary_raise_method_branch_clause_detail = !(self
@@ -16532,8 +18452,8 @@ impl Compiler {
                         Self::profile_pd123_stmt_shape(stmt),
                         profile_pd123_primary_raise_method_branch_clause_detail,
                         filter_elapsed,
-                        stmt.span().start,
-                        stmt.span().end
+                        stmt.span().start(),
+                        stmt.span().end()
                     );
                     if profile_pd123_primary_raise_method_branch_clause_detail {
                         let detail_elapsed = t.elapsed().as_nanos() as u64;
@@ -16543,8 +18463,8 @@ impl Compiler {
                             branch,
                             Self::profile_pd123_stmt_shape(stmt),
                             detail_elapsed,
-                            stmt.span().start,
-                            stmt.span().end
+                            stmt.span().start(),
+                            stmt.span().end()
                         );
                         eprintln!(
                             "cruft-profile-pd123-named-class-method-proto-if-branch-clause: context={} branch={} stmt_shape={} elapsed_ns={} span={}..{} source_line={}",
@@ -16552,8 +18472,8 @@ impl Compiler {
                             branch,
                             Self::profile_pd123_stmt_shape(stmt),
                             t.elapsed().as_nanos() as u64,
-                            stmt.span().start,
-                            stmt.span().end,
+                            stmt.span().start(),
+                            stmt.span().end(),
                             source_line
                         );
                     }
@@ -16584,8 +18504,8 @@ impl Compiler {
                         branch,
                         Self::profile_pd123_stmt_shape(stmt),
                         t.elapsed().as_nanos() as u64,
-                        stmt.span().start,
-                        stmt.span().end,
+                        stmt.span().start(),
+                        stmt.span().end(),
                         source_line
                     );
                 }
@@ -16622,8 +18542,8 @@ impl Compiler {
                         branch,
                         Self::profile_pd123_stmt_shape(stmt),
                         elapsed,
-                        stmt.span().start,
-                        stmt.span().end,
+                        stmt.span().start(),
+                        stmt.span().end(),
                         source_line
                     );
                 }
@@ -16681,8 +18601,8 @@ impl Compiler {
                 branch,
                 Self::profile_pd123_stmt_shape(stmt),
                 t.elapsed().as_nanos() as u64,
-                stmt.span().start,
-                stmt.span().end
+                stmt.span().start(),
+                stmt.span().end()
             );
         }
         if let Some((branch, t)) = pd123_method_if_branch_clause_profile {
@@ -16700,8 +18620,8 @@ impl Compiler {
                     branch,
                     Self::profile_pd123_stmt_shape(stmt),
                     compile_elapsed,
-                    stmt.span().start,
-                    stmt.span().end
+                    stmt.span().start(),
+                    stmt.span().end()
                 );
             }
             if Self::profile_pd123_detail_rows_enabled() {
@@ -16714,8 +18634,8 @@ impl Compiler {
                     branch,
                     Self::profile_pd123_stmt_shape(stmt),
                     source_line_elapsed,
-                    stmt.span().start,
-                    stmt.span().end
+                    stmt.span().start(),
+                    stmt.span().end()
                 );
                 let t_filter = std::time::Instant::now();
                 let profile_pd123_primary_raise_method_branch_clause_detail = !(self
@@ -16742,8 +18662,8 @@ impl Compiler {
                     Self::profile_pd123_stmt_shape(stmt),
                     profile_pd123_primary_raise_method_branch_clause_detail,
                     filter_elapsed,
-                    stmt.span().start,
-                    stmt.span().end
+                    stmt.span().start(),
+                    stmt.span().end()
                 );
                 if profile_pd123_primary_raise_method_branch_clause_detail {
                     let detail_elapsed = t.elapsed().as_nanos() as u64;
@@ -16753,8 +18673,8 @@ impl Compiler {
                         branch,
                         Self::profile_pd123_stmt_shape(stmt),
                         detail_elapsed,
-                        stmt.span().start,
-                        stmt.span().end
+                        stmt.span().start(),
+                        stmt.span().end()
                     );
                     eprintln!(
                         "cruft-profile-pd123-named-class-method-proto-if-branch-clause: context={} branch={} stmt_shape={} elapsed_ns={} span={}..{} source_line={}",
@@ -16762,8 +18682,8 @@ impl Compiler {
                         branch,
                         Self::profile_pd123_stmt_shape(stmt),
                         t.elapsed().as_nanos() as u64,
-                        stmt.span().start,
-                        stmt.span().end,
+                        stmt.span().start(),
+                        stmt.span().end(),
                         source_line
                     );
                 }
@@ -16795,8 +18715,8 @@ impl Compiler {
                         branch,
                         Self::profile_pd123_stmt_shape(stmt),
                         t.elapsed().as_nanos() as u64,
-                        stmt.span().start,
-                        stmt.span().end,
+                        stmt.span().start(),
+                        stmt.span().end(),
                         source_line
                     );
                 }
@@ -16828,8 +18748,8 @@ impl Compiler {
                         branch,
                         Self::profile_pd123_stmt_shape(stmt),
                         t.elapsed().as_nanos() as u64,
-                        stmt.span().start,
-                        stmt.span().end,
+                        stmt.span().start(),
+                        stmt.span().end(),
                         source_line
                     );
                 }
@@ -17047,6 +18967,11 @@ impl Compiler {
             }
             if let Some(slot) = local_slot {
                 let is_fn_self_name = self.enclosing[depth].self_name_slot == Some(slot);
+                let capture_origin = self.enclosing[depth]
+                    .local_binding_origins
+                    .get(slot as usize)
+                    .cloned()
+                    .flatten();
 
                 let mut src = UpvalueSource::Local(slot);
                 let name_s = name.to_string();
@@ -17056,12 +18981,15 @@ impl Compiler {
                     profile_gatsby_upvalue_resolution.then(std::time::Instant::now);
                 let intermediate_count = levels.saturating_sub(depth + 1);
                 for d in (depth + 1)..levels {
-                    let before_len = self.enclosing[d].upvalues.len();
+                    let frame = &mut self.enclosing[d];
+                    let before_len = frame.upvalues.len();
                     let up_idx = add_upvalue_to(
-                        &mut self.enclosing[d].upvalues,
+                        &mut frame.upvalues,
+                        &mut frame.upvalue_binding_origins,
                         src,
                         name_s.clone(),
                         is_fn_self_name,
+                        capture_origin.clone(),
                     );
                     if profile_pd123_parse_maybe_assign_prefix {
                         let after_len = self.enclosing[d].upvalues.len();
@@ -17155,8 +19083,14 @@ impl Compiler {
                     profile_recursive_flowerrors_current_slot.then(std::time::Instant::now);
                 let gatsby_current_slot_add_timer =
                     profile_gatsby_upvalue_resolution.then(std::time::Instant::now);
-                let idx =
-                    add_upvalue_to(&mut self.upvalues, src, name.to_string(), is_fn_self_name);
+                let idx = add_upvalue_to(
+                    &mut self.upvalues,
+                    &mut self.upvalue_binding_origins,
+                    src,
+                    name.to_string(),
+                    is_fn_self_name,
+                    capture_origin,
+                );
                 if let Some(t) = gatsby_current_slot_add_timer {
                     crate::compile_profile::add(
                         &crate::compile_profile::FUNCTION_BODY_PLAIN_CALL_ARG_FUNCTION_PROTO_BODY_STMT_VAR_INIT_CALL_CALLEE_FUNCTION_PROTO_HOIST_DECL_PROTO_BODY_OPERATOR_ASSIGN_IDENTIFIER_VALUE_OPERATOR_BINARY_BITWISE_LEFT_MEMBER_OBJECT_IDENTIFIER_UPVALUE_RESOLUTION_CURRENT_LOCAL_NS,
@@ -17318,6 +19252,11 @@ impl Compiler {
                 );
             }
             if let Some((up_idx, is_fn_self_name)) = up_at_depth {
+                let capture_origin = self.enclosing[depth]
+                    .upvalue_binding_origins
+                    .get(up_idx as usize)
+                    .cloned()
+                    .flatten();
                 let mut src = UpvalueSource::Upvalue(up_idx);
                 let intermediate_timer =
                     profile_recursive_flowerrors_pre_current.then(std::time::Instant::now);
@@ -17325,12 +19264,15 @@ impl Compiler {
                     profile_gatsby_upvalue_resolution.then(std::time::Instant::now);
                 let intermediate_count = levels.saturating_sub(depth + 1);
                 for d in (depth + 1)..levels {
-                    let before_len = self.enclosing[d].upvalues.len();
+                    let frame = &mut self.enclosing[d];
+                    let before_len = frame.upvalues.len();
                     let i = add_upvalue_to(
-                        &mut self.enclosing[d].upvalues,
+                        &mut frame.upvalues,
+                        &mut frame.upvalue_binding_origins,
                         src,
                         name.to_string(),
                         is_fn_self_name,
+                        capture_origin.clone(),
                     );
                     if profile_pd123_parse_maybe_assign_prefix {
                         let after_len = self.enclosing[d].upvalues.len();
@@ -17425,8 +19367,14 @@ impl Compiler {
                     profile_recursive_flowerrors_current_slot.then(std::time::Instant::now);
                 let gatsby_current_slot_add_timer =
                     profile_gatsby_upvalue_resolution.then(std::time::Instant::now);
-                let idx =
-                    add_upvalue_to(&mut self.upvalues, src, name.to_string(), is_fn_self_name);
+                let idx = add_upvalue_to(
+                    &mut self.upvalues,
+                    &mut self.upvalue_binding_origins,
+                    src,
+                    name.to_string(),
+                    is_fn_self_name,
+                    capture_origin,
+                );
                 if let Some(t) = gatsby_current_slot_add_timer {
                     crate::compile_profile::add(
                         &crate::compile_profile::FUNCTION_BODY_PLAIN_CALL_ARG_FUNCTION_PROTO_BODY_STMT_VAR_INIT_CALL_CALLEE_FUNCTION_PROTO_HOIST_DECL_PROTO_BODY_OPERATOR_ASSIGN_IDENTIFIER_VALUE_OPERATOR_BINARY_BITWISE_LEFT_MEMBER_OBJECT_IDENTIFIER_UPVALUE_RESOLUTION_CURRENT_UPVALUE_NS,
@@ -18123,6 +20071,18 @@ impl Compiler {
                 self.emit_push_const_value(Constant::BigInt(digits.clone()));
             }
             Expr::Identifier { name, span } => {
+                if name == "undefined"
+                    && !self.should_route_identifier_through_with(name)
+                    && self.resolve_local(name).is_none()
+                    && self.resolve_upvalue(name).is_none()
+                {
+                    encode_op(&mut self.bytecode, Op::PushUndef);
+
+                    if saved_chain_sinks.is_some() {
+                        self.opt_chain_sinks = saved_chain_sinks;
+                    }
+                    return Ok(());
+                }
                 let profile_pd123_prefix_creator_identifier =
                     self.profile_pd123_prefix_creator_target(name);
                 let profile_pd123_primary_flowerrors_raise_identifier_source_detail =
@@ -18151,8 +20111,8 @@ impl Compiler {
                             .as_deref()
                             .unwrap_or("<none>"),
                         name,
-                        span.start,
-                        span.end,
+                        span.start(),
+                        span.end(),
                         want_tail,
                         self.profile_source_line_excerpt(*span)
                     );
@@ -18189,8 +20149,8 @@ impl Compiler {
                                 $phase,
                                 $route,
                                 t.elapsed().as_nanos() as u64,
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 self.profile_source_line_excerpt(*span)
                             );
                             }
@@ -18240,7 +20200,7 @@ impl Compiler {
                 }
                 if route_with {
                     self.note_with_fallback_binding(name);
-                    let name_idx = self.constants.intern(Constant::String(name.clone()));
+                    let name_idx = self.constants.intern(Constant::String(name.to_string()));
                     if let Some(slot) = self.resolve_local(name) {
                         encode_op(&mut self.bytecode, Op::LoadWithNameOrLocal);
                         encode_u16(&mut self.bytecode, name_idx);
@@ -18463,8 +20423,8 @@ impl Compiler {
                                 self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                                 name,
                                 t.elapsed().as_nanos() as u64,
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 recursive_flowerrors_source_line
                                     .as_deref()
                                     .unwrap_or("<uncached-source-line>")
@@ -18485,8 +20445,8 @@ impl Compiler {
                                     self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                                     name,
                                     t.elapsed().as_nanos() as u64,
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     recursive_flowerrors_source_line
                                         .as_deref()
                                         .unwrap_or("<uncached-source-line>")
@@ -18501,8 +20461,8 @@ impl Compiler {
                                     self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                                     name,
                                     t.elapsed().as_nanos() as u64,
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     recursive_flowerrors_source_line
                                         .as_deref()
                                         .unwrap_or("<uncached-source-line>")
@@ -18548,8 +20508,8 @@ impl Compiler {
                                     self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                                     name,
                                     t.elapsed().as_nanos() as u64,
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     recursive_flowerrors_source_line
                                         .as_deref()
                                         .unwrap_or("<uncached-source-line>")
@@ -19898,8 +21858,8 @@ impl Compiler {
                                     name,
                                     direct_arg_member_object_identifier_profile,
                                     t.elapsed().as_nanos() as u64,
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     recursive_flowerrors_source_line
                                         .as_deref()
                                         .unwrap_or("<uncached-source-line>")
@@ -19911,8 +21871,8 @@ impl Compiler {
                                     self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                                     name,
                                     t.elapsed().as_nanos() as u64,
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     recursive_flowerrors_source_line
                                         .as_deref()
                                         .unwrap_or("<uncached-source-line>")
@@ -19967,8 +21927,8 @@ impl Compiler {
                                     self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                                     name,
                                     t.elapsed().as_nanos() as u64,
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     recursive_flowerrors_source_line
                                         .as_deref()
                                         .unwrap_or("<uncached-source-line>")
@@ -20022,8 +21982,8 @@ impl Compiler {
                                     self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                                     name,
                                     t.elapsed().as_nanos() as u64,
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     recursive_flowerrors_source_line
                                         .as_deref()
                                         .unwrap_or("<uncached-source-line>")
@@ -20039,8 +21999,8 @@ impl Compiler {
                                     self.profile_pd123_proto_context.as_deref().unwrap_or("<none>"),
                                     name,
                                     elapsed,
-                                    span.start,
-                                    span.end,
+                                    span.start(),
+                                    span.end(),
                                     recursive_flowerrors_source_line
                                         .as_deref()
                                         .unwrap_or("<uncached-source-line>")
@@ -20105,7 +22065,8 @@ impl Compiler {
                                     .then(std::time::Instant::now);
                             let gatsby_intern_timer = gatsby_left_member_object_identifier_profile
                                 .then(std::time::Instant::now);
-                            let name_idx = self.constants.intern(Constant::String(name.clone()));
+                            let name_idx =
+                                self.constants.intern(Constant::String(name.to_string()));
                             pd123_recursive_if_call_arg_member_object_identifier_phase!(
                                 recursive_intern_timer,
                                 "intern-global",
@@ -20234,9 +22195,20 @@ impl Compiler {
                             encode_u16(&mut self.bytecode, helper);
                             encode_op(&mut self.bytecode, Op::PushThis);
                             match property.as_ref() {
-                                rusty_js_ast::MemberProperty::Identifier { name, .. }
-                                | rusty_js_ast::MemberProperty::Private { name, .. } => {
-                                    let idx = self.constants.intern(Constant::String(name.clone()));
+                                rusty_js_ast::MemberProperty::Identifier { .. }
+                                | rusty_js_ast::MemberProperty::Private { .. } => {
+                                    let name = match property.as_ref() {
+                                        rusty_js_ast::MemberProperty::Identifier {
+                                            name, ..
+                                        } => name.to_string(),
+                                        rusty_js_ast::MemberProperty::Private { name, .. } => {
+                                            name.clone()
+                                        }
+                                        rusty_js_ast::MemberProperty::Computed { .. } => {
+                                            unreachable!()
+                                        }
+                                    };
+                                    let idx = self.constants.intern(Constant::String(name));
                                     encode_op(&mut self.bytecode, Op::PushConst);
                                     encode_u16(&mut self.bytecode, idx);
                                 }
@@ -20257,11 +22229,20 @@ impl Compiler {
                         }
                         let needs_opt_guard = *optional;
                         match property.as_ref() {
-                            rusty_js_ast::MemberProperty::Identifier { name, .. }
-                            | rusty_js_ast::MemberProperty::Private { name, .. } => {
+                            rusty_js_ast::MemberProperty::Identifier { .. }
+                            | rusty_js_ast::MemberProperty::Private { .. } => {
+                                let name = match property.as_ref() {
+                                    rusty_js_ast::MemberProperty::Identifier { name, .. } => {
+                                        name.to_string()
+                                    }
+                                    rusty_js_ast::MemberProperty::Private { name, .. } => {
+                                        name.clone()
+                                    }
+                                    rusty_js_ast::MemberProperty::Computed { .. } => unreachable!(),
+                                };
                                 self.compile_expr(object)?;
                                 let sinks = self.emit_delete_opt_guard(needs_opt_guard);
-                                let idx = self.constants.intern(Constant::String(name.clone()));
+                                let idx = self.constants.intern(Constant::String(name));
                                 encode_op(&mut self.bytecode, Op::DeleteProp);
                                 encode_u16(&mut self.bytecode, idx);
                                 self.finish_delete_opt_guard(sinks);
@@ -20309,7 +22290,7 @@ impl Compiler {
                         .filter(|name| self.should_route_identifier_through_with(name))
                     {
                         self.note_with_fallback_binding(name);
-                        let name_idx = self.constants.intern(Constant::String(name.clone()));
+                        let name_idx = self.constants.intern(Constant::String(name.to_string()));
                         encode_op(&mut self.bytecode, Op::DeleteWithName);
                         encode_u16(&mut self.bytecode, name_idx);
                         return Ok(());
@@ -20321,7 +22302,8 @@ impl Compiler {
                         if self.resolve_local(name).is_none()
                             && self.resolve_upvalue(name).is_none()
                         {
-                            let name_idx = self.constants.intern(Constant::String(name.clone()));
+                            let name_idx =
+                                self.constants.intern(Constant::String(name.to_string()));
                             if matches!(operator, UnaryOp::Delete) {
                                 if self.strict {
                                     return Err(CompileError {
@@ -20610,10 +22592,10 @@ impl Compiler {
                                         Self::profile_pd123_expr_shape(object.as_ref()),
                                         Self::profile_pd123_member_property_shape(property.as_ref()),
                                         Self::profile_pd123_expr_shape(value.as_ref()),
-                                        e.span().start,
-                                        e.span().end,
-                                        target_span.start,
-                                        target_span.end,
+                                        e.span().start(),
+                                        e.span().end(),
+                                        target_span.start(),
+                                        target_span.end(),
                                         source_line
                                     );
                                 }
@@ -20712,8 +22694,8 @@ impl Compiler {
                                     Self::profile_pd123_member_property_shape(property.as_ref()),
                                     optional,
                                     t.elapsed().as_nanos() as u64,
-                                    e.span().start,
-                                    e.span().end,
+                                    e.span().start(),
+                                    e.span().end(),
                                     self.profile_source_line_excerpt(e.span())
                                 );
                             }
@@ -20747,8 +22729,8 @@ impl Compiler {
                                 Self::profile_pd123_member_property_shape(property.as_ref()),
                                 optional,
                                 t.elapsed().as_nanos() as u64,
-                                e.span().start,
-                                e.span().end,
+                                e.span().start(),
+                                e.span().end(),
                                 self.profile_source_line_excerpt(e.span())
                             );
                             }
@@ -20931,7 +22913,7 @@ impl Compiler {
                         let intern_timer = (recursive_flowerrors_primary_property_profile
                             && profile_pd123_flowerrors_primary_getprop_detail)
                             .then(std::time::Instant::now);
-                        let idx = self.constants.intern(Constant::String(name.clone()));
+                        let idx = self.constants.intern(Constant::String(name.to_string()));
                         if let Some(t) = intern_timer {
                             eprintln!(
                                 "cruft-profile-pd123-parsemaybeassign-flowerrors-member-getprop-detail: context={} object=FlowErrors property={} phase=intern prop_span={}..{} const_idx={} elapsed_ns={}",
@@ -20939,8 +22921,8 @@ impl Compiler {
                                     .as_deref()
                                     .unwrap_or("<none>"),
                                 name,
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 idx,
                                 t.elapsed().as_nanos() as u64
                             );
@@ -20965,8 +22947,8 @@ impl Compiler {
                                     .unwrap_or("<none>"),
                                 name,
                                 optional,
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 idx,
                                 self.bytecode.len()
                             );
@@ -20983,8 +22965,8 @@ impl Compiler {
                                     .as_deref()
                                     .unwrap_or("<none>"),
                                 name,
-                                span.start,
-                                span.end,
+                                span.start(),
+                                span.end(),
                                 self.bytecode.len(),
                                 t.elapsed().as_nanos() as u64
                             );
@@ -21157,8 +23139,8 @@ impl Compiler {
                                     call_optional,
                                     t.elapsed().as_nanos() as u64,
                                     $opcode,
-                                    e.span().start,
-                                    e.span().end,
+                                    e.span().start(),
+                                    e.span().end(),
                                     self.profile_source_line_excerpt(e.span())
                                 );
                             }
@@ -21177,10 +23159,10 @@ impl Compiler {
                                     $index,
                                     $arg_shape.0,
                                     t.elapsed().as_nanos() as u64,
-                                    e.span().start,
-                                    e.span().end,
-                                    $arg_shape.1.start,
-                                    $arg_shape.1.end,
+                                    e.span().start(),
+                                    e.span().end(),
+                                    $arg_shape.1.start(),
+                                    $arg_shape.1.end(),
                                     self.profile_source_line_excerpt($arg_shape.1)
                                 );
                             }
@@ -21370,7 +23352,8 @@ impl Compiler {
                             encode_op(&mut self.bytecode, Op::Dup);
                             match property.as_ref() {
                                 MemberProperty::Identifier { name, .. } => {
-                                    let idx = self.constants.intern(Constant::String(name.clone()));
+                                    let idx =
+                                        self.constants.intern(Constant::String(name.to_string()));
                                     self.record_span(*member_span);
                                     encode_op(&mut self.bytecode, Op::GetProp);
                                     encode_u16(&mut self.bytecode, idx);
@@ -21512,7 +23495,8 @@ impl Compiler {
                             encode_op(&mut self.bytecode, Op::Dup);
                             match property.as_ref() {
                                 MemberProperty::Identifier { name, .. } => {
-                                    let idx = self.constants.intern(Constant::String(name.clone()));
+                                    let idx =
+                                        self.constants.intern(Constant::String(name.to_string()));
                                     encode_op(&mut self.bytecode, Op::GetProp);
                                     encode_u16(&mut self.bytecode, idx);
                                 }
@@ -21746,10 +23730,10 @@ impl Compiler {
                                                     arg_index,
                                                     recursive_primary_second_arg_shape.0,
                                                     t.elapsed().as_nanos() as u64,
-                                                    recursive_primary_call_span.start,
-                                                    recursive_primary_call_span.end,
-                                                    recursive_primary_second_arg_shape.1.start,
-                                                    recursive_primary_second_arg_shape.1.end,
+                                                    recursive_primary_call_span.start(),
+                                                    recursive_primary_call_span.end(),
+                                                    recursive_primary_second_arg_shape.1.start(),
+                                                    recursive_primary_second_arg_shape.1.end(),
                                                     self.profile_source_line_excerpt(
                                                         recursive_primary_second_arg_shape.1
                                                     )
@@ -21890,8 +23874,8 @@ impl Compiler {
                                             } else {
                                                 "CallMethod"
                                             },
-                                            e.span().start,
-                                            e.span().end,
+                                            e.span().start(),
+                                            e.span().end(),
                                             source_line
                                         );
                                     }
@@ -21938,8 +23922,8 @@ impl Compiler {
                                                 } else {
                                                     "CallMethod"
                                                 },
-                                                e.span().start,
-                                                e.span().end,
+                                                e.span().start(),
+                                                e.span().end(),
                                                 source_line
                                             );
                                             if flow_type_parser_family {
@@ -21957,8 +23941,8 @@ impl Compiler {
                                                     } else {
                                                         "CallMethod"
                                                     },
-                                                    e.span().start,
-                                                    e.span().end,
+                                                    e.span().start(),
+                                                    e.span().end(),
                                                     source_line
                                                 );
                                             }
@@ -21995,8 +23979,8 @@ impl Compiler {
                                         } else {
                                             "CallMethod"
                                         },
-                                        e.span().start,
-                                        e.span().end,
+                                        e.span().start(),
+                                        e.span().end(),
                                         source_line
                                     );
                                 }
@@ -22022,7 +24006,44 @@ impl Compiler {
                                 let recursive_primary_emit_opcode_len_before =
                                     (recursive_primary_flowerrors_raise_call && false)
                                         .then_some(self.bytecode.len());
+
+                                let call_site_span = match property.as_ref() {
+                                    MemberProperty::Identifier { span, .. }
+                                    | MemberProperty::Computed { span, .. }
+                                    | MemberProperty::Private { span, .. } => *span,
+                                };
+                                self.record_span(call_site_span);
+                                let call_pc = self.bytecode.len();
                                 encode_op(&mut self.bytecode, call_opcode);
+                                self.call_method_sites.push(CallMethodSite {
+                                    pc: call_pc,
+                                    callee_span: callee_ref.span(),
+                                    method_name: match property.as_ref() {
+                                        MemberProperty::Identifier { name, .. } => {
+                                            Some(name.to_string())
+                                        }
+                                        MemberProperty::Private { name, .. } => {
+                                            Some(format!("#{name}"))
+                                        }
+                                        MemberProperty::Computed { .. } => None,
+                                    },
+                                    call_result_callee_expr: matches!(
+                                        object.as_ref(),
+                                        Expr::Call { .. }
+                                            | Expr::Member { .. }
+                                            | Expr::Parenthesized { .. }
+                                    )
+                                    .then(|| {
+                                        call_result_diagnostic_expr(
+                                            callee_ref,
+                                            self.source_text.as_ref(),
+                                        )
+                                    })
+                                    .flatten()
+                                    .filter(|text| {
+                                        text.contains("(...)") || text.contains("?.(...)")
+                                    }),
+                                });
                                 if let Some(t) = recursive_primary_emit_opcode_timer {
                                     eprintln!(
                                         "cruft-profile-pd123-parsemaybeassign-this-raise-call-completion-detail: context={} phase=call-opcode opcode={} argc={} bytecode_len_before={} bytecode_len_after={} elapsed_ns={} call_span={}..{} source_line={}",
@@ -22034,8 +24055,8 @@ impl Compiler {
                                         recursive_primary_emit_opcode_len_before.unwrap_or(0),
                                         self.bytecode.len(),
                                         t.elapsed().as_nanos() as u64,
-                                        e.span().start,
-                                        e.span().end,
+                                        e.span().start(),
+                                        e.span().end(),
                                         self.profile_source_line_excerpt(e.span())
                                     );
                                 }
@@ -22065,8 +24086,8 @@ impl Compiler {
                                         recursive_primary_emit_argc_len_before.unwrap_or(0),
                                         self.bytecode.len(),
                                         t.elapsed().as_nanos() as u64,
-                                        e.span().start,
-                                        e.span().end,
+                                        e.span().start(),
+                                        e.span().end(),
                                         self.profile_source_line_excerpt(e.span())
                                     );
                                 }
@@ -22168,8 +24189,8 @@ impl Compiler {
                                     if has_mem_sinks { "nonzero" } else { "0" },
                                     if has_call_sinks { "nonzero" } else { "0" },
                                     t.elapsed().as_nanos() as u64,
-                                    e.span().start,
-                                    e.span().end,
+                                    e.span().start(),
+                                    e.span().end(),
                                     self.profile_source_line_excerpt(e.span())
                                 );
                             }
@@ -22299,10 +24320,10 @@ impl Compiler {
                                 eprintln!(
                                     "cruft-profile-fbm147-callee-body-row: argc={} call_span={}..{} callee_span={}..{} source_line={}",
                                     arguments.len(),
-                                    e.span().start,
-                                    e.span().end,
-                                    callee_ref.span().start,
-                                    callee_ref.span().end,
+                                    e.span().start(),
+                                    e.span().end(),
+                                    callee_ref.span().start(),
+                                    callee_ref.span().end(),
                                     self.profile_source_line_excerpt(callee_ref.span())
                                 );
                                 if std::env::var_os("CRUFT_PROFILE_FBM147_ARROW_REJECTIONS")
@@ -22316,12 +24337,12 @@ impl Compiler {
                                                 "cruft-profile-fbm147-arrow-rejection: reason={} argc={} call_span={}..{} callee_span={}..{} reject_span={}..{} reject_source={}",
                                                 reason,
                                                 arguments.len(),
-                                                e.span().start,
-                                                e.span().end,
-                                                callee_ref.span().start,
-                                                callee_ref.span().end,
-                                                rejection_span.start,
-                                                rejection_span.end,
+                                                e.span().start(),
+                                                e.span().end(),
+                                                callee_ref.span().start(),
+                                                callee_ref.span().end(),
+                                                rejection_span.start(),
+                                                rejection_span.end(),
                                                 self.profile_source_line_excerpt(rejection_span)
                                             );
                                         } else {
@@ -22329,10 +24350,10 @@ impl Compiler {
                                                 "cruft-profile-fbm147-arrow-rejection: reason={} argc={} call_span={}..{} callee_span={}..{}",
                                                 reason,
                                                 arguments.len(),
-                                                e.span().start,
-                                                e.span().end,
-                                                callee_ref.span().start,
-                                                callee_ref.span().end
+                                                e.span().start(),
+                                                e.span().end(),
+                                                callee_ref.span().start(),
+                                                callee_ref.span().end()
                                             );
                                         }
                                         if reason == "body_plan.variable_after_expression" {
@@ -22346,8 +24367,8 @@ impl Compiler {
                                                     inventory.directive_count,
                                                     inventory.prior_expression_index,
                                                     inventory.prior_expression_family,
-                                                    inventory.prior_expression_span.start,
-                                                    inventory.prior_expression_span.end,
+                                                    inventory.prior_expression_span.start(),
+                                                    inventory.prior_expression_span.end(),
                                                     self.profile_source_line_excerpt(
                                                         inventory.prior_expression_span
                                                     ),
@@ -22355,8 +24376,8 @@ impl Compiler {
                                                     inventory.rejected_var_kind,
                                                     inventory.rejected_target_family,
                                                     inventory.rejected_init_family,
-                                                    inventory.rejected_span.start,
-                                                    inventory.rejected_span.end,
+                                                    inventory.rejected_span.start(),
+                                                    inventory.rejected_span.end(),
                                                     self.profile_source_line_excerpt(
                                                         inventory.rejected_span
                                                     ),
@@ -22367,7 +24388,7 @@ impl Compiler {
                                                     inventory.next_statement_family,
                                                     inventory
                                                         .next_span
-                                                        .map(|span| format!("{}..{}", span.start, span.end))
+                                                        .map(|span| format!("{}..{}", span.start(), span.end()))
                                                         .unwrap_or_else(|| "none".to_string()),
                                                     inventory
                                                         .next_span
@@ -22489,6 +24510,15 @@ impl Compiler {
                         function_body_plain_call_phase_profile.then(std::time::Instant::now);
                     let selected_plain_emit_timer = plain_call_arg_proto_body_var_init_call_profile
                         .then(std::time::Instant::now);
+
+                    let call_site_span = match expr_without_parentheses(callee_ref) {
+                        Expr::Identifier { .. }
+                        | Expr::This { .. }
+                        | Expr::Super { .. }
+                        | Expr::Member { .. } => callee_ref.span(),
+                        _ => Span::new(callee_ref.span().end(), e.span().end()),
+                    };
+                    self.record_span(call_site_span);
                     encode_op(
                         &mut self.bytecode,
                         if is_direct_eval {
@@ -22747,7 +24777,7 @@ impl Compiler {
                                 value,
                                 Expr::Function {
                                     span: fn_span, ..
-                                } if fn_span.start == span.start
+                                } if fn_span.start() == span.start()
                             );
                             match key {
                                 ObjectKey::Identifier { name, .. }
@@ -22787,7 +24817,7 @@ impl Compiler {
                         value,
                         Expr::Function {
                             span: fn_span, ..
-                        } if fn_span.start == span.start
+                        } if fn_span.start() == span.start()
                     );
                     let Some(name) = (match key {
                         ObjectKey::Identifier { name, .. }
@@ -22948,7 +24978,7 @@ impl Compiler {
                                 value,
                                 Expr::Function {
                                     span: fn_span, ..
-                                } if fn_span.start == span.start
+                                } if fn_span.start() == span.start()
                             );
                             let t_selected_object_prop =
                                 selected_var_init_object.then(std::time::Instant::now);
@@ -22980,14 +25010,16 @@ impl Compiler {
 
                                 match key {
                                     ObjectKey::Identifier { name, .. } => {
-                                        let key_idx =
-                                            self.constants.intern(Constant::String(name.clone()));
+                                        let key_idx = self
+                                            .constants
+                                            .intern(Constant::String(name.to_string()));
                                         encode_op(&mut self.bytecode, Op::PushConst);
                                         encode_u16(&mut self.bytecode, key_idx);
                                     }
                                     ObjectKey::String { value: name, .. } => {
-                                        let key_idx =
-                                            self.constants.intern(Constant::String(name.clone()));
+                                        let key_idx = self
+                                            .constants
+                                            .intern(Constant::String(name.to_string()));
                                         encode_op(&mut self.bytecode, Op::PushConst);
                                         encode_u16(&mut self.bytecode, key_idx);
                                     }
@@ -23091,7 +25123,7 @@ impl Compiler {
                                             encode_op(&mut self.bytecode, Op::Swap);
                                             let idx = self
                                                 .constants
-                                                .intern(Constant::String(name.clone()));
+                                                .intern(Constant::String(name.to_string()));
                                             encode_op(&mut self.bytecode, Op::PushConst);
                                             encode_u16(&mut self.bytecode, idx);
                                             self.class_stack.push(ClassFrame {
@@ -23151,7 +25183,7 @@ impl Compiler {
                                                     .then(std::time::Instant::now);
                                             let idx = self
                                                 .constants
-                                                .intern(Constant::String(name.clone()));
+                                                .intern(Constant::String(name.to_string()));
                                             record_selected_object_data(
                                                 &crate::compile_profile::FUNCTION_BODY_METHOD_CALL_ARG_FUNCTION_PROTO_HOIST_DECL_PROTO_BODY_OBJECT_DATA_KEY_NS,
                                                 &crate::compile_profile::FUNCTION_BODY_METHOD_CALL_ARG_FUNCTION_PROTO_HOIST_DECL_PROTO_BODY_OBJECT_DATA_KEY_CALLS,
@@ -23251,8 +25283,9 @@ impl Compiler {
                                         );
                                         let t_selected_object_data_key =
                                             selected_var_init_object.then(std::time::Instant::now);
-                                        let idx =
-                                            self.constants.intern(Constant::String(name.clone()));
+                                        let idx = self
+                                            .constants
+                                            .intern(Constant::String(name.to_string()));
                                         record_selected_object_data(
                                             &crate::compile_profile::FUNCTION_BODY_METHOD_CALL_ARG_FUNCTION_PROTO_HOIST_DECL_PROTO_BODY_OBJECT_DATA_KEY_NS,
                                             &crate::compile_profile::FUNCTION_BODY_METHOD_CALL_ARG_FUNCTION_PROTO_HOIST_DECL_PROTO_BODY_OBJECT_DATA_KEY_CALLS,
@@ -23411,7 +25444,7 @@ impl Compiler {
                         if is_field_init_wrapper {
                             None
                         } else {
-                            name.clone()
+                            name.clone().map(|name| *name)
                         },
                         None,
                         params,
@@ -23431,7 +25464,7 @@ impl Compiler {
                     if is_field_init_wrapper {
                         None
                     } else {
-                        name.clone()
+                        name.clone().map(|name| *name)
                     },
                     FunctionSelfNameMode::Expression,
                     *is_async,
@@ -23599,7 +25632,7 @@ impl Compiler {
                 let class_inner_snapshot = self.locals.len();
                 self.compile_class(
                     *span,
-                    name.as_ref(),
+                    name.as_deref(),
                     super_class.as_ref().map(|b| b.as_ref()),
                     members,
                 )?;
@@ -23931,10 +25964,9 @@ impl Compiler {
         let t_selected_setup_source =
             profile_function_body_method_call_arg_function_proto_hoist_decl_proto_body_class_method_proto
                 .then(std::time::Instant::now);
-        let source_text_slice: Option<std::rc::Rc<String>> = self
-            .next_compile_source_span
-            .take()
-            .and_then(|sp| self.source_text.get(sp.start..sp.end))
+        let owner_source_span = self.next_compile_source_span.take();
+        let source_text_slice: Option<std::rc::Rc<String>> = owner_source_span
+            .and_then(|sp| self.source_text.get(sp.start()..sp.end()))
             .map(canonical_function_source_slice)
             .map(|s| std::rc::Rc::new(s.to_string()));
         if let Some(t) = t_setup_source {
@@ -24068,7 +26100,8 @@ impl Compiler {
             is_arrow,
             params,
             body,
-            source_text_slice,
+            source_text_slice.clone(),
+            owner_source_span,
             direct_eval_parent_locals.clone(),
             is_class_element,
             is_class_constructor,
@@ -24114,7 +26147,9 @@ impl Compiler {
             bytecode: Vec::new(),
             constants: sub_constants,
             locals: Vec::new(),
+            local_binding_origins: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             self_name_slot: None,
             loop_stack: Vec::new(),
             fn_finalizer_stack: Vec::new(),
@@ -24124,12 +26159,14 @@ impl Compiler {
             pending_labels: Vec::new(),
             enclosing: recipe.sub_enclosing.clone(),
             upvalues: Vec::new(),
+            upvalue_binding_origins: Vec::new(),
             class_stack: recipe.class_stack.clone(),
             eval_outer_local_names: self.eval_outer_local_names.clone(),
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             class_seq: recipe.class_seq,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -24143,6 +26180,18 @@ impl Compiler {
             source_line_starts: Rc::clone(&recipe.source_line_starts),
             source_url: recipe.source_url.clone(),
             source_text: Rc::clone(&recipe.source_text),
+            owner_source_text: source_text_slice
+                .clone()
+                .unwrap_or_else(|| Rc::new(String::new())),
+            owner_source_start: owner_source_span
+                .map(|span| span.start() as u32)
+                .unwrap_or(0),
+            owner_source_fingerprint_memo: Default::default(),
+            owner_provenance_admissible: owner_source_span.is_some()
+                && self.with_depth == 0
+                && !body_contains_direct_eval(body),
+            owner_lexical_path: Vec::new(),
+            next_owner_lexical_scope: 0,
             next_compile_source_span: None,
 
             block_depth: 0,
@@ -24157,6 +26206,7 @@ impl Compiler {
             next_compile_is_arrow: false,
 
             eval_completion_global: None,
+            eval_expression_completion_return: false,
             opt_chain_sinks: None,
             with_depth: recipe.inherited_with_depth,
             inherited_with_depth: recipe.inherited_with_depth,
@@ -24549,6 +26599,11 @@ impl Compiler {
                         pure_local_no_mirror: false,
                     });
                     sub.parameter_slots.insert(slot);
+                    if let Some(origin) =
+                        sub.current_owner_binding_origin(n, BindingOriginKind::Parameter)
+                    {
+                        sub.set_local_binding_origin(slot, origin);
+                    }
                     if p.rest {
                         rest_param_slot = Some(slot);
                     }
@@ -24556,7 +26611,7 @@ impl Compiler {
                         destr_prologue.push((
                             rusty_js_ast::BindingPattern::Identifier(n.clone()),
                             i as u16,
-                            p.default.clone(),
+                            p.default.as_deref().cloned(),
                         ));
                     }
                 }
@@ -24575,7 +26630,7 @@ impl Compiler {
                     if p.rest {
                         rest_param_slot = Some(slot);
                     }
-                    destr_prologue.push((pat.clone(), i as u16, p.default.clone()));
+                    destr_prologue.push((pat.clone(), i as u16, p.default.as_deref().cloned()));
                 }
             }
         }
@@ -24702,6 +26757,13 @@ impl Compiler {
         } else {
             None
         };
+        if let (Some(slot), Some(identifier)) = (self_name_slot, name.as_ref()) {
+            if let Some(origin) =
+                sub.current_owner_binding_origin(identifier, BindingOriginKind::SelfName)
+            {
+                sub.set_local_binding_origin(slot, origin);
+            }
+        }
 
         if matches!(self_name_mode, FunctionSelfNameMode::Expression) {
             sub.self_name_slot = self_name_slot;
@@ -24923,7 +26985,7 @@ impl Compiler {
                     }
                     Stmt::For { init, body, .. } => {
 
-                        if let Some(ForInit::Variable(v)) = init {
+                        if let Some(ForInit::Variable(v)) = init.as_deref() {
                             if matches!(v.kind, VariableKind::Var) {
                                 for d in &v.declarators {
                                     for id in d.target.collect_names() {
@@ -24939,7 +27001,7 @@ impl Compiler {
                             kind: VariableKind::Var,
                             target,
                             ..
-                        } = left
+                        } = left.as_ref()
                         {
                             for id in target.collect_names() {
                                 out.push((id.name.clone(), VariableKind::Var));
@@ -25013,7 +27075,7 @@ impl Compiler {
                     }
                     Stmt::For { init, body, .. } => {
 
-                        if let Some(ForInit::Variable(v)) = init {
+                        if let Some(ForInit::Variable(v)) = init.as_deref() {
                             if matches!(v.kind, VariableKind::Var) {
                                 for d in &v.declarators {
                                     for id in d.target.collect_names() {
@@ -25029,7 +27091,7 @@ impl Compiler {
                             kind: VariableKind::Var,
                             target,
                             ..
-                        } = left
+                        } = left.as_ref()
                         {
                             for id in target.collect_names() {
                                 out.push((id.name.clone(), VariableKind::Var));
@@ -25064,6 +27126,44 @@ impl Compiler {
             }
             out
         };
+
+        let mut pre_alloc_origins: std::collections::HashMap<String, BindingOrigin> =
+            std::collections::HashMap::new();
+        for statement in body {
+            let Stmt::Variable(variable) = statement else {
+                continue;
+            };
+            let origin_kind = match variable.kind {
+                VariableKind::Var => BindingOriginKind::Var,
+                VariableKind::Let => BindingOriginKind::Let,
+                VariableKind::Const => BindingOriginKind::Const,
+                VariableKind::Using => BindingOriginKind::Using,
+                VariableKind::AwaitUsing => BindingOriginKind::AwaitUsing,
+            };
+            for declarator in &variable.declarators {
+                let rusty_js_ast::BindingPattern::Identifier(identifier) = &declarator.target
+                else {
+                    continue;
+                };
+                if let Some(origin) = sub.current_owner_binding_origin(identifier, origin_kind) {
+                    pre_alloc_origins
+                        .entry(identifier.name.clone())
+                        .or_insert(origin);
+                }
+            }
+        }
+        for statement in body {
+            let Some((identifier, _, _, _, _, _)) = labelled_function_decl(statement) else {
+                continue;
+            };
+            if let Some(origin) =
+                sub.current_owner_binding_origin(identifier, BindingOriginKind::Function)
+            {
+                pre_alloc_origins
+                    .entry(identifier.name.clone())
+                    .or_insert(origin);
+            }
+        }
         let mut top_level_function_decl_names: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for s in body {
@@ -25138,6 +27238,9 @@ impl Compiler {
                     script_global_var: false,
                     pure_local_no_mirror: false,
                 });
+                if let Some(origin) = pre_alloc_origins.get(n).cloned() {
+                    sub.set_local_binding_origin(slot, origin);
+                }
                 if shadows_param_under_param_expressions {
                     if let Some(param_slot) = existing {
                         body_var_env_copies.push((param_slot, slot));
@@ -25949,8 +28052,8 @@ impl Compiler {
                             "cruft-profile-pd123-named-class-method-proto-body-stmt: context={} stmt={} span={}..{} elapsed_ns={} source_line={}",
                             context,
                             Self::profile_pd123_stmt_shape(s),
-                            span.start,
-                            span.end,
+                            span.start(),
+                            span.end(),
                             elapsed,
                             source_line
                         );
@@ -26303,7 +28406,7 @@ impl Compiler {
                 .then(std::time::Instant::now);
 
         let mut frames = sub.enclosing;
-        let inner = frames.pop().expect("sub had at least one enclosing");
+        let mut inner = frames.pop().expect("sub had at least one enclosing");
         if profile_pd123_named_class_method_backprop {
             let before_len = self.upvalues.len();
             let after_len = inner.upvalues.len();
@@ -26445,9 +28548,19 @@ impl Compiler {
                 parent_prefix
             );
         }
+
+        inner.upvalue_binding_origins.truncate(inner.upvalues.len());
+        inner
+            .upvalue_binding_origins
+            .resize(inner.upvalues.len(), None);
         self.upvalues = inner.upvalues;
+        self.upvalue_binding_origins = inner.upvalue_binding_origins;
         for (i, ef) in frames.into_iter().enumerate() {
+            let mut origins = ef.upvalue_binding_origins;
+            origins.truncate(ef.upvalues.len());
+            origins.resize(ef.upvalues.len(), None);
             self.enclosing[i].upvalues = ef.upvalues;
+            self.enclosing[i].upvalue_binding_origins = origins;
         }
         if let Some(t) = t_selected_post_body_backprop {
             crate::compile_profile::add(
@@ -26474,6 +28587,19 @@ impl Compiler {
             .as_ref()
             .map(|n| n.name.clone())
             .unwrap_or_else(|| display_name_hint.map(|s| s.to_string()).unwrap_or_default());
+        let declaration_binding_origin = matches!(
+            self_name_mode,
+            FunctionSelfNameMode::Declaration | FunctionSelfNameMode::BlockDeclaration
+        )
+        .then(|| {
+            name.as_ref().and_then(|identifier| {
+                self.current_owner_binding_origin(identifier, BindingOriginKind::Function)
+                    .or_else(|| {
+                        Some(self.module_binding_origin(identifier, BindingOriginKind::Function))
+                    })
+            })
+        })
+        .flatten();
         let catch_param_names = sub
             .catch_param_slots
             .iter()
@@ -26643,8 +28769,10 @@ impl Compiler {
             constants: sub.constants,
             locals: sub.locals,
             upvalues: sub.upvalues,
+            upvalue_binding_origins: sub.upvalue_binding_origins,
             line_starts: sub.source_line_starts,
             source_map: sub.source_map,
+            call_method_sites: sub.call_method_sites,
             construct_tags: sub.construct_tags,
             source_url: sub.source_url,
             strict: sub_strict,
@@ -26666,6 +28794,7 @@ impl Compiler {
             is_method,
             field_init_emit_needed,
             is_class_constructor,
+            declaration_binding_origin,
         );
         if let Some(t) = t_selected_post_body_build_struct {
             crate::compile_profile::add(
@@ -27089,6 +29218,8 @@ impl Compiler {
         } else if let Some(u) = self.resolve_upvalue(name) {
             encode_op(&mut self.bytecode, Op::LoadUpvalue);
             encode_u16(&mut self.bytecode, u);
+        } else if name == "undefined" {
+            encode_op(&mut self.bytecode, Op::PushUndef);
         } else {
             let idx = self.constants.intern(Constant::String(name.to_string()));
             encode_op(&mut self.bytecode, Op::LoadGlobal);
@@ -27258,9 +29389,9 @@ impl Compiler {
                     body,
                     ..
                 } => {
-                    if let Some(rusty_js_ast::ForInit::Expression(expr)) = init {
+                    if let Some(rusty_js_ast::ForInit::Expression(expr)) = init.as_deref() {
                         prior_refs |= self.expr_refs_free(expr, name);
-                    } else if let Some(rusty_js_ast::ForInit::Variable(v)) = init {
+                    } else if let Some(rusty_js_ast::ForInit::Variable(v)) = init.as_deref() {
                         prior_refs |= variable_inits_ref(self, v, name);
                     }
                     prior_refs |= test.as_ref().is_some_and(|e| self.expr_refs_free(e, name));
@@ -27478,7 +29609,7 @@ impl Compiler {
                 body,
                 ..
             } => {
-                init.as_ref().is_some_and(|init| match init {
+                init.as_deref().is_some_and(|init| match init {
                     rusty_js_ast::ForInit::Expression(expr) => self.expr_refs_arguments_slot(expr),
                     rusty_js_ast::ForInit::Variable(v) => variable_inits_ref(self, v),
                 }) || test.as_ref().is_some_and(|e| self.expr_refs_arguments_slot(e))
@@ -27491,7 +29622,7 @@ impl Compiler {
             | Stmt::ForOf {
                 left, right, body, ..
             } => {
-                matches!(left, rusty_js_ast::ForBinding::AssignmentTarget(expr) if self.expr_refs_arguments_slot(expr))
+                matches!(left.as_ref(), rusty_js_ast::ForBinding::AssignmentTarget(expr) if self.expr_refs_arguments_slot(expr))
                     || self.expr_refs_arguments_slot(right)
                     || self.block_refs_arguments_slot(std::slice::from_ref(body.as_ref()))
             }
@@ -27586,6 +29717,14 @@ impl Compiler {
         encode_op(&mut self.bytecode, Op::Throw);
     }
 
+    fn emit_script_global_bind(&mut self, name: &str, local_slot: Option<u16>, mode: u8) {
+        let name_idx = self.constants.intern(Constant::String(name.to_string()));
+        encode_op(&mut self.bytecode, Op::ScriptGlobalBind);
+        encode_u16(&mut self.bytecode, name_idx);
+        encode_u16(&mut self.bytecode, local_slot.unwrap_or(u16::MAX));
+        encode_u8(&mut self.bytecode, mode);
+    }
+
     fn emit_store_ident(&mut self, name: &str) {
 
         if self.should_route_identifier_through_with(name) {
@@ -27604,27 +29743,16 @@ impl Compiler {
                 encode_op(&mut self.bytecode, Op::Dup);
                 encode_op(&mut self.bytecode, Op::StoreLocal);
                 encode_u16(&mut self.bytecode, s);
-                let helper_idx = self
-                    .constants
-                    .intern(Constant::String("__script_var_global_bind".into()));
-                encode_op(&mut self.bytecode, Op::LoadGlobal);
-                encode_u16(&mut self.bytecode, helper_idx);
-                let name_idx = self.constants.intern(Constant::String(name.to_string()));
-                encode_op(&mut self.bytecode, Op::PushConst);
-                encode_u16(&mut self.bytecode, name_idx);
-                encode_op(&mut self.bytecode, Op::LoadLocal);
-                encode_u16(&mut self.bytecode, s);
-                encode_op(
-                    &mut self.bytecode,
-                    if self.script_var_deletable {
-                        Op::PushTrue
-                    } else {
-                        Op::PushFalse
-                    },
+                self.emit_script_global_bind(
+                    name,
+                    Some(s),
+                    crate::op::SCRIPT_GLOBAL_BIND_ASSIGN
+                        | if self.script_var_deletable {
+                            crate::op::SCRIPT_GLOBAL_BIND_DELETABLE
+                        } else {
+                            0
+                        },
                 );
-                encode_op(&mut self.bytecode, Op::Call);
-                encode_u8(&mut self.bytecode, 3);
-                encode_op(&mut self.bytecode, Op::Pop);
                 return;
             }
             encode_op(&mut self.bytecode, Op::StoreLocal);
@@ -27654,27 +29782,16 @@ impl Compiler {
             encode_op(&mut self.bytecode, Op::StoreLocal);
             encode_u16(&mut self.bytecode, s);
             if mirror {
-                let helper_idx = self
-                    .constants
-                    .intern(Constant::String("__script_var_global_bind".into()));
-                encode_op(&mut self.bytecode, Op::LoadGlobal);
-                encode_u16(&mut self.bytecode, helper_idx);
-                let name_idx = self.constants.intern(Constant::String(name.to_string()));
-                encode_op(&mut self.bytecode, Op::PushConst);
-                encode_u16(&mut self.bytecode, name_idx);
-                encode_op(&mut self.bytecode, Op::LoadLocal);
-                encode_u16(&mut self.bytecode, s);
-                encode_op(
-                    &mut self.bytecode,
-                    if self.script_var_deletable {
-                        Op::PushTrue
-                    } else {
-                        Op::PushFalse
-                    },
+                self.emit_script_global_bind(
+                    name,
+                    Some(s),
+                    crate::op::SCRIPT_GLOBAL_BIND_ASSIGN
+                        | if self.script_var_deletable {
+                            crate::op::SCRIPT_GLOBAL_BIND_DELETABLE
+                        } else {
+                            0
+                        },
                 );
-                encode_op(&mut self.bytecode, Op::Call);
-                encode_u8(&mut self.bytecode, 3);
-                encode_op(&mut self.bytecode, Op::Pop);
             }
         } else if let Some(u) = self.resolve_upvalue(name) {
             encode_op(&mut self.bytecode, Op::StoreUpvalue);
@@ -27748,7 +29865,7 @@ impl Compiler {
                 }
                 if self.should_route_identifier_through_with(name) {
                     self.note_with_fallback_binding(name);
-                    let idx = self.constants.intern(Constant::String(name.clone()));
+                    let idx = self.constants.intern(Constant::String(name.to_string()));
                     encode_op(&mut self.bytecode, Op::LoadWithNameRef);
                     encode_u16(&mut self.bytecode, idx);
                     self.compile_expr(value)?;
@@ -28040,9 +30157,13 @@ impl Compiler {
                     );
                 }
                 if is_const_binding {
-                    let fn_self_name_upvalue = self
-                        .resolve_upvalue(name)
-                        .filter(|up| self.upvalue_is_fn_self_name(*up));
+
+                    let fn_self_name_upvalue = if self.resolve_local(name).is_none() {
+                        self.resolve_upvalue(name)
+                            .filter(|up| self.upvalue_is_fn_self_name(*up))
+                    } else {
+                        None
+                    };
                     if !self.strict
                         && (self.is_fn_self_name_binding(name) || fn_self_name_upvalue.is_some())
                     {
@@ -28102,7 +30223,7 @@ impl Compiler {
                 }
                 if route_identifier_through_with {
                     self.note_with_fallback_binding(name);
-                    let idx = self.constants.intern(Constant::String(name.clone()));
+                    let idx = self.constants.intern(Constant::String(name.to_string()));
                     encode_op(&mut self.bytecode, Op::ResolveWithName);
                     encode_u16(&mut self.bytecode, idx);
                     self.compile_function_body_assign_value_profiled(
@@ -28377,7 +30498,7 @@ impl Compiler {
                     encode_op(&mut self.bytecode, Op::PushThis);
                     match property.as_ref() {
                         MemberProperty::Identifier { name, .. } => {
-                            let idx = self.constants.intern(Constant::String(name.clone()));
+                            let idx = self.constants.intern(Constant::String(name.to_string()));
                             encode_op(&mut self.bytecode, Op::PushConst);
                             encode_u16(&mut self.bytecode, idx);
                         }
@@ -28493,7 +30614,7 @@ impl Compiler {
                             let selected_store_timer =
                                 plain_call_hoist_decl_proto_body_assign_member_profile
                                     .then(std::time::Instant::now);
-                            let idx = self.constants.intern(Constant::String(name.clone()));
+                            let idx = self.constants.intern(Constant::String(name.to_string()));
                             self.emit_set_prop_for_current_strictness(idx);
                             if let Some(t) = selected_store_timer {
                                 self.add_plain_call_hoist_decl_proto_body_assign_member_phase_profile(
@@ -28947,7 +31068,8 @@ impl Compiler {
                             encode_u16(&mut self.bytecode, src_slot);
                             match key {
                                 ObjectKey::Identifier { name, .. } => {
-                                    let k = self.constants.intern(Constant::String(name.clone()));
+                                    let k =
+                                        self.constants.intern(Constant::String(name.to_string()));
                                     encode_op(&mut self.bytecode, Op::PushConst);
                                     encode_u16(&mut self.bytecode, k);
                                     self.emit_object_rest_exclusion_append(
@@ -28970,7 +31092,8 @@ impl Compiler {
                                 }
                                 ObjectKey::Number { value, .. } => {
                                     let name = number_property_key(*value);
-                                    let k = self.constants.intern(Constant::String(name.clone()));
+                                    let k =
+                                        self.constants.intern(Constant::String(name.to_string()));
                                     encode_op(&mut self.bytecode, Op::PushConst);
                                     encode_u16(&mut self.bytecode, k);
                                     self.emit_object_rest_exclusion_append(
@@ -29077,7 +31200,7 @@ impl Compiler {
             _ => {
                 let k = match key {
                     ObjectKey::Identifier { name, .. } => {
-                        self.constants.intern(Constant::String(name.clone()))
+                        self.constants.intern(Constant::String(name.to_string()))
                     }
                     ObjectKey::String { value, .. } => {
                         self.constants.intern(Constant::String(value.clone()))
@@ -29103,7 +31226,7 @@ impl Compiler {
         }
         let target_computed_key = match target_property {
             MemberProperty::Identifier { name, .. } if is_super => {
-                let idx = self.constants.intern(Constant::String(name.clone()));
+                let idx = self.constants.intern(Constant::String(name.to_string()));
                 encode_op(&mut self.bytecode, Op::PushConst);
                 encode_u16(&mut self.bytecode, idx);
                 false
@@ -29158,7 +31281,7 @@ impl Compiler {
         } else {
             let name_idx = match target_property {
                 MemberProperty::Identifier { name, .. } => {
-                    self.constants.intern(Constant::String(name.clone()))
+                    self.constants.intern(Constant::String(name.to_string()))
                 }
                 MemberProperty::Private { name, .. } => self
                     .constants
@@ -29245,7 +31368,7 @@ impl Compiler {
                     MemberProperty::Identifier { name, .. } => {
                         encode_op(&mut self.bytecode, Op::LoadLocal);
                         encode_u16(&mut self.bytecode, tmp_v);
-                        let idx = self.constants.intern(Constant::String(name.clone()));
+                        let idx = self.constants.intern(Constant::String(name.to_string()));
                         self.emit_set_prop_for_current_strictness(idx);
                     }
                     MemberProperty::Computed { expr, .. } => {
@@ -29311,11 +31434,7 @@ impl Compiler {
         encode_u16(&mut self.bytecode, abrupt_tmp);
         encode_op(&mut self.bytecode, Op::LoadLocal);
         encode_u16(&mut self.bytecode, abrupt_tmp);
-        let sentinel = self.constants.intern(Constant::String(
-            "__cruft_internal_return_finally_sentinel__".into(),
-        ));
-        encode_op(&mut self.bytecode, Op::PushConst);
-        encode_u16(&mut self.bytecode, sentinel);
+        encode_op(&mut self.bytecode, Op::PushReturnFinallySentinel);
         encode_op(&mut self.bytecode, Op::StrictEq);
         let j_throw_completion = self.emit_jump(Op::JumpIfFalse);
         self.emit_iter_close_call(iter_slot);
@@ -29560,7 +31679,7 @@ impl Compiler {
 
         match property {
             MemberProperty::Identifier { name, .. } => {
-                let key_idx = self.constants.intern(Constant::String(name.clone()));
+                let key_idx = self.constants.intern(Constant::String(name.to_string()));
 
                 encode_op(&mut self.bytecode, Op::LoadLocal);
                 encode_u16(&mut self.bytecode, tmp_obj);
@@ -29657,7 +31776,7 @@ impl Compiler {
         }
         let key = match property {
             MemberProperty::Identifier { name, .. } => {
-                SuperKey::Static(self.constants.intern(Constant::String(name.clone())))
+                SuperKey::Static(self.constants.intern(Constant::String(name.to_string())))
             }
             MemberProperty::Computed { expr, .. } => {
                 let tmp_key = self.alloc_temp("<super.compound.key>");
@@ -29857,7 +31976,7 @@ impl Compiler {
         }
         let key = match property {
             MemberProperty::Identifier { name, .. } => {
-                SuperKey::Static(self.constants.intern(Constant::String(name.clone())))
+                SuperKey::Static(self.constants.intern(Constant::String(name.to_string())))
             }
             MemberProperty::Computed { expr, .. } => {
                 let tmp_key = self.alloc_temp("<super.logical.key>");
@@ -29978,7 +32097,7 @@ impl Compiler {
         }
         let key = match property {
             MemberProperty::Identifier { name, .. } => {
-                let idx = self.constants.intern(Constant::String(name.clone()));
+                let idx = self.constants.intern(Constant::String(name.to_string()));
                 encode_op(&mut self.bytecode, Op::LoadLocal);
                 encode_u16(&mut self.bytecode, tmp_obj);
                 encode_op(&mut self.bytecode, Op::GetProp);
@@ -30098,7 +32217,7 @@ impl Compiler {
             Expr::Identifier { name, .. } => {
                 if self.should_route_identifier_through_with(name) {
                     self.note_with_fallback_binding(name);
-                    let idx = self.constants.intern(Constant::String(name.clone()));
+                    let idx = self.constants.intern(Constant::String(name.to_string()));
                     encode_op(&mut self.bytecode, Op::LoadWithNameRef);
                     encode_u16(&mut self.bytecode, idx);
                     encode_op(&mut self.bytecode, Op::ToNumeric);
@@ -30165,7 +32284,7 @@ impl Compiler {
 
                 match property.as_ref() {
                     MemberProperty::Identifier { name, .. } => {
-                        let key_idx = self.constants.intern(Constant::String(name.clone()));
+                        let key_idx = self.constants.intern(Constant::String(name.to_string()));
                         encode_op(&mut self.bytecode, Op::LoadLocal);
                         encode_u16(&mut self.bytecode, tmp_obj);
                         encode_op(&mut self.bytecode, Op::GetProp);
@@ -30287,6 +32406,89 @@ impl Compiler {
         Ok(())
     }
 
+    fn compile_expr_update_discard_result(&mut self, expr: &Expr) -> Result<bool, CompileError> {
+        let Expr::Update {
+            operator, argument, ..
+        } = expr
+        else {
+            return Ok(false);
+        };
+        self.compile_update_discard_result(expr.span(), *operator, argument)
+    }
+
+    fn compile_update_discard_result(
+        &mut self,
+        span: Span,
+        operator: UpdateOp,
+        argument: &Expr,
+    ) -> Result<bool, CompileError> {
+        if let Expr::Parenthesized { expr, .. } = argument {
+            return self.compile_update_discard_result(span, operator, expr);
+        }
+
+        let op = match operator {
+            UpdateOp::Inc => Op::Inc,
+            UpdateOp::Dec => Op::Dec,
+        };
+
+        match argument {
+            Expr::Identifier { name, .. } => {
+                if self.should_route_identifier_through_with(name) {
+                    self.note_with_fallback_binding(name);
+                    let idx = self.constants.intern(Constant::String(name.to_string()));
+                    encode_op(&mut self.bytecode, Op::LoadWithNameRef);
+                    encode_u16(&mut self.bytecode, idx);
+                    encode_op(&mut self.bytecode, Op::ToNumeric);
+                    encode_op(&mut self.bytecode, op);
+                    encode_op(&mut self.bytecode, Op::StoreWithNameRef);
+                    encode_u16(&mut self.bytecode, idx);
+                    encode_op(&mut self.bytecode, Op::Pop);
+                    return Ok(true);
+                }
+
+                if !self.is_const_binding(name) {
+                    if let Some(slot) = self.resolve_local(name) {
+                        let mirrored_script_var = self.script_var_env_is_global()
+                            && self.enclosing.is_empty()
+                            && self.locals.get(slot as usize).map_or(false, |ld| {
+                                ld.depth == 0 && matches!(ld.kind, rusty_js_ast::VariableKind::Var)
+                            });
+                        if !mirrored_script_var {
+                            encode_op(
+                                &mut self.bytecode,
+                                match operator {
+                                    UpdateOp::Inc => Op::IncLocalNoResult,
+                                    UpdateOp::Dec => Op::DecLocalNoResult,
+                                },
+                            );
+                            encode_u16(&mut self.bytecode, slot);
+                            return Ok(true);
+                        }
+                    }
+                }
+
+                self.emit_load_ident(name);
+                encode_op(&mut self.bytecode, Op::ToNumeric);
+                encode_op(&mut self.bytecode, op);
+                if self.is_const_binding(name) {
+                    if !self.strict && self.is_fn_self_name_binding(name) {
+                        encode_op(&mut self.bytecode, Op::Pop);
+                    } else {
+                        encode_op(&mut self.bytecode, Op::Pop);
+                        self.emit_throw_typeerror(&format!(
+                            "Assignment to constant variable '{}'",
+                            name
+                        ));
+                    }
+                } else {
+                    self.emit_store_ident_no_result(name);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn compile_super_update_member(
         &mut self,
         span: Span,
@@ -30305,7 +32507,7 @@ impl Compiler {
         }
         let key = match property {
             MemberProperty::Identifier { name, .. } => {
-                SuperKey::Static(self.constants.intern(Constant::String(name.clone())))
+                SuperKey::Static(self.constants.intern(Constant::String(name.to_string())))
             }
             MemberProperty::Computed { expr, .. } => {
                 let tmp_key = self.alloc_temp("<super.update.key>");
@@ -30425,8 +32627,8 @@ impl Compiler {
         let super_ctor_suffix = match super_class {
             Some(rusty_js_ast::Expr::Identifier { name, .. }) => format!(":{}", name),
             Some(rusty_js_ast::Expr::Member { property, .. }) => match property.as_ref() {
-                rusty_js_ast::MemberProperty::Identifier { name, .. }
-                | rusty_js_ast::MemberProperty::Private { name, .. } => format!(":.{}", name),
+                rusty_js_ast::MemberProperty::Identifier { name, .. } => format!(":.{}", name),
+                rusty_js_ast::MemberProperty::Private { name, .. } => format!(":.{}", name),
                 _ => String::new(),
             },
             _ => String::new(),
@@ -30626,13 +32828,13 @@ impl Compiler {
                 {
                     let helper_call = Expr::Call {
                         callee: Box::new(Expr::Identifier {
-                            name: "__init_private_method__".to_string(),
+                            name: "__init_private_method__".into(),
                             span: *span,
                         }),
                         arguments: vec![
                             Argument::Expr(Expr::This { span: *span }),
                             Argument::Expr(Expr::Identifier {
-                                name: proto_name.clone(),
+                                name: proto_name.clone().into(),
                                 span: *span,
                             }),
                             Argument::Expr(Expr::StringLiteral {
@@ -30667,13 +32869,13 @@ impl Compiler {
                                 field_super_context_names,
                             ),
                             None => Expr::Identifier {
-                                name: "undefined".to_string(),
+                                name: "undefined".into(),
                                 span: *f_span,
                             },
                         };
                         let helper_call = Expr::Call {
                             callee: Box::new(Expr::Identifier {
-                                name: "__init_private_field__".to_string(),
+                                name: "__init_private_field__".into(),
                                 span: *f_span,
                             }),
                             arguments: vec![
@@ -30684,7 +32886,7 @@ impl Compiler {
                                 }),
                                 Argument::Expr(value),
                                 Argument::Expr(Expr::Identifier {
-                                    name: proto_name.clone(),
+                                    name: proto_name.clone().into(),
                                     span: *f_span,
                                 }),
                             ],
@@ -30714,7 +32916,7 @@ impl Compiler {
                             .get(member_idx)
                             .and_then(|entry| entry.as_ref())
                             .map(|(temp_name, _)| Expr::Identifier {
-                                name: temp_name.clone(),
+                                name: temp_name.clone().into(),
                                 span: expr.span(),
                             })
                             .unwrap_or_else(|| expr.clone()),
@@ -30727,13 +32929,13 @@ impl Compiler {
                             field_super_context_names,
                         ),
                         None => Expr::Identifier {
-                            name: "undefined".to_string(),
+                            name: "undefined".into(),
                             span: *f_span,
                         },
                     };
                     let helper_call = Expr::Call {
                         callee: Box::new(Expr::Identifier {
-                            name: "__define_public_field__".to_string(),
+                            name: "__define_public_field__".into(),
                             span: *f_span,
                         }),
                         arguments: vec![
@@ -30776,7 +32978,7 @@ impl Compiler {
                 callee: Box::new(Expr::Super { span: s }),
                 arguments: vec![Argument::Spread {
                     expr: Expr::Identifier {
-                        name: synthetic_args_name,
+                        name: synthetic_args_name.into(),
                         span: s,
                     },
                     span: s,
@@ -31441,8 +33643,8 @@ impl Compiler {
                 "cruft-profile-pd123-named-class-member-pass-start: class={} members={} span={}..{}",
                 profile_named_class_label,
                 members.len(),
-                span.start,
-                span.end
+                span.start(),
+                span.end()
             );
         }
         let mut babel_named_class_method_proto_top: Vec<(u64, usize, String, usize, usize)> =
@@ -31506,8 +33708,8 @@ impl Compiler {
                         key_family,
                         is_static,
                         kind_label,
-                        member_span.start,
-                        member_span.end,
+                        member_span.start(),
+                        member_span.end(),
                         self.profile_source_line_excerpt(member_span)
                     );
                 }
@@ -32382,8 +34584,8 @@ impl Compiler {
             eprintln!(
                 "cruft-profile-babel-parser-default-var-arrow-return-named-class-phase: class={} span={}..{} total_ns={} self_name_ns={} heritage_proto_ns={} field_synth_ns={} ctor_proto_ns={} static_install_ns={} member_pass_ns={} final_ns={} members={} has_extends={}",
                 class_display_name.as_deref().unwrap_or("<anonymous>"),
-                span.start,
-                span.end,
+                span.start(),
+                span.end(),
                 t.elapsed().as_nanos() as u64,
                 babel_named_class_self_name_ns,
                 babel_named_class_heritage_proto_ns,
@@ -32655,7 +34857,7 @@ impl Compiler {
         encode_op(&mut self.bytecode, Op::PushThis);
         match property {
             MemberProperty::Identifier { name, .. } => {
-                let idx = self.constants.intern(Constant::String(name.clone()));
+                let idx = self.constants.intern(Constant::String(name.to_string()));
                 encode_op(&mut self.bytecode, Op::PushConst);
                 encode_u16(&mut self.bytecode, idx);
             }
@@ -32721,7 +34923,7 @@ impl Compiler {
             encode_u8(&mut self.bytecode, 1);
             match property {
                 MemberProperty::Identifier { name, .. } => {
-                    let idx = self.constants.intern(Constant::String(name.clone()));
+                    let idx = self.constants.intern(Constant::String(name.to_string()));
                     encode_op(&mut self.bytecode, Op::PushConst);
                     encode_u16(&mut self.bytecode, idx);
                 }
@@ -32774,7 +34976,7 @@ impl Compiler {
         }
         match property {
             MemberProperty::Identifier { name, .. } => {
-                let idx = self.constants.intern(Constant::String(name.clone()));
+                let idx = self.constants.intern(Constant::String(name.to_string()));
                 encode_op(&mut self.bytecode, Op::PushConst);
                 encode_u16(&mut self.bytecode, idx);
                 encode_op(&mut self.bytecode, Op::Call);
@@ -32848,7 +35050,7 @@ fn binding_pattern_to_assignment_expr(
     use rusty_js_ast::*;
     match pat {
         BindingPattern::Identifier(id) => Some(Expr::Identifier {
-            name: id.name.clone(),
+            name: id.name.clone().into(),
             span: id.span,
         }),
         BindingPattern::Array(arr) => {
@@ -32927,7 +35129,7 @@ fn binding_pattern_to_assignment_expr(
             }
             if let Some(rest_id) = &obj.rest {
                 let rest_expr = Expr::Identifier {
-                    name: rest_id.name.clone(),
+                    name: rest_id.name.clone().into(),
                     span: rest_id.span,
                 };
                 properties.push(ObjectProperty::Spread {
@@ -33086,7 +35288,7 @@ fn collect_applicable_b33_block_function_names_with_blocked(
                 }
             }
             Stmt::For { init, body, .. } => {
-                let inner = extend(blocked, for_head_lexicals(init.as_ref()));
+                let inner = extend(blocked, for_head_lexicals(init.as_deref()));
                 collect_applicable_b33_block_function_names_with_blocked(
                     std::slice::from_ref(body.as_ref()),
                     true,
@@ -33220,7 +35422,7 @@ fn collect_hoisted_var_names(
             }
         }
         Stmt::For { init, body, .. } => {
-            if let Some(ForInit::Variable(v)) = init {
+            if let Some(ForInit::Variable(v)) = init.as_deref() {
                 if matches!(v.kind, VariableKind::Var) {
                     for d in &v.declarators {
                         for id in d.target.collect_names() {
@@ -33236,7 +35438,7 @@ fn collect_hoisted_var_names(
                 kind: VariableKind::Var,
                 target,
                 ..
-            } = left
+            } = left.as_ref()
             {
                 for id in target.collect_names() {
                     out.push((id.name.clone(), VariableKind::Var));
@@ -33274,9 +35476,9 @@ fn collect_hoisted_var_names(
     }
 }
 
-fn expr_identifier_name(expr: &rusty_js_ast::Expr) -> Option<&String> {
+fn expr_identifier_name(expr: &rusty_js_ast::Expr) -> Option<&str> {
     match expr {
-        rusty_js_ast::Expr::Identifier { name, .. } => Some(name),
+        rusty_js_ast::Expr::Identifier { name, .. } => Some(name.as_str()),
         rusty_js_ast::Expr::Parenthesized { expr, .. } => expr_identifier_name(expr.as_ref()),
         _ => None,
     }
@@ -33486,6 +35688,402 @@ fn collect_var_scoped_function_names_g(
     }
 }
 
+fn fuse_local_i32_predicate_jump_envelopes(bytecode: &mut [u8]) {
+    let branch_targets = bytecode_branch_targets(bytecode);
+    let mut pc = 0;
+    while pc < bytecode.len() {
+        if try_fuse_local_i32_predicate_jump_envelope(bytecode, pc, &branch_targets) {
+            pc += instruction_len_at(bytecode, pc).unwrap_or(1);
+            continue;
+        }
+        if try_fuse_update_local_no_result_jump_envelope(bytecode, pc, &branch_targets) {
+            pc += instruction_len_at(bytecode, pc).unwrap_or(1);
+            continue;
+        }
+        if try_fuse_local_i32_mask_init_envelope(bytecode, pc, &branch_targets) {
+            pc += instruction_len_at(bytecode, pc).unwrap_or(1);
+            continue;
+        }
+        if try_fuse_local_checksum_chain_store_envelope(bytecode, pc, &branch_targets) {
+            pc += instruction_len_at(bytecode, pc).unwrap_or(1);
+            continue;
+        }
+        if try_fuse_local_relational_jump_envelope(bytecode, pc, &branch_targets) {
+            pc += instruction_len_at(bytecode, pc).unwrap_or(1);
+            continue;
+        }
+        if try_fuse_local_i32_add_store_pop_envelope(bytecode, pc, &branch_targets) {
+            pc += instruction_len_at(bytecode, pc).unwrap_or(1);
+            continue;
+        }
+        pc += instruction_len_at(bytecode, pc).unwrap_or(1);
+    }
+}
+
+fn bytecode_branch_targets(bytecode: &[u8]) -> std::collections::HashSet<usize> {
+    let mut targets = std::collections::HashSet::new();
+    let mut pc = 0;
+    while pc < bytecode.len() {
+        let Some(op) = op_from_byte(bytecode[pc]) else {
+            pc += 1;
+            continue;
+        };
+        let len = instruction_len_at(bytecode, pc).unwrap_or(1 + op.operand_size());
+        if matches!(
+            op,
+            Op::Jump
+                | Op::JumpIfTrue
+                | Op::JumpIfFalse
+                | Op::JumpIfTrueKeep
+                | Op::JumpIfFalseKeep
+                | Op::JumpIfNullish
+        ) && pc + 5 <= bytecode.len()
+        {
+            let base = pc + len;
+            targets.insert((base as i32 + decode_i32(bytecode, pc + 1)) as usize);
+        }
+        pc += len;
+    }
+    targets
+}
+
+fn try_fuse_local_i32_predicate_jump_envelope(
+    bytecode: &mut [u8],
+    pc: usize,
+    branch_targets: &std::collections::HashSet<usize>,
+) -> bool {
+    if op_from_byte(*bytecode.get(pc).unwrap_or(&0)) != Some(Op::LoadLocal) {
+        return false;
+    }
+    let literal_pc = pc + 3;
+    let cmp_pc = literal_pc + 5;
+    let jump_pc = cmp_pc + 1;
+    let after_jump_pc = jump_pc + 5;
+    if after_jump_pc > bytecode.len() || op_from_byte(bytecode[literal_pc]) != Some(Op::PushI32) {
+        return false;
+    }
+    let cmp_op = op_from_byte(bytecode[cmp_pc]);
+    if !matches!(
+        cmp_op,
+        Some(Op::StrictEq | Op::StrictNe | Op::Lt | Op::Gt | Op::Le | Op::Ge)
+    ) {
+        return false;
+    }
+    let jump_op = op_from_byte(bytecode[jump_pc]);
+    let is_keep = matches!(jump_op, Some(Op::JumpIfTrueKeep | Op::JumpIfFalseKeep));
+    if !matches!(
+        jump_op,
+        Some(Op::JumpIfTrue | Op::JumpIfFalse | Op::JumpIfTrueKeep | Op::JumpIfFalseKeep)
+    ) {
+        return false;
+    }
+    let envelope_end = after_jump_pc + usize::from(is_keep);
+    let has_internal_target = (pc + 1..envelope_end).any(|target| branch_targets.contains(&target));
+    let can_preserve_jump_entry = branch_targets
+        .iter()
+        .all(|target| !(*target > pc && *target < envelope_end) || *target == jump_pc);
+    if has_internal_target && !can_preserve_jump_entry {
+        return false;
+    }
+    if is_keep {
+        if after_jump_pc >= bytecode.len() || op_from_byte(bytecode[after_jump_pc]) != Some(Op::Pop)
+        {
+            return false;
+        }
+        bytecode[pc] = Op::LocalI32PredicateJumpKeep as u8;
+    } else {
+        bytecode[pc] = Op::LocalI32PredicateJump as u8;
+    }
+    let slot = [bytecode[pc + 1], bytecode[pc + 2]];
+    let literal = [
+        bytecode[literal_pc + 1],
+        bytecode[literal_pc + 2],
+        bytecode[literal_pc + 3],
+        bytecode[literal_pc + 4],
+    ];
+    let jump_disp = [
+        bytecode[jump_pc + 1],
+        bytecode[jump_pc + 2],
+        bytecode[jump_pc + 3],
+        bytecode[jump_pc + 4],
+    ];
+    bytecode[pc + 1..pc + 3].copy_from_slice(&slot);
+    bytecode[pc + 3..pc + 7].copy_from_slice(&literal);
+    if is_keep {
+
+        bytecode[pc + 7] = cmp_op.unwrap() as u8;
+        bytecode[pc + 8] = 0;
+        bytecode[pc + 9] = jump_op.unwrap() as u8;
+        bytecode[pc + 10..pc + 14].copy_from_slice(&jump_disp);
+        bytecode[pc + 14] = Op::Pop as u8;
+    } else {
+        bytecode[pc + 7] = cmp_op.unwrap() as u8;
+        bytecode[pc + 8] = 0;
+        bytecode[pc + 9] = jump_op.unwrap() as u8;
+        bytecode[pc + 10..pc + 14].copy_from_slice(&jump_disp);
+    }
+    true
+}
+
+fn try_fuse_update_local_no_result_jump_envelope(
+    _bytecode: &mut [u8],
+    _pc: usize,
+    _branch_targets: &std::collections::HashSet<usize>,
+) -> bool {
+
+    let enable_update_backedge_carrier = true;
+    if !enable_update_backedge_carrier {
+        return false;
+    }
+
+    let op = op_from_byte(*_bytecode.get(_pc).unwrap_or(&0));
+    if !matches!(op, Some(Op::IncLocalNoResult | Op::DecLocalNoResult)) {
+        return false;
+    }
+    let jump_pc = _pc + 3;
+    let envelope_end = jump_pc + 5;
+    if envelope_end > _bytecode.len() || op_from_byte(_bytecode[jump_pc]) != Some(Op::Jump) {
+        return false;
+    }
+    if (_pc + 1..envelope_end).any(|target| _branch_targets.contains(&target)) {
+        return false;
+    }
+    _bytecode[_pc] = match op.unwrap() {
+        Op::IncLocalNoResult => Op::IncLocalNoResultJump as u8,
+        Op::DecLocalNoResult => Op::DecLocalNoResultJump as u8,
+        _ => unreachable!(),
+    };
+    true
+}
+
+fn try_fuse_local_i32_mask_init_envelope(
+    bytecode: &mut [u8],
+    pc: usize,
+    branch_targets: &std::collections::HashSet<usize>,
+) -> bool {
+    if op_from_byte(*bytecode.get(pc).unwrap_or(&0)) != Some(Op::LoadLocal) {
+        return false;
+    }
+    let mul_rhs_pc = pc + 3;
+    let mul_pc = mul_rhs_pc + 5;
+    let and_rhs_pc = mul_pc + 1;
+    let bitand_pc = and_rhs_pc + 5;
+    let init_pc = bitand_pc + 1;
+    let envelope_end = init_pc + 3;
+    if envelope_end > bytecode.len()
+        || op_from_byte(bytecode[mul_rhs_pc]) != Some(Op::PushI32)
+        || op_from_byte(bytecode[mul_pc]) != Some(Op::Mul)
+        || op_from_byte(bytecode[and_rhs_pc]) != Some(Op::PushI32)
+        || op_from_byte(bytecode[bitand_pc]) != Some(Op::BitAnd)
+        || op_from_byte(bytecode[init_pc]) != Some(Op::InitLocal)
+    {
+        return false;
+    }
+    if (pc + 1..envelope_end).any(|target| branch_targets.contains(&target)) {
+        return false;
+    }
+
+    let slot = [bytecode[pc + 1], bytecode[pc + 2]];
+    let mul_rhs = [
+        bytecode[mul_rhs_pc + 1],
+        bytecode[mul_rhs_pc + 2],
+        bytecode[mul_rhs_pc + 3],
+        bytecode[mul_rhs_pc + 4],
+    ];
+    let and_rhs = [
+        bytecode[and_rhs_pc + 1],
+        bytecode[and_rhs_pc + 2],
+        bytecode[and_rhs_pc + 3],
+        bytecode[and_rhs_pc + 4],
+    ];
+    let init_slot = [bytecode[init_pc + 1], bytecode[init_pc + 2]];
+
+    bytecode[pc] = Op::LocalI32MaskInit as u8;
+    bytecode[pc + 1..pc + 3].copy_from_slice(&slot);
+    bytecode[pc + 3..pc + 7].copy_from_slice(&mul_rhs);
+    bytecode[pc + 7..pc + 11].copy_from_slice(&and_rhs);
+    bytecode[pc + 11..pc + 13].copy_from_slice(&init_slot);
+    bytecode[pc + 13..envelope_end].fill(0);
+    true
+}
+
+fn try_fuse_local_checksum_chain_store_envelope(
+    bytecode: &mut [u8],
+    pc: usize,
+    branch_targets: &std::collections::HashSet<usize>,
+) -> bool {
+    if op_from_byte(*bytecode.get(pc).unwrap_or(&0)) != Some(Op::LoadLocal) {
+        return false;
+    }
+    let load1_pc = pc + 3;
+    let add1_pc = load1_pc + 3;
+    let load2_pc = add1_pc + 1;
+    let add2_pc = load2_pc + 3;
+    let load3_pc = add2_pc + 1;
+    let add3_pc = load3_pc + 3;
+    let ushr_rhs_pc = add3_pc + 1;
+    let ushr_pc = ushr_rhs_pc + 5;
+    let dup_pc = ushr_pc + 1;
+    let store_pc = dup_pc + 1;
+    let pop_pc = store_pc + 3;
+    let envelope_end = pop_pc + 1;
+    if envelope_end > bytecode.len()
+        || op_from_byte(bytecode[load1_pc]) != Some(Op::LoadLocal)
+        || op_from_byte(bytecode[add1_pc]) != Some(Op::Add)
+        || op_from_byte(bytecode[load2_pc]) != Some(Op::LoadLocal)
+        || op_from_byte(bytecode[add2_pc]) != Some(Op::Add)
+        || op_from_byte(bytecode[load3_pc]) != Some(Op::LoadLocal)
+        || op_from_byte(bytecode[add3_pc]) != Some(Op::Add)
+        || op_from_byte(bytecode[ushr_rhs_pc]) != Some(Op::PushI32)
+        || op_from_byte(bytecode[ushr_pc]) != Some(Op::UShr)
+        || op_from_byte(bytecode[dup_pc]) != Some(Op::Dup)
+        || op_from_byte(bytecode[store_pc]) != Some(Op::StoreLocal)
+        || op_from_byte(bytecode[pop_pc]) != Some(Op::Pop)
+    {
+        return false;
+    }
+    if (pc + 1..envelope_end).any(|target| branch_targets.contains(&target)) {
+        return false;
+    }
+
+    let acc_slot = [bytecode[pc + 1], bytecode[pc + 2]];
+    let add_slot_1 = [bytecode[load1_pc + 1], bytecode[load1_pc + 2]];
+    let add_slot_2 = [bytecode[load2_pc + 1], bytecode[load2_pc + 2]];
+    let add_slot_3 = [bytecode[load3_pc + 1], bytecode[load3_pc + 2]];
+    let ushr_rhs = [
+        bytecode[ushr_rhs_pc + 1],
+        bytecode[ushr_rhs_pc + 2],
+        bytecode[ushr_rhs_pc + 3],
+        bytecode[ushr_rhs_pc + 4],
+    ];
+    let store_slot = [bytecode[store_pc + 1], bytecode[store_pc + 2]];
+
+    bytecode[pc] = Op::LocalChecksumChainStore as u8;
+    bytecode[pc + 1..pc + 3].copy_from_slice(&acc_slot);
+    bytecode[pc + 3..pc + 5].copy_from_slice(&add_slot_1);
+    bytecode[pc + 5..pc + 7].copy_from_slice(&add_slot_2);
+    bytecode[pc + 7..pc + 9].copy_from_slice(&add_slot_3);
+    bytecode[pc + 9..pc + 13].copy_from_slice(&ushr_rhs);
+    bytecode[pc + 13..pc + 15].copy_from_slice(&store_slot);
+    bytecode[pc + 15..envelope_end].fill(0);
+    true
+}
+
+fn try_fuse_local_relational_jump_envelope(
+    bytecode: &mut [u8],
+    pc: usize,
+    branch_targets: &std::collections::HashSet<usize>,
+) -> bool {
+    if op_from_byte(*bytecode.get(pc).unwrap_or(&0)) != Some(Op::LoadLocal) {
+        return false;
+    }
+    let rhs_pc = pc + 3;
+    let cmp_pc = rhs_pc + 3;
+    let jump_pc = cmp_pc + 1;
+    let envelope_end = jump_pc + 5;
+    if envelope_end > bytecode.len()
+        || op_from_byte(bytecode[rhs_pc]) != Some(Op::LoadLocal)
+        || !matches!(
+            op_from_byte(bytecode[cmp_pc]),
+            Some(Op::Lt | Op::Gt | Op::Le | Op::Ge)
+        )
+        || !matches!(
+            op_from_byte(bytecode[jump_pc]),
+            Some(Op::JumpIfTrue | Op::JumpIfFalse)
+        )
+    {
+        return false;
+    }
+    if (pc + 1..envelope_end).any(|target| branch_targets.contains(&target)) {
+        return false;
+    }
+
+    let lhs_slot = [bytecode[pc + 1], bytecode[pc + 2]];
+    let rhs_slot = [bytecode[rhs_pc + 1], bytecode[rhs_pc + 2]];
+    let cmp_op = bytecode[cmp_pc];
+    let jump_op = bytecode[jump_pc];
+    let jump_disp = [
+        bytecode[jump_pc + 1],
+        bytecode[jump_pc + 2],
+        bytecode[jump_pc + 3],
+        bytecode[jump_pc + 4],
+    ];
+
+    bytecode[pc] = Op::LocalRelationalJump as u8;
+    bytecode[pc + 1..pc + 3].copy_from_slice(&lhs_slot);
+    bytecode[pc + 3..pc + 5].copy_from_slice(&rhs_slot);
+    bytecode[pc + 5] = cmp_op;
+    bytecode[pc + 6] = jump_op;
+    bytecode[pc + 7..pc + 11].copy_from_slice(&jump_disp);
+    bytecode[pc + 11..envelope_end].fill(0);
+    true
+}
+
+fn try_fuse_local_i32_add_store_pop_envelope(
+    bytecode: &mut [u8],
+    pc: usize,
+    branch_targets: &std::collections::HashSet<usize>,
+) -> bool {
+    if op_from_byte(*bytecode.get(pc).unwrap_or(&0)) != Some(Op::LoadLocal) {
+        return false;
+    }
+    let rhs_pc = pc + 3;
+    let add_pc = rhs_pc + 5;
+    let dup_pc = add_pc + 1;
+    let store_pc = dup_pc + 1;
+    let pop_pc = store_pc + 3;
+    let base_end = pop_pc + 1;
+    if base_end > bytecode.len()
+        || op_from_byte(bytecode[rhs_pc]) != Some(Op::PushI32)
+        || op_from_byte(bytecode[add_pc]) != Some(Op::Add)
+        || op_from_byte(bytecode[dup_pc]) != Some(Op::Dup)
+        || op_from_byte(bytecode[store_pc]) != Some(Op::StoreLocal)
+        || op_from_byte(bytecode[pop_pc]) != Some(Op::Pop)
+    {
+        return false;
+    }
+
+    let jump_pc = base_end;
+    let has_jump =
+        jump_pc + 5 <= bytecode.len() && op_from_byte(bytecode[jump_pc]) == Some(Op::Jump);
+    let envelope_end = if has_jump { jump_pc + 5 } else { base_end };
+    if (pc + 1..envelope_end).any(|target| branch_targets.contains(&target)) {
+        return false;
+    }
+
+    let local_slot = [bytecode[pc + 1], bytecode[pc + 2]];
+    let rhs = [
+        bytecode[rhs_pc + 1],
+        bytecode[rhs_pc + 2],
+        bytecode[rhs_pc + 3],
+        bytecode[rhs_pc + 4],
+    ];
+    let store_slot = [bytecode[store_pc + 1], bytecode[store_pc + 2]];
+
+    if has_jump {
+        let jump_disp = [
+            bytecode[jump_pc + 1],
+            bytecode[jump_pc + 2],
+            bytecode[jump_pc + 3],
+            bytecode[jump_pc + 4],
+        ];
+        bytecode[pc] = Op::LocalI32AddStorePopJump as u8;
+        bytecode[pc + 1..pc + 3].copy_from_slice(&local_slot);
+        bytecode[pc + 3..pc + 7].copy_from_slice(&rhs);
+        bytecode[pc + 7..pc + 9].copy_from_slice(&store_slot);
+        bytecode[pc + 9..jump_pc].fill(0);
+        bytecode[jump_pc] = Op::Jump as u8;
+        bytecode[jump_pc + 1..jump_pc + 5].copy_from_slice(&jump_disp);
+    } else {
+        bytecode[pc] = Op::LocalI32AddStorePop as u8;
+        bytecode[pc + 1..pc + 3].copy_from_slice(&local_slot);
+        bytecode[pc + 3..pc + 7].copy_from_slice(&rhs);
+        bytecode[pc + 7..pc + 9].copy_from_slice(&store_slot);
+        bytecode[pc + 9..envelope_end].fill(0);
+    }
+    true
+}
+
 #[derive(Default)]
 struct ProtoSizeAcc {
     protos: usize,
@@ -33613,6 +36211,100 @@ mod lazy_function_recipe_tests {
     }
 
     #[test]
+    fn lazy_function_source_fingerprint_is_stable_and_length_bound() {
+        assert_eq!(
+            lazy_function_source_fingerprint(Some("function get(a, b) { return a[b]; }")),
+            lazy_function_source_fingerprint(Some("function get(a, b) { return a[b]; }"))
+        );
+        assert_ne!(
+            lazy_function_source_fingerprint(Some("function get(a, b) { return a[b]; }")),
+            lazy_function_source_fingerprint(Some("function get(a, b) { return a[b + 1]; }"))
+        );
+        assert_eq!(lazy_function_source_fingerprint(None), (0, 0));
+        assert_eq!(
+            lazy_function_recipe_fingerprint(&[], &[], &[]),
+            lazy_function_recipe_fingerprint(&[], &[], &[])
+        );
+        assert_ne!(lazy_function_recipe_fingerprint(&[], &[], &[]), 0);
+        let capture = UpvalueDescriptor {
+            source: UpvalueSource::Local(0),
+            name: "value".to_string(),
+            is_fn_self_name: false,
+        };
+        assert_ne!(
+            lazy_function_recipe_fingerprint(&[], &[], &[]),
+            lazy_function_recipe_fingerprint(&[], &[], &[capture])
+        );
+    }
+
+    #[test]
+    fn duplicate_upvalue_source_downgrades_conflicting_provenance() {
+        let source = UpvalueSource::Local(3);
+        let mut table = Vec::new();
+        let mut origins = Vec::new();
+        let origin = BindingOrigin {
+            name: "captured".into(),
+            owner_source_fingerprint: 1,
+            owner_source_length: 1,
+            owner_source: std::rc::Rc::new("x".into()),
+            start: 0,
+            end: 1,
+            kind: BindingOriginKind::Let,
+            lexical_path: Vec::new(),
+        };
+
+        assert_eq!(
+            add_upvalue_to(
+                &mut table,
+                &mut origins,
+                source,
+                "captured".into(),
+                false,
+                Some(origin),
+            ),
+            0
+        );
+        assert_eq!(
+            add_upvalue_to(
+                &mut table,
+                &mut origins,
+                source,
+                "captured".into(),
+                false,
+                None,
+            ),
+            0
+        );
+        assert_eq!(table.len(), 1);
+        assert_eq!(origins, vec![None]);
+    }
+
+    #[test]
+    fn duplicate_upvalue_source_normalizes_a_short_provenance_table() {
+        let source = UpvalueSource::Local(3);
+        let mut table = vec![UpvalueDescriptor {
+            source,
+            name: "captured".into(),
+            is_fn_self_name: false,
+        }];
+        let mut origins = Vec::new();
+
+        assert_eq!(
+            add_upvalue_to(
+                &mut table,
+                &mut origins,
+                source,
+                "captured".into(),
+                false,
+                None,
+            ),
+            0
+        );
+        assert_eq!(table.len(), 1);
+        assert_eq!(origins, vec![None]);
+    }
+
+    #[test]
     fn lazy_function_recipe_captures_parent_context_without_proto_lowering() {
         let mut c = Compiler::new();
         c.set_source_text("let outer = 1; function f(){ eval('outer') }");
@@ -33637,7 +36329,7 @@ mod lazy_function_recipe_tests {
         let body = vec![Stmt::Expression {
             expr: Expr::Call {
                 callee: Box::new(Expr::Identifier {
-                    name: "eval".to_string(),
+                    name: "eval".into(),
                     span: sp(30, 34),
                 }),
                 arguments: vec![Argument::Expr(Expr::StringLiteral {
@@ -33673,6 +36365,7 @@ mod lazy_function_recipe_tests {
             &params,
             &body,
             Some(Rc::new("function f(){ eval('outer') }".to_string())),
+            None,
             direct_eval_parent_locals,
             false,
             false,
@@ -33732,6 +36425,7 @@ mod lazy_function_recipe_tests {
             &[],
             &body,
             Some(Rc::new("function f(a, b) { return a + b; }".to_string())),
+            None,
             Vec::new(),
             false,
             false,
@@ -33764,8 +36458,10 @@ mod lazy_function_recipe_tests {
             constants: sub.constants,
             locals: sub.locals,
             upvalues: sub.upvalues,
+            upvalue_binding_origins: sub.upvalue_binding_origins,
             line_starts: sub.source_line_starts,
             source_map: sub.source_map,
+            call_method_sites: sub.call_method_sites,
             construct_tags: sub.construct_tags,
             source_url: sub.source_url,
             strict: sub.strict,
@@ -33788,6 +36484,7 @@ mod lazy_function_recipe_tests {
             false,
             false,
             false,
+            None,
         );
 
         assert_eq!(proto.bytecode, vec![Op::ReturnUndef as u8]);
@@ -33861,5 +36558,591 @@ mod lazy_function_recipe_tests {
         assert_eq!(base.get("x"), Some(first));
         assert_eq!(extended.get("x"), Some(first));
         assert_eq!(shadowed.get("x"), Some(shadow));
+    }
+
+    #[test]
+    fn module_binding_origins_preserve_parser_declaration_facts() {
+        let source = "function fnDecl() {} var mutable = 0; let lexical = 1; const immutable = 2; class Klass {}";
+        let module = crate::compile_script_goal_with_url(source, "file:///binding-origin.js")
+            .expect("compile binding-origin fixture");
+
+        assert_eq!(module.binding_origins.len(), module.locals.len());
+        let origin = |name: &str| {
+            module
+                .locals
+                .iter()
+                .enumerate()
+                .find(|(_, local)| local.name == name)
+                .and_then(|(slot, _)| module.binding_origins[slot].as_ref())
+                .expect("parser-owned origin")
+        };
+
+        let function = origin("fnDecl");
+        assert_eq!(function.kind, BindingOriginKind::Function);
+        assert_eq!(
+            &source[function.start as usize..function.end as usize],
+            "fnDecl"
+        );
+        assert_eq!(function.owner_source_length, source.len() as u32);
+        assert_eq!(
+            function.owner_source_fingerprint,
+            lazy_function_source_fingerprint(Some(source)).0
+        );
+        assert!(function.owner_source_fingerprint != 0);
+        assert!(function.lexical_path.is_empty());
+        assert_eq!(origin("mutable").kind, BindingOriginKind::Var);
+        assert_eq!(origin("lexical").kind, BindingOriginKind::Let);
+        assert_eq!(origin("immutable").kind, BindingOriginKind::Const);
+        assert_eq!(origin("Klass").kind, BindingOriginKind::Class);
+    }
+
+    #[test]
+    fn module_binding_origins_reject_same_name_from_a_different_owner_source() {
+        let first_source = "const captured = 1; function read() { return captured; }";
+        let second_source = "const captured = 2; function read() { return captured; }";
+        let compile_origin = |source: &str| {
+            let module = crate::compile_script_goal_with_url(source, "file:///owner-key.js")
+                .expect("compile owner-key fixture");
+            module
+                .locals
+                .iter()
+                .enumerate()
+                .find(|(_, local)| local.name == "captured")
+                .and_then(|(slot, _)| module.binding_origins[slot].as_ref())
+                .cloned()
+                .expect("captured module origin")
+        };
+        let first = compile_origin(first_source);
+        let second = compile_origin(second_source);
+
+        assert_eq!(first.name, second.name);
+        assert_eq!(first.start, second.start);
+        assert_eq!(first.kind, second.kind);
+        assert_ne!(
+            first.owner_source_fingerprint,
+            second.owner_source_fingerprint
+        );
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn function_declaration_origin_is_not_a_display_name_fact() {
+        let source = "function declared() {} const held = function expressionName() {};";
+        let module =
+            crate::compile_script_goal_with_url(source, "file:///function-declaration-origin.js")
+                .expect("compile declaration-origin fixture");
+        let declared = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "declared" => Some(proto),
+                _ => None,
+            })
+            .expect("function declaration proto");
+        let origin = declared
+            .declaration_binding_origin
+            .as_ref()
+            .expect("declaration origin");
+        assert_eq!(origin.name, "declared");
+        assert_eq!(origin.kind, BindingOriginKind::Function);
+        assert_eq!(
+            &source[origin.start as usize..origin.end as usize],
+            "declared"
+        );
+
+        let expression = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "expressionName" => {
+                    Some(proto.clone())
+                }
+                Constant::LazyFunction(lazy)
+                    if lazy.metadata().display_name == "expressionName" =>
+                {
+                    Some(lazy.proto_rc())
+                }
+                _ => None,
+            })
+            .expect("named expression proto");
+        assert!(expression.declaration_binding_origin.is_none());
+    }
+
+    #[test]
+    fn lazy_capture_preflight_respects_lexical_binding_precedence() {
+        for (source, display_name, expected) in [
+            (
+                "var assignSelf = 42; var read = function assignSelf() { assignSelf = 12; };",
+                "assignSelf",
+                vec![],
+            ),
+            (
+                "'use strict'; var assignSelf = 42; var read = function assignSelf() { assignSelf = 12; };",
+                "assignSelf",
+                vec![],
+            ),
+            (
+                "var toString = function() {}; var read = () => { new toString; };",
+                "read",
+                vec!["toString"],
+            ),
+            (
+                "var probe; var func = function f() { probe = function() { return f; }; }; var f = 'outside';",
+                "f",
+                vec!["probe"],
+            ),
+            (
+                "var read = function f() { return f; };",
+                "f",
+                vec![],
+            ),
+            (
+                "var f = 'outside'; var read = function f(f) { return f; };",
+                "f",
+                vec![],
+            ),
+            (
+                "var Array = function() {}; var read = () => { new Array; };",
+                "read",
+                vec!["Array"],
+            ),
+            (
+                "var read = () => { new Array; };",
+                "read",
+                vec![],
+            ),
+            (
+                "var self = 1; var read = () => { return this && self; };",
+                "read",
+                vec!["self"],
+            ),
+        ] {
+            let module = crate::compile_script_goal_with_url(source, "file:///capture-precedence.js")
+                .expect("compile lexical capture witness");
+            let lazy = module
+                .constants
+                .entries()
+                .iter()
+                .find_map(|constant| match constant {
+                    Constant::LazyFunction(lazy) if lazy.metadata().display_name == display_name => {
+                        Some(lazy)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("witness retains lazy compilation: {source}"));
+            assert_eq!(
+                lazy.captures()
+                    .iter()
+                    .map(|capture| capture.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{source}",
+            );
+            assert_eq!(lazy.proto_rc().upvalues, lazy.captures());
+        }
+    }
+
+    #[test]
+    fn capture_origins_survive_eager_transitive_and_lazy_preflight_paths() {
+        let source = "const captured = 1; const read = () => captured; function outer() { function middle() { function inner() { return captured; } return inner; } return middle; }";
+        let module = crate::compile_script_goal_with_url(source, "file:///capture-origin.js")
+            .expect("compile capture-origin fixture");
+
+        let lazy_read = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().display_name == "read" => {
+                    Some(lazy)
+                }
+                _ => None,
+            })
+            .expect("read is a lazy function constant");
+        assert_eq!(lazy_read.captures().len(), 1);
+        assert_eq!(lazy_read.capture_binding_origins().len(), 1);
+        assert_eq!(
+            lazy_read.capture_binding_origins()[0]
+                .as_ref()
+                .map(|origin| origin.name.as_str()),
+            Some("captured")
+        );
+
+        let outer = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "outer" => Some(proto),
+                _ => None,
+            })
+            .expect("outer eager proto");
+        let middle = outer
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "middle" => Some(proto),
+                _ => None,
+            })
+            .expect("middle eager proto");
+        let inner = middle
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "inner" => Some(proto),
+                _ => None,
+            })
+            .expect("inner eager proto");
+        for proto in [middle, inner] {
+            assert_eq!(proto.upvalues.len(), 1);
+            assert_eq!(
+                proto
+                    .upvalue_binding_origins
+                    .as_ref()
+                    .and_then(|origins| origins[0].as_ref())
+                    .map(|origin| origin.name.as_str()),
+                Some("captured")
+            );
+        }
+    }
+
+    #[test]
+    fn captured_identifier_parameter_has_a_function_relative_owner_origin() {
+        let source = "function factory(captured) { function readParameter() { return captured; } return readParameter; }";
+        let module = crate::compile_script_goal_with_url(source, "file:///parameter-origin.js")
+            .expect("compile parameter-owner fixture");
+        let factory = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "factory" => Some(proto),
+                _ => None,
+            })
+            .expect("factory eager proto");
+        let read = factory
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "readParameter" => Some(proto),
+                _ => None,
+            })
+            .expect("nested reader eager proto");
+        let origin = read
+            .upvalue_binding_origins
+            .as_ref()
+            .and_then(|origins| origins.first())
+            .and_then(Option::as_ref)
+            .expect("captured parameter origin");
+        let owner_source = factory
+            .source_text
+            .as_deref()
+            .expect("factory source owner");
+
+        assert_eq!(origin.name, "captured");
+        assert_eq!(origin.kind, BindingOriginKind::Parameter);
+        assert_eq!(origin.owner_source_length, owner_source.len() as u32);
+        assert_eq!(
+            origin.owner_source_fingerprint,
+            lazy_function_source_fingerprint(Some(owner_source)).0
+        );
+        assert_eq!(
+            &owner_source[origin.start as usize..origin.end as usize],
+            "captured"
+        );
+        assert!(origin.lexical_path.is_empty());
+    }
+
+    #[test]
+    fn captured_named_function_expression_self_name_has_an_owner_origin() {
+        let source =
+            "const holder = function marked() { function read() { return marked; } return read; };";
+        let module = crate::compile_script_goal_with_url(source, "file:///self-name-origin.js")
+            .expect("compile self-name owner fixture");
+        let marked = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "marked" => Some(proto),
+                _ => None,
+            })
+            .expect("named function-expression proto");
+        let read = marked
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "read" => Some(proto),
+                _ => None,
+            })
+            .expect("nested reader proto");
+        let origin = read
+            .upvalue_binding_origins
+            .as_ref()
+            .and_then(|origins| origins.first())
+            .and_then(Option::as_ref)
+            .expect("captured self-name origin");
+        let owner_source = marked
+            .source_text
+            .as_deref()
+            .expect("named function-expression owner source");
+
+        assert_eq!(origin.name, "marked");
+        assert_eq!(origin.kind, BindingOriginKind::SelfName);
+        assert_eq!(origin.owner_source_length, owner_source.len() as u32);
+        assert_eq!(
+            origin.owner_source_fingerprint,
+            lazy_function_source_fingerprint(Some(owner_source)).0
+        );
+        assert_eq!(
+            &owner_source[origin.start as usize..origin.end as usize],
+            "marked"
+        );
+    }
+
+    #[test]
+    fn captured_function_declaration_has_a_function_relative_owner_origin() {
+        let source = "function factory() { function marked() { function read() { return marked; } return read; } return marked(); }";
+        let module = crate::compile_script_goal_with_url(source, "file:///function-origin.js")
+            .expect("compile function-declaration owner fixture");
+        let factory = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "factory" => Some(proto),
+                _ => None,
+            })
+            .expect("factory proto");
+        let marked = factory
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "marked" => Some(proto),
+                _ => None,
+            })
+            .expect("captured function-declaration proto");
+        let read = marked
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "read" => Some(proto),
+                _ => None,
+            })
+            .expect("nested reader proto");
+        let origin = read
+            .upvalue_binding_origins
+            .as_ref()
+            .and_then(|origins| origins.first())
+            .and_then(Option::as_ref)
+            .expect("captured function-declaration origin");
+        let owner_source = factory
+            .source_text
+            .as_deref()
+            .expect("factory source owner");
+
+        assert_eq!(origin.name, "marked");
+        assert_eq!(origin.kind, BindingOriginKind::Function);
+        assert_eq!(origin.owner_source_length, owner_source.len() as u32);
+        assert_eq!(
+            &owner_source[origin.start as usize..origin.end as usize],
+            "marked"
+        );
+    }
+
+    #[test]
+    fn lazy_parameter_owner_context_survives_materialization() {
+        let source = "const factory = (captured) => () => captured;";
+        let module =
+            crate::compile_script_goal_with_url(source, "file:///lazy-parameter-origin.js")
+                .expect("compile lazy parameter-owner fixture");
+        let factory = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) if lazy.metadata().display_name == "factory" => {
+                    Some(lazy.proto_rc())
+                }
+                _ => None,
+            })
+            .expect("factory lazy proto");
+        let inner = factory
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::LazyFunction(lazy) => Some(lazy.proto_rc()),
+                Constant::Function(proto) => Some(proto.clone()),
+                _ => None,
+            })
+            .expect("materialized nested arrow proto");
+        let origin = inner
+            .upvalue_binding_origins
+            .as_ref()
+            .and_then(|origins| origins.first())
+            .and_then(Option::as_ref)
+            .expect("lazy captured parameter origin");
+
+        assert_eq!(origin.kind, BindingOriginKind::Parameter);
+        assert_eq!(origin.name, "captured");
+        assert!(origin.owner_source_fingerprint != 0);
+        assert!(origin.owner_source_length > 0);
+    }
+
+    #[test]
+    fn captured_function_body_const_has_a_function_relative_owner_origin() {
+        let source = "function factory() { const captured = 7; function read() { return captured; } return read; }";
+        let module = crate::compile_script_goal_with_url(source, "file:///local-origin.js")
+            .expect("compile function-local owner fixture");
+        let factory = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "factory" => Some(proto),
+                _ => None,
+            })
+            .expect("factory eager proto");
+        let read = factory
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "read" => Some(proto),
+                _ => None,
+            })
+            .expect("nested reader eager proto");
+        let origin = read
+            .upvalue_binding_origins
+            .as_ref()
+            .and_then(|origins| origins.first())
+            .and_then(Option::as_ref)
+            .expect("captured const origin");
+        let owner_source = factory
+            .source_text
+            .as_deref()
+            .expect("factory source owner");
+
+        assert_eq!(origin.kind, BindingOriginKind::Const);
+        assert_eq!(
+            &owner_source[origin.start as usize..origin.end as usize],
+            "captured"
+        );
+        assert_eq!(origin.owner_source_length, owner_source.len() as u32);
+    }
+
+    #[test]
+    fn captured_block_const_origin_is_installed_before_nested_function_lowering() {
+        let source = "function factory() { { function read() { return captured; } const captured = 7; return read; } }";
+        let module = crate::compile_script_goal_with_url(source, "file:///block-origin-order.js")
+            .expect("compile block owner fixture");
+        let factory = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "factory" => Some(proto),
+                _ => None,
+            })
+            .expect("factory eager proto");
+        let read = factory
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "read" => Some(proto),
+                _ => None,
+            })
+            .expect("nested reader eager proto");
+        let origin = read
+            .upvalue_binding_origins
+            .as_ref()
+            .and_then(|origins| origins.first())
+            .and_then(Option::as_ref)
+            .expect("captured block const origin");
+
+        assert_eq!(origin.name, "captured");
+        assert_eq!(origin.kind, BindingOriginKind::Const);
+        assert_eq!(origin.lexical_path, vec![0]);
+    }
+
+    #[test]
+    fn captured_sibling_block_consts_have_distinct_lexical_paths() {
+        let source = "function factory() { { const captured = 1; function first() { return captured; } } { const captured = 2; function second() { return captured; } } }";
+        let module = crate::compile_script_goal_with_url(source, "file:///sibling-block-origin.js")
+            .expect("compile sibling block owner fixture");
+        let factory = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "factory" => Some(proto),
+                _ => None,
+            })
+            .expect("factory eager proto");
+        let captured_path = |name: &str| {
+            factory
+                .constants
+                .entries()
+                .iter()
+                .find_map(|constant| match constant {
+                    Constant::Function(proto) if proto.display_name == name => proto
+                        .upvalue_binding_origins
+                        .as_ref()
+                        .and_then(|origins| origins.first())
+                        .and_then(Option::as_ref)
+                        .map(|origin| origin.lexical_path.clone()),
+                    _ => None,
+                })
+                .expect("captured sibling-block origin")
+        };
+
+        assert_eq!(captured_path("first"), vec![0]);
+        assert_eq!(captured_path("second"), vec![1]);
+    }
+
+    #[test]
+    fn captured_catch_parameter_has_a_handler_relative_owner_origin() {
+        let source = "function factory() { try { throw 1; } catch (captured) { function read() { return captured; } return read; } }";
+        let module = crate::compile_script_goal_with_url(source, "file:///catch-origin.js")
+            .expect("compile catch owner fixture");
+        let factory = module
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "factory" => Some(proto),
+                _ => None,
+            })
+            .expect("factory eager proto");
+        let read = factory
+            .constants
+            .entries()
+            .iter()
+            .find_map(|constant| match constant {
+                Constant::Function(proto) if proto.display_name == "read" => Some(proto),
+                _ => None,
+            })
+            .expect("catch reader eager proto");
+        let origin = read
+            .upvalue_binding_origins
+            .as_ref()
+            .and_then(|origins| origins.first())
+            .and_then(Option::as_ref)
+            .expect("captured catch parameter origin");
+
+        assert_eq!(origin.name, "captured");
+        assert_eq!(origin.kind, BindingOriginKind::Parameter);
+
+        assert_eq!(origin.lexical_path, vec![1]);
     }
 }

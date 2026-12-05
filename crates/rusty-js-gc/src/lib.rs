@@ -55,6 +55,19 @@ pub trait Trace {
             }
         }
     }
+
+    fn trace_slice_profiled(
+        &self,
+        start: usize,
+        budget: usize,
+        ids: &mut Vec<ObjectId>,
+        profile: &mut TraceSliceCategoryProfile,
+    ) -> TraceSlice {
+        let before = ids.len();
+        let trace = self.trace_slice(start, budget, ids);
+        profile.other_edges += (ids.len() - before) as u64;
+        trace
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +77,50 @@ pub struct TraceSlice {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TraceSliceCategoryProfile {
+    pub header_slots: u64,
+    pub header_edges: u64,
+    pub shape_slots: u64,
+    pub shape_edges: u64,
+    pub dense_slots: u64,
+    pub dense_edges: u64,
+    pub property_slots: u64,
+    pub property_edges: u64,
+    pub private_slots: u64,
+    pub private_edges: u64,
+    pub internal_edges: u64,
+    pub other_edges: u64,
+}
+
+impl std::ops::AddAssign for TraceSliceCategoryProfile {
+    fn add_assign(&mut self, rhs: Self) {
+        self.header_slots += rhs.header_slots;
+        self.header_edges += rhs.header_edges;
+        self.shape_slots += rhs.shape_slots;
+        self.shape_edges += rhs.shape_edges;
+        self.dense_slots += rhs.dense_slots;
+        self.dense_edges += rhs.dense_edges;
+        self.property_slots += rhs.property_slots;
+        self.property_edges += rhs.property_edges;
+        self.private_slots += rhs.private_slots;
+        self.private_edges += rhs.private_edges;
+        self.internal_edges += rhs.internal_edges;
+        self.other_edges += rhs.other_edges;
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RealmSweepState {
     pub next_index: usize,
+    pub freed: usize,
+
+    pub end_index: Option<usize>,
+}
+
+#[derive(Default)]
+pub struct AllocationCohortSweepState {
+    pub members: Vec<ObjectId>,
+    pub next_member: usize,
     pub freed: usize,
 }
 
@@ -82,6 +137,17 @@ impl Default for RealmMarkCursor {
             next_index: 0,
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RealmMarkSliceProfile {
+    pub scanned_slots: u64,
+    pub selected_objects: u64,
+    pub traced_edges: u64,
+    pub validated_edges: u64,
+    pub trace_ns: u128,
+    pub edge_validation_ns: u128,
+    pub trace_categories: TraceSliceCategoryProfile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,11 +225,30 @@ pub struct Heap<T: Trace> {
     colors: Vec<Color>,
     owners: Vec<usize>,
     generations: Vec<u16>,
+
+    allocation_serials: Vec<u64>,
+    next_allocation_serial: u64,
+
+    active_cohort_ceiling: Option<u64>,
+    active_cohort_members: Vec<ObjectId>,
+
+    cohort_mark_epochs: Vec<u64>,
+    next_cohort_mark_epoch: u64,
+    cohort_mark_worklist: std::collections::VecDeque<ObjectId>,
+
+    remembered_cohort_edges: Vec<(ObjectId, ObjectId)>,
+
+    owner_mark_worklist: std::collections::VecDeque<ObjectId>,
+
+    owner_mark_edge_scratch: Vec<ObjectId>,
     free_list: Vec<u32>,
 
     no_slot_reuse: bool,
 
     alloc_count: usize,
+
+    alloc_sample_every: Option<usize>,
+    alloc_samples: Vec<ObjectId>,
 
     threshold: usize,
 
@@ -180,6 +265,8 @@ pub struct Heap<T: Trace> {
     oom: bool,
 
     oom_sentinel: Option<u32>,
+
+    slot_limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,9 +311,21 @@ impl<T: Trace> Heap<T> {
             colors: Vec::new(),
             owners: Vec::new(),
             generations: Vec::new(),
+            allocation_serials: Vec::new(),
+            next_allocation_serial: 0,
+            active_cohort_ceiling: None,
+            active_cohort_members: Vec::new(),
+            cohort_mark_epochs: Vec::new(),
+            next_cohort_mark_epoch: 0,
+            cohort_mark_worklist: std::collections::VecDeque::new(),
+            remembered_cohort_edges: Vec::new(),
+            owner_mark_worklist: std::collections::VecDeque::new(),
+            owner_mark_edge_scratch: Vec::new(),
             free_list: Vec::new(),
             no_slot_reuse: !reuse_slots,
             alloc_count: 0,
+            alloc_sample_every: None,
+            alloc_samples: Vec::new(),
             threshold: 1024,
             growth_permille: Self::growth_permille_from_env(),
             soft_target_bytes,
@@ -235,6 +334,7 @@ impl<T: Trace> Heap<T> {
             external_byte_threshold,
             oom: false,
             oom_sentinel: None,
+            slot_limit: None,
         }
     }
 
@@ -253,6 +353,10 @@ impl<T: Trace> Heap<T> {
 
     pub fn note_external_alloc(&mut self, bytes: usize) {
         self.external_bytes_since_collect = self.external_bytes_since_collect.saturating_add(bytes);
+    }
+
+    pub fn external_bytes_since_collect(&self) -> usize {
+        self.external_bytes_since_collect
     }
 
     fn soft_target_from_env() -> usize {
@@ -313,6 +417,17 @@ impl<T: Trace> Heap<T> {
 
     pub fn set_growth_permille(&mut self, permille: usize) {
         self.growth_permille = permille.max(1100);
+    }
+
+    pub fn set_slot_limit(&mut self, limit: usize) {
+        self.slot_limit = Some(limit.max(self.slots.len().saturating_add(1)));
+    }
+
+    fn slot_limit_exhausted(&self) -> bool {
+        self.free_list.is_empty()
+            && self
+                .slot_limit
+                .is_some_and(|limit| self.slots.len() >= limit)
     }
 
     fn generation_matches(&self, index: usize, id: ObjectId) -> bool {
@@ -389,6 +504,12 @@ impl<T: Trace> Heap<T> {
 
     pub fn alloc_external_with_owner(&mut self, handle: ExternalHandle, owner: usize) -> ObjectId {
         self.alloc_count += 1;
+        if self.slot_limit_exhausted() {
+            self.oom = true;
+            if let Some(sentinel) = self.oom_sentinel {
+                return ObjectId::new(sentinel, self.generations[sentinel as usize]);
+            }
+        }
         let idx = if let Some(idx) = if self.no_slot_reuse {
             None
         } else {
@@ -408,9 +529,16 @@ impl<T: Trace> Heap<T> {
             self.colors.push(Color::White);
             self.owners.push(owner);
             self.generations.push(0);
+            self.allocation_serials.push(0);
+            self.cohort_mark_epochs.push(0);
             idx
         };
-        ObjectId::new(idx, self.generations[idx as usize])
+        let slot = idx as usize;
+        self.next_allocation_serial = self.next_allocation_serial.wrapping_add(1).max(1);
+        self.allocation_serials[slot] = self.next_allocation_serial;
+        let id = ObjectId::new(idx, self.generations[idx as usize]);
+        self.note_active_cohort_allocation(id);
+        id
     }
 
     pub fn is_external_handle(&self, id: ObjectId) -> bool {
@@ -442,7 +570,199 @@ impl<T: Trace> Heap<T> {
     }
 
     pub fn alloc_with_owner(&mut self, v: T, owner: usize) -> ObjectId {
+        let id = self.alloc_with_owner_unsampled(v, owner);
+        if let Some(every) = self.alloc_sample_every {
+            if self.alloc_count % every == 0 {
+                self.alloc_samples.push(id);
+            }
+        }
+        id
+    }
+
+    pub fn start_allocation_sampling(&mut self, every: usize) {
+        self.alloc_sample_every = Some(every.max(1));
+        self.alloc_samples.clear();
+    }
+
+    pub fn stop_allocation_sampling(&mut self) -> Vec<ObjectId> {
+        self.alloc_sample_every = None;
+        std::mem::take(&mut self.alloc_samples)
+    }
+
+    pub fn slot_stride_bytes(&self) -> usize {
+        Self::slot_stride()
+    }
+
+    pub fn begin_allocation_cohort(&mut self, ceiling: u64) -> bool {
+        if self.active_cohort_ceiling.is_some() {
+            return false;
+        }
+        self.active_cohort_ceiling = Some(ceiling);
+        self.active_cohort_members.clear();
+        true
+    }
+
+    pub fn active_allocation_cohort_ceiling(&self) -> Option<u64> {
+        self.active_cohort_ceiling
+    }
+
+    pub fn active_allocation_cohort_members(&self) -> &[ObjectId] {
+        &self.active_cohort_members
+    }
+
+    pub fn end_allocation_cohort(&mut self) -> Option<(u64, Vec<ObjectId>)> {
+        let ceiling = self.active_cohort_ceiling.take()?;
+        Some((ceiling, std::mem::take(&mut self.active_cohort_members)))
+    }
+
+    fn note_active_cohort_allocation(&mut self, id: ObjectId) {
+        if self
+            .active_cohort_ceiling
+            .is_some_and(|ceiling| self.allocated_after(id, ceiling))
+        {
+            self.active_cohort_members.push(id);
+        }
+    }
+
+    pub fn begin_allocation_cohort_mark(
+        &mut self,
+        ceiling: u64,
+        roots: impl IntoIterator<Item = ObjectId>,
+    ) -> u64 {
+        self.next_cohort_mark_epoch = self.next_cohort_mark_epoch.wrapping_add(1).max(1);
+        let epoch = self.next_cohort_mark_epoch;
+        if epoch == 1 && self.cohort_mark_epochs.iter().any(|mark| *mark != 0) {
+            self.cohort_mark_epochs.fill(0);
+        }
+        self.cohort_mark_worklist.clear();
+        for root in roots {
+            self.mark_allocation_cohort_object(root, ceiling, epoch);
+        }
+        epoch
+    }
+
+    fn mark_allocation_cohort_object(&mut self, id: ObjectId, ceiling: u64, epoch: u64) -> bool {
+        if !self.allocated_after(id, ceiling) {
+            return false;
+        }
+        let index = id.slot_index();
+        if self.cohort_mark_epochs.get(index) == Some(&epoch) {
+            return false;
+        }
+        self.cohort_mark_epochs[index] = epoch;
+        self.cohort_mark_worklist.push_back(id);
+        true
+    }
+
+    pub fn mark_allocation_cohort_slice(
+        &mut self,
+        ceiling: u64,
+        epoch: u64,
+        budget: usize,
+    ) -> usize {
+        let mut processed = 0;
+        let mut edges = std::mem::take(&mut self.owner_mark_edge_scratch);
+        while processed < budget {
+            let Some(id) = self.cohort_mark_worklist.pop_front() else {
+                break;
+            };
+            if !self.allocated_after(id, ceiling) {
+                continue;
+            }
+            let index = id.slot_index();
+            if self.cohort_mark_epochs.get(index) != Some(&epoch) {
+                continue;
+            }
+            processed += 1;
+            edges.clear();
+            if let Slot::Object(object) = &self.slots[index] {
+                object.trace(&mut edges);
+            }
+            for edge in edges.iter().copied() {
+                self.mark_allocation_cohort_object(edge, ceiling, epoch);
+            }
+        }
+        self.owner_mark_edge_scratch = edges;
+        processed
+    }
+
+    pub fn allocation_cohort_mark_complete(&self) -> bool {
+        self.cohort_mark_worklist.is_empty()
+    }
+
+    pub fn mark_allocation_cohort_ephemeron(
+        &mut self,
+        key: ObjectId,
+        value: ObjectId,
+        ceiling: u64,
+        epoch: u64,
+    ) -> bool {
+        if self.get(value).is_none() {
+            return false;
+        }
+        let key_is_young = self.allocated_after(key, ceiling);
+        if key_is_young && self.cohort_mark_epochs.get(key.slot_index()) != Some(&epoch) {
+            return false;
+        }
+        self.mark_allocation_cohort_object(value, ceiling, epoch)
+    }
+
+    pub fn sweep_allocation_cohort(
+        &mut self,
+        ceiling: u64,
+        epoch: u64,
+        members: impl IntoIterator<Item = ObjectId>,
+    ) -> usize {
+        let mut freed = 0;
+        for id in members {
+            if !self.allocated_after(id, ceiling) {
+                continue;
+            }
+            let index = id.slot_index();
+            if self.cohort_mark_epochs.get(index) == Some(&epoch) {
+                continue;
+            }
+            match self.slots[index] {
+                Slot::External(handle) => {
+                    self.freed_external.push(handle);
+                    self.slots[index] = Slot::Free;
+                }
+                Slot::Object(_) => self.slots[index] = Slot::Free,
+                Slot::Free => continue,
+            }
+            self.owners[index] = 0;
+            self.retire_slot_index(index);
+            freed += 1;
+        }
+        freed
+    }
+
+    pub fn sweep_allocation_cohort_slice(
+        &mut self,
+        ceiling: u64,
+        epoch: u64,
+        budget: usize,
+        state: &mut AllocationCohortSweepState,
+    ) -> bool {
+        let end = (state.next_member + budget).min(state.members.len());
+        let members = state.members[state.next_member..end].to_vec();
+        state.next_member = end;
+        state.freed += self.sweep_allocation_cohort(ceiling, epoch, members);
+        state.next_member == state.members.len()
+    }
+
+    fn alloc_with_owner_unsampled(&mut self, v: T, owner: usize) -> ObjectId {
         self.alloc_count += 1;
+        if self.slot_limit_exhausted() {
+            self.oom = true;
+            if let Some(sentinel) = self.oom_sentinel {
+                let s = sentinel as usize;
+                self.slots[s] = Slot::Object(v);
+                self.colors[s] = Color::White;
+                self.owners[s] = owner;
+                return ObjectId::new(sentinel, self.generations[s]);
+            }
+        }
         let idx = if let Some(idx) = if self.no_slot_reuse {
             None
         } else {
@@ -477,9 +797,16 @@ impl<T: Trace> Heap<T> {
             self.colors.push(Color::White);
             self.owners.push(owner);
             self.generations.push(0);
+            self.allocation_serials.push(0);
+            self.cohort_mark_epochs.push(0);
             idx
         };
-        ObjectId::new(idx, self.generations[idx as usize])
+        let slot = idx as usize;
+        self.next_allocation_serial = self.next_allocation_serial.wrapping_add(1).max(1);
+        self.allocation_serials[slot] = self.next_allocation_serial;
+        let id = ObjectId::new(idx, self.generations[idx as usize]);
+        self.note_active_cohort_allocation(id);
+        id
     }
 
     pub fn reserve_oom_sentinel(&mut self, id: ObjectId) {
@@ -493,6 +820,70 @@ impl<T: Trace> Heap<T> {
 
     pub fn take_oom(&mut self) -> bool {
         core::mem::take(&mut self.oom)
+    }
+
+    pub fn live_id_at_index(&self, index: usize) -> Option<ObjectId> {
+        match self.slots.get(index) {
+            Some(Slot::Object(_) | Slot::External(_)) => {
+                Some(ObjectId::new(index as u32, self.generations[index]))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn allocation_serial(&self, id: ObjectId) -> Option<u64> {
+        let index = id.slot_index();
+        if !self.generation_matches(index, id) {
+            return None;
+        }
+        match self.slots.get(index) {
+            Some(Slot::Object(_) | Slot::External(_)) => {
+                self.allocation_serials.get(index).copied()
+            }
+            Some(Slot::Free) | None => None,
+        }
+    }
+
+    pub fn allocation_serial_ceiling(&self) -> u64 {
+        self.next_allocation_serial
+    }
+
+    pub fn allocated_after(&self, id: ObjectId, ceiling: u64) -> bool {
+        self.allocation_serial(id)
+            .is_some_and(|serial| serial > ceiling)
+    }
+
+    pub fn remember_old_to_cohort_edge(
+        &mut self,
+        holder: ObjectId,
+        target: ObjectId,
+        ceiling: u64,
+    ) -> bool {
+        let Some(holder_serial) = self.allocation_serial(holder) else {
+            return false;
+        };
+        if holder_serial > ceiling || !self.allocated_after(target, ceiling) {
+            return false;
+        }
+        if !self.remembered_cohort_edges.contains(&(holder, target)) {
+            self.remembered_cohort_edges.push((holder, target));
+        }
+        true
+    }
+
+    pub fn take_remembered_cohort_edges(&mut self) -> Vec<(ObjectId, ObjectId)> {
+        std::mem::take(&mut self.remembered_cohort_edges)
+    }
+
+    pub fn color_of(&self, id: ObjectId) -> Option<Color> {
+        let i = id.slot_index();
+        if !self.generation_matches(i, id) {
+            return None;
+        }
+        match self.slots.get(i) {
+            Some(Slot::Object(_) | Slot::External(_)) => self.colors.get(i).copied(),
+            _ => None,
+        }
     }
 
     pub fn owner(&self, id: ObjectId) -> Option<usize> {
@@ -658,6 +1049,7 @@ impl<T: Trace> Heap<T> {
     }
 
     pub fn begin_mark_realm(&mut self, owner: usize, roots: impl IntoIterator<Item = ObjectId>) {
+        self.owner_mark_worklist.clear();
         for c in self.colors.iter_mut() {
             *c = Color::White;
         }
@@ -670,8 +1062,161 @@ impl<T: Trace> Heap<T> {
                 && self.colors[i] == Color::White
             {
                 self.colors[i] = Color::Gray;
+                self.owner_mark_worklist.push_back(r);
             }
         }
+    }
+
+    pub fn begin_mark_global(&mut self, roots: impl IntoIterator<Item = ObjectId>) {
+        self.owner_mark_worklist.clear();
+        for color in &mut self.colors {
+            *color = Color::White;
+        }
+        for root in roots {
+            let index = root.slot_index();
+            if index < self.slots.len()
+                && self.generation_matches(index, root)
+                && !matches!(self.slots[index], Slot::Free)
+                && self.colors[index] == Color::White
+            {
+                self.colors[index] = Color::Gray;
+                self.owner_mark_worklist.push_back(root);
+            }
+        }
+    }
+
+    pub fn enqueue_mark_global(&mut self, root: ObjectId) {
+        let index = root.slot_index();
+        if index < self.slots.len()
+            && self.generation_matches(index, root)
+            && !matches!(self.slots[index], Slot::Free)
+            && self.colors[index] == Color::White
+        {
+            self.colors[index] = Color::Gray;
+            self.owner_mark_worklist.push_back(root);
+        }
+    }
+
+    pub fn preserve_new_global_allocation(&mut self, id: ObjectId) -> bool {
+        let index = id.slot_index();
+        if index >= self.slots.len() || !self.generation_matches(index, id) {
+            return false;
+        }
+        match self.slots.get(index) {
+            Some(Slot::Object(_) | Slot::External(_)) => {
+                self.colors[index] = Color::Black;
+                true
+            }
+            Some(Slot::Free) | None => false,
+        }
+    }
+
+    pub fn mark_global_slice_with_cursor(
+        &mut self,
+        mut budget: usize,
+        cursor: &mut RealmMarkCursor,
+    ) -> usize {
+        let mut processed = 0usize;
+        let mut edges = std::mem::take(&mut self.owner_mark_edge_scratch);
+        while budget > 0 {
+            let (id, start_edge) = if let Some(partial) = cursor.object.take() {
+                partial
+            } else {
+                let Some(id) = self.owner_mark_worklist.pop_front() else {
+                    break;
+                };
+                (id, 0)
+            };
+            let index = id.slot_index();
+            if index >= self.slots.len()
+                || !self.generation_matches(index, id)
+                || matches!(self.slots[index], Slot::Free)
+                || self.colors[index] == Color::Black
+            {
+                continue;
+            }
+            processed += 1;
+            edges.clear();
+            let slice = if let Slot::Object(object) = &self.slots[index] {
+                object.trace_slice(start_edge, budget.min(usize::MAX / 2), &mut edges)
+            } else {
+                TraceSlice {
+                    next_index: start_edge,
+                    complete: true,
+                }
+            };
+            budget = budget.saturating_sub(edges.len().max(1));
+            if slice.complete {
+                self.colors[index] = Color::Black;
+            } else {
+                cursor.object = Some((id, slice.next_index));
+            }
+            for edge in edges.iter().copied() {
+                let edge_index = edge.slot_index();
+                if edge_index < self.slots.len()
+                    && self.generation_matches(edge_index, edge)
+                    && !matches!(self.slots[edge_index], Slot::Free)
+                    && self.colors[edge_index] == Color::White
+                {
+                    self.colors[edge_index] = Color::Gray;
+                    self.owner_mark_worklist.push_back(edge);
+                }
+            }
+        }
+        self.owner_mark_edge_scratch = edges;
+        processed
+    }
+
+    pub fn mark_global_ephemeron(&mut self, key: ObjectId, value: ObjectId) -> bool {
+        let key_index = key.slot_index();
+        let value_index = value.slot_index();
+        if key_index >= self.slots.len()
+            || value_index >= self.slots.len()
+            || !self.generation_matches(key_index, key)
+            || !self.generation_matches(value_index, value)
+            || matches!(self.slots[key_index], Slot::Free)
+            || matches!(self.slots[value_index], Slot::Free)
+            || self.colors[key_index] != Color::Black
+            || self.colors[value_index] != Color::White
+        {
+            return false;
+        }
+        self.colors[value_index] = Color::Gray;
+        self.owner_mark_worklist.push_back(value);
+        true
+    }
+
+    pub fn sweep_global_slice(&mut self, budget: usize, state: &mut RealmSweepState) -> bool {
+        let end_index = *state.end_index.get_or_insert(self.slots.len());
+        let mut remaining = budget;
+        while remaining > 0 && state.next_index < end_index {
+            let index = state.next_index;
+            state.next_index += 1;
+            remaining -= 1;
+            match (self.colors[index], &self.slots[index]) {
+                (Color::White, Slot::External(handle)) => {
+                    self.freed_external.push(*handle);
+                    self.slots[index] = Slot::Free;
+                    self.owners[index] = 0;
+                    self.retire_slot_index(index);
+                    state.freed += 1;
+                }
+                (Color::White, Slot::Object(_)) => {
+                    self.slots[index] = Slot::Free;
+                    self.owners[index] = 0;
+                    self.retire_slot_index(index);
+                    state.freed += 1;
+                }
+                (Color::Black, _) => self.colors[index] = Color::White,
+                _ => {}
+            }
+        }
+        if state.next_index < end_index {
+            return false;
+        }
+        self.alloc_count = 0;
+        self.adapt_threshold_after_sweep();
+        true
     }
 
     pub fn enqueue_mark_owner(&mut self, owner: usize, root: ObjectId) {
@@ -684,7 +1229,10 @@ impl<T: Trace> Heap<T> {
         {
             return;
         }
-        self.colors[i] = Color::Gray;
+        if self.colors[i] == Color::White {
+            self.colors[i] = Color::Gray;
+            self.owner_mark_worklist.push_back(root);
+        }
     }
 
     pub fn mark_owner_slice(&mut self, owner: usize, budget: usize) -> usize {
@@ -694,19 +1242,40 @@ impl<T: Trace> Heap<T> {
     pub fn mark_owner_slice_with_cursor(
         &mut self,
         owner: usize,
+        budget: usize,
+        cursor: &mut RealmMarkCursor,
+    ) -> usize {
+        self.mark_owner_slice_with_cursor_inner(owner, budget, cursor, None)
+    }
+
+    pub fn mark_owner_slice_with_cursor_profiled(
+        &mut self,
+        owner: usize,
+        budget: usize,
+        cursor: &mut RealmMarkCursor,
+        profile: &mut RealmMarkSliceProfile,
+    ) -> usize {
+        self.mark_owner_slice_with_cursor_inner(owner, budget, cursor, Some(profile))
+    }
+
+    fn mark_owner_slice_with_cursor_inner(
+        &mut self,
+        owner: usize,
         mut budget: usize,
         cursor: &mut RealmMarkCursor,
+        mut profile: Option<&mut RealmMarkSliceProfile>,
     ) -> usize {
         if budget == 0 {
             return 0;
         }
         let mut processed = 0usize;
-        let mut out_edges: Vec<ObjectId> = Vec::new();
+        let mut out_edges = std::mem::take(&mut self.owner_mark_edge_scratch);
         while budget > 0 {
             let (id, start_edge) = if let Some((id, start)) = cursor.object.take() {
                 (id, start)
             } else {
-                let Some(id) = self.next_gray_owner_object(owner, cursor) else {
+                let Some(id) = self.next_gray_owner_object(owner, cursor, profile.as_deref_mut())
+                else {
                     break;
                 };
                 (id, 0)
@@ -721,22 +1290,47 @@ impl<T: Trace> Heap<T> {
                 continue;
             }
             processed += 1;
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.selected_objects += 1;
+            }
             out_edges.clear();
+            let trace_t0 = profile.as_ref().map(|_| std::time::Instant::now());
+
+            let edge_budget = budget.min(usize::MAX / 2);
             let trace_slice = if let Slot::Object(obj) = &self.slots[i] {
-                obj.trace_slice(start_edge, budget, &mut out_edges)
+                if let Some(profile) = profile.as_deref_mut() {
+                    obj.trace_slice_profiled(
+                        start_edge,
+                        edge_budget,
+                        &mut out_edges,
+                        &mut profile.trace_categories,
+                    )
+                } else {
+                    obj.trace_slice(start_edge, edge_budget, &mut out_edges)
+                }
             } else {
                 TraceSlice {
                     next_index: start_edge,
                     complete: true,
                 }
             };
+            if let (Some(profile), Some(trace_t0)) = (profile.as_deref_mut(), trace_t0) {
+                profile.trace_ns += trace_t0.elapsed().as_nanos();
+            }
             budget = budget.saturating_sub(out_edges.len().max(1));
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.traced_edges += out_edges.len() as u64;
+            }
             if trace_slice.complete {
                 self.colors[i] = Color::Black;
             } else {
                 cursor.object = Some((id, trace_slice.next_index));
             }
+            let edge_validation_t0 = profile.as_ref().map(|_| std::time::Instant::now());
             for e in out_edges.iter().copied() {
+                if let Some(profile) = profile.as_deref_mut() {
+                    profile.validated_edges += 1;
+                }
                 let ei = e.slot_index();
                 if ei < self.slots.len()
                     && self.generation_matches(ei, e)
@@ -745,31 +1339,37 @@ impl<T: Trace> Heap<T> {
                     && self.colors[ei] == Color::White
                 {
                     self.colors[ei] = Color::Gray;
+                    self.owner_mark_worklist.push_back(e);
                 }
             }
+            if let (Some(profile), Some(edge_validation_t0)) =
+                (profile.as_deref_mut(), edge_validation_t0)
+            {
+                profile.edge_validation_ns += edge_validation_t0.elapsed().as_nanos();
+            }
         }
+        self.owner_mark_edge_scratch = out_edges;
         processed
     }
 
     fn next_gray_owner_object(
-        &self,
+        &mut self,
         owner: usize,
         cursor: &mut RealmMarkCursor,
+        mut profile: Option<&mut RealmMarkSliceProfile>,
     ) -> Option<ObjectId> {
-        let len = self.slots.len();
-        if len == 0 {
-            cursor.next_index = 0;
-            return None;
-        }
-        let start = cursor.next_index.min(len);
-        for offset in 0..len {
-            let i = (start + offset) % len;
-            if self.colors[i] == Color::Gray
+        while let Some(id) = self.owner_mark_worklist.pop_front() {
+            let i = id.slot_index();
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.scanned_slots += 1;
+            }
+            if i < self.slots.len()
+                && self.generation_matches(i, id)
+                && self.colors[i] == Color::Gray
                 && self.owners[i] == owner
                 && !matches!(self.slots[i], Slot::Free)
             {
-                cursor.next_index = (i + 1) % len;
-                return Some(ObjectId::new(i as u32, self.generations[i]));
+                return Some(id);
             }
         }
         cursor.next_index = 0;
@@ -782,7 +1382,28 @@ impl<T: Trace> Heap<T> {
     }
 
     pub fn drain_mark_realm(&mut self, owner: usize) {
-        while self.mark_owner_slice(owner, usize::MAX) != 0 {}
+        let mut cursor = RealmMarkCursor::default();
+        self.drain_mark_realm_with_cursor(owner, &mut cursor);
+    }
+
+    pub fn drain_mark_realm_with_cursor(&mut self, owner: usize, cursor: &mut RealmMarkCursor) {
+        loop {
+            while self.mark_owner_slice_with_cursor(owner, usize::MAX, cursor) != 0 {}
+            let mut stragglers = 0usize;
+            for i in 0..self.slots.len() {
+                if self.colors[i] == Color::Gray
+                    && self.owners[i] == owner
+                    && !matches!(self.slots[i], Slot::Free)
+                {
+                    self.owner_mark_worklist
+                        .push_back(ObjectId::new(i as u32, self.generations[i]));
+                    stragglers += 1;
+                }
+            }
+            if stragglers == 0 {
+                break;
+            }
+        }
     }
 
     pub fn sweep_marked_realm(&mut self, owner: usize) -> usize {
@@ -807,6 +1428,7 @@ impl<T: Trace> Heap<T> {
                 }
                 continue;
             }
+
             match (self.colors[i], &self.slots[i]) {
                 (Color::White, Slot::External(h)) => {
                     self.freed_external.push(*h);
@@ -1175,6 +1797,201 @@ mod external_handle_tests {
     }
 
     #[test]
+    fn global_incremental_mark_and_sweep_match_full_reachability() {
+        let mut h: Heap<Node> = Heap::new();
+        let live_leaf = h.alloc(Node(Vec::new()));
+        let live_root = h.alloc(Node(vec![live_leaf]));
+        let dead = h.alloc(Node(Vec::new()));
+
+        h.begin_mark_global([live_root]);
+        let mut cursor = RealmMarkCursor::default();
+        while h.mark_global_slice_with_cursor(1, &mut cursor) != 0 {}
+        let mut sweep = RealmSweepState::default();
+        while !h.sweep_global_slice(1, &mut sweep) {}
+
+        assert!(h.get(live_root).is_some());
+        assert!(h.get(live_leaf).is_some());
+        assert!(h.is_free(dead));
+        assert_eq!(sweep.freed, 1);
+    }
+
+    #[test]
+    fn global_incremental_ephemeron_marks_live_key_value() {
+        let mut h: Heap<Node> = Heap::new();
+        let payload = h.alloc(Node(Vec::new()));
+        let value = h.alloc(Node(vec![payload]));
+        let key = h.alloc(Node(Vec::new()));
+        let dead = h.alloc(Node(Vec::new()));
+
+        h.begin_mark_global([key]);
+        let mut cursor = RealmMarkCursor::default();
+        while h.mark_global_slice_with_cursor(1, &mut cursor) != 0 {}
+        assert!(h.mark_global_ephemeron(key, value));
+        while h.mark_global_slice_with_cursor(1, &mut cursor) != 0 {}
+        assert!(!h.mark_global_ephemeron(key, value));
+        let mut sweep = RealmSweepState::default();
+        while !h.sweep_global_slice(1, &mut sweep) {}
+
+        assert!(h.get(value).is_some());
+        assert!(h.get(payload).is_some());
+        assert!(h.is_free(dead));
+    }
+
+    #[test]
+    fn global_incremental_barriers_preserve_late_edge_and_allocation() {
+        let mut h: Heap<Node> = Heap::new();
+        let root = h.alloc(Node(Vec::new()));
+        let old_edge = h.alloc(Node(Vec::new()));
+        h.begin_mark_global([root]);
+        h.enqueue_mark_global(old_edge);
+        let fresh = h.alloc(Node(Vec::new()));
+        assert!(h.preserve_new_global_allocation(fresh));
+        let mut cursor = RealmMarkCursor::default();
+        while h.mark_global_slice_with_cursor(1, &mut cursor) != 0 {}
+        let mut sweep = RealmSweepState::default();
+        while !h.sweep_global_slice(1, &mut sweep) {}
+        assert!(h.get(old_edge).is_some());
+        assert!(h.get(fresh).is_some());
+    }
+
+    #[test]
+    fn global_sweep_has_a_fixed_snapshot_bound() {
+        let mut h: Heap<Node> = Heap::new();
+        let root = h.alloc(Node(Vec::new()));
+        let dead = h.alloc(Node(Vec::new()));
+        h.begin_mark_global([root]);
+        let mut cursor = RealmMarkCursor::default();
+        while h.mark_global_slice_with_cursor(1, &mut cursor) != 0 {}
+        let mut sweep = RealmSweepState::default();
+        assert!(!h.sweep_global_slice(1, &mut sweep));
+        let fresh = h.alloc(Node(Vec::new()));
+        assert!(h.preserve_new_global_allocation(fresh));
+        while !h.sweep_global_slice(1, &mut sweep) {}
+        assert_eq!(sweep.end_index, Some(2));
+        assert!(h.is_free(dead));
+        assert!(h.get(fresh).is_some());
+    }
+
+    #[test]
+    fn allocation_serial_distinguishes_reused_slot_incarnations() {
+        let mut h: Heap<Node> = Heap::new_with_slot_reuse_for_test();
+        let dead = h.alloc(Node(Vec::new()));
+        let keep = h.alloc(Node(Vec::new()));
+        let ceiling = h.allocation_serial_ceiling();
+        let dead_serial = h.allocation_serial(dead).expect("live serial");
+        let keep_serial = h.allocation_serial(keep).expect("live serial");
+        h.collect([keep]);
+        assert!(
+            h.allocation_serial(dead).is_none(),
+            "stale handle has no cohort identity"
+        );
+        let reused = h.alloc(Node(Vec::new()));
+        assert_eq!(reused.slot_index(), dead.slot_index());
+        assert!(
+            h.allocation_serial(reused).expect("reused serial") > keep_serial.max(dead_serial),
+            "slot reuse must mint a new cohort identity"
+        );
+        assert!(
+            h.allocation_serial(reused).expect("reused serial") > ceiling,
+            "post-boundary allocation belongs to the next cohort"
+        );
+        assert!(h.allocated_after(reused, ceiling));
+        assert!(!h.allocated_after(keep, ceiling));
+        assert!(!h.allocated_after(dead, ceiling));
+    }
+
+    #[test]
+    fn allocation_cohort_records_only_post_admission_incarnations() {
+        let mut h: Heap<Node> = Heap::new_with_slot_reuse_for_test();
+        let old = h.alloc(Node(Vec::new()));
+        let ceiling = h.allocation_serial_ceiling();
+        assert!(h.begin_allocation_cohort(ceiling));
+        assert!(!h.begin_allocation_cohort(ceiling));
+
+        let young = h.alloc(Node(Vec::new()));
+        let external = h.alloc_external(ExternalHandle(17));
+        assert_eq!(h.active_allocation_cohort_ceiling(), Some(ceiling));
+        assert_eq!(h.active_allocation_cohort_members(), &[young, external]);
+
+        let (ended_ceiling, members) = h.end_allocation_cohort().expect("active cohort");
+        assert_eq!(ended_ceiling, ceiling);
+        assert_eq!(members, vec![young, external]);
+        assert_eq!(h.active_allocation_cohort_ceiling(), None);
+        assert!(h.active_allocation_cohort_members().is_empty());
+        assert!(!members.contains(&old));
+    }
+
+    #[test]
+    fn allocation_cohort_mark_and_sweep_are_bounded_to_logged_members() {
+        let mut h: Heap<Node> = Heap::new_with_slot_reuse_for_test();
+        let old = h.alloc(Node(Vec::new()));
+        let ceiling = h.allocation_serial_ceiling();
+        assert!(h.begin_allocation_cohort(ceiling));
+        let young_child = h.alloc(Node(Vec::new()));
+        let young_root = h.alloc(Node(vec![young_child]));
+        let dead_young = h.alloc(Node(Vec::new()));
+        let (_ceiling, members) = h.end_allocation_cohort().expect("active cohort");
+
+        let epoch = h.begin_allocation_cohort_mark(ceiling, [young_root]);
+        while h.mark_allocation_cohort_slice(ceiling, epoch, 1) != 0 {}
+        assert!(h.allocation_cohort_mark_complete());
+        let mut sweep = AllocationCohortSweepState {
+            members,
+            ..Default::default()
+        };
+        assert!(!h.sweep_allocation_cohort_slice(ceiling, epoch, 1, &mut sweep));
+        assert!(h.sweep_allocation_cohort_slice(ceiling, epoch, 2, &mut sweep));
+        assert_eq!(sweep.freed, 1);
+        assert!(
+            h.get(old).is_some(),
+            "old space is outside young sweep authority"
+        );
+        assert!(h.get(young_root).is_some());
+        assert!(h.get(young_child).is_some());
+        assert!(h.get(dead_young).is_none());
+    }
+
+    #[test]
+    fn allocation_cohort_ephemeron_marks_live_young_and_conservative_old_keys() {
+        let mut h: Heap<Node> = Heap::new();
+        let old_key = h.alloc(Node(Vec::new()));
+        let ceiling = h.allocation_serial_ceiling();
+        assert!(h.begin_allocation_cohort(ceiling));
+        let live_key = h.alloc(Node(Vec::new()));
+        let live_value = h.alloc(Node(Vec::new()));
+        let old_key_value = h.alloc(Node(Vec::new()));
+        let dead_key = h.alloc(Node(Vec::new()));
+        let dead_value = h.alloc(Node(Vec::new()));
+        let (_ceiling, members) = h.end_allocation_cohort().expect("cohort");
+        let epoch = h.begin_allocation_cohort_mark(ceiling, [live_key]);
+        while h.mark_allocation_cohort_slice(ceiling, epoch, 1) != 0 {}
+        assert!(h.mark_allocation_cohort_ephemeron(live_key, live_value, ceiling, epoch));
+        assert!(h.mark_allocation_cohort_ephemeron(old_key, old_key_value, ceiling, epoch));
+        assert!(!h.mark_allocation_cohort_ephemeron(dead_key, dead_value, ceiling, epoch));
+        while h.mark_allocation_cohort_slice(ceiling, epoch, 1) != 0 {}
+        let mut sweep = AllocationCohortSweepState {
+            members,
+            ..Default::default()
+        };
+        while !h.sweep_allocation_cohort_slice(ceiling, epoch, 1, &mut sweep) {}
+        assert!(h.get(live_value).is_some());
+        assert!(h.get(old_key_value).is_some());
+        assert!(h.get(dead_value).is_none());
+    }
+
+    #[test]
+    fn remembered_cohort_edges_admit_only_old_to_young_pairs() {
+        let mut h: Heap<Node> = Heap::new();
+        let old = h.alloc(Node(Vec::new()));
+        let ceiling = h.allocation_serial_ceiling();
+        let young = h.alloc(Node(Vec::new()));
+        assert!(h.remember_old_to_cohort_edge(old, young, ceiling));
+        assert!(h.remember_old_to_cohort_edge(old, young, ceiling));
+        assert!(!h.remember_old_to_cohort_edge(young, old, ceiling));
+        assert_eq!(h.take_remembered_cohort_edges(), vec![(old, young)]);
+    }
+
+    #[test]
     fn external_handle_opacity_and_refcount_coupling() {
         let mut h: Heap<Node> = Heap::new();
         let ext_live = h.alloc_external(ExternalHandle(42));
@@ -1296,12 +2113,60 @@ mod external_handle_tests {
         }
 
         fn trace_slice(&self, start: usize, budget: usize, ids: &mut Vec<ObjectId>) -> TraceSlice {
-            let end = (start + budget).min(self.0.len());
+            let end = start.saturating_add(budget).min(self.0.len());
             ids.extend(self.0[start..end].iter().copied());
             TraceSlice {
                 next_index: end,
                 complete: end == self.0.len(),
             }
+        }
+    }
+
+    #[test]
+    fn drain_with_cursor_finishes_a_half_traced_object() {
+
+        let mut h: Heap<SlicedNode> = Heap::new();
+        let owner = 7;
+        let children: Vec<ObjectId> = (0..4)
+            .map(|_| h.alloc_with_owner(SlicedNode(Vec::new()), owner))
+            .collect();
+        let root = h.alloc_with_owner(SlicedNode(children.clone()), owner);
+        let dead = h.alloc_with_owner(SlicedNode(Vec::new()), owner);
+        h.begin_mark_realm(owner, [root]);
+        let mut cursor = RealmMarkCursor::default();
+        assert_eq!(h.mark_owner_slice_with_cursor(owner, 1, &mut cursor), 1);
+        assert!(cursor.object.is_some(), "root must be left half-traced");
+        h.drain_mark_realm_with_cursor(owner, &mut cursor);
+        assert_eq!(h.sweep_marked_realm(owner), 1, "only `dead` is reclaimable");
+        for child in &children {
+            assert!(
+                h.get(*child).is_some(),
+                "child {child:?} was swept while reachable"
+            );
+        }
+        assert!(h.get(root).is_some());
+        assert!(h.get(dead).is_none());
+    }
+
+    #[test]
+    fn cursorless_drain_recovers_a_half_traced_object_by_straggler_scan() {
+
+        let mut h: Heap<SlicedNode> = Heap::new();
+        let owner = 7;
+        let children: Vec<ObjectId> = (0..4)
+            .map(|_| h.alloc_with_owner(SlicedNode(Vec::new()), owner))
+            .collect();
+        let root = h.alloc_with_owner(SlicedNode(children.clone()), owner);
+        h.begin_mark_realm(owner, [root]);
+        let mut cursor = RealmMarkCursor::default();
+        assert_eq!(h.mark_owner_slice_with_cursor(owner, 1, &mut cursor), 1);
+        h.drain_mark_realm(owner);
+        assert_eq!(h.sweep_marked_realm(owner), 0);
+        for child in &children {
+            assert!(
+                h.get(*child).is_some(),
+                "child {child:?} was swept while reachable"
+            );
         }
     }
 
@@ -1341,6 +2206,20 @@ mod external_handle_tests {
             assert!(h.get(child).is_some());
         }
         assert!(h.get(dead).is_none());
+    }
+
+    #[test]
+    fn owner_mark_worklist_keeps_satb_style_late_enqueue_live() {
+        let mut h: Heap<Node> = Heap::new();
+        let owner = 7;
+        let root = h.alloc_with_owner(Node(Vec::new()), owner);
+        let late_root = h.alloc_with_owner(Node(Vec::new()), owner);
+        h.begin_mark_realm(owner, [root]);
+        h.enqueue_mark_owner(owner, late_root);
+        h.drain_mark_realm(owner);
+        assert_eq!(h.sweep_marked_realm(owner), 0);
+        assert!(h.get(root).is_some());
+        assert!(h.get(late_root).is_some());
     }
 
     #[test]

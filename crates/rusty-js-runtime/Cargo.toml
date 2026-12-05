@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 rusty-js-deflate = { path = "../rusty-js-deflate" }
+rusty-compression = { path = "../compression" }
 rusty-js-ast = { path = "../rusty-js-ast" }
 rusty-js-parser = { path = "../rusty-js-parser" }
 rusty-js-bytecode = { path = "../rusty-js-bytecode" }
@@ -41,11 +42,10 @@ indexmap = { package = "rusty-js-indexmap", path = "../rusty-js-indexmap" }
 
 rusty-host-dylib = { path = "../rusty-host-dylib" }
 rusty-js-url = { path = "../rusty-js-url" }
+rusty-js-percent-encoding = { path = "../rusty-js-percent-encoding" }
 rusty-textencoder = { path = "../textencoder" }
 
 rusty-form-urlencoded = { path = "../rusty-js-form-urlencoded" }
 
 [dev-dependencies]
-
-cruft = { path = "../cruft" }
 cruftscript-type-checker = { path = "../cruftscript-type-checker" }

@@ -1,5 +1,7 @@
 
-use crate::register::{new_object, register_method, set_constant};
+use crate::register::{
+    new_object, register_method, register_method_with_call_effect, set_constant,
+};
 use rusty_js_runtime::value::JsString;
 use rusty_js_runtime::value::ObjectRef;
 use rusty_js_runtime::{Runtime, RuntimeError, Value};
@@ -49,11 +51,17 @@ pub fn install(rt: &mut Runtime) {
         )?))
     });
 
-    register_method(rt, path, "isAbsolute", |rt, args| {
-        Ok(Value::Boolean(with_path_arg(rt, args, 0, "path", |p| {
-            p.starts_with('/')
-        })?))
-    });
+    register_method_with_call_effect(
+        rt,
+        path,
+        "isAbsolute",
+        rusty_js_runtime::value::NativeCallEffectDescriptor::PathIsAbsolute,
+        |rt, args| {
+            Ok(Value::Boolean(with_path_arg(rt, args, 0, "path", |p| {
+                p.starts_with('/')
+            })?))
+        },
+    );
 
     register_method(rt, path, "resolve", |rt, args| {
         Ok(js_string_from(posix_resolve_args(rt, args)?))
@@ -94,16 +102,14 @@ pub fn install(rt: &mut Runtime) {
         Ok(args.first().cloned().unwrap_or(Value::Undefined))
     });
 
-    register_method(rt, path, "matchesGlob", |_rt, args| {
-        let p = match args.first() {
-            Some(Value::String(s)) => s.as_str().to_string(),
-            _ => return Ok(Value::Boolean(false)),
-        };
-        let pat = match args.get(1) {
-            Some(Value::String(s)) => s.as_str().to_string(),
-            _ => return Ok(Value::Boolean(false)),
-        };
-        Ok(Value::Boolean(glob_match(pat.as_bytes(), p.as_bytes())))
+    register_method(rt, path, "matchesGlob", |rt, args| {
+        let p = path_string_arg(rt, args, 0, "path")?;
+        let pat = path_string_arg(rt, args, 1, "pattern")?;
+        Ok(Value::Boolean(glob_match(
+            pat.as_bytes(),
+            p.as_bytes(),
+            false,
+        )))
     });
 
     let posix = new_object(rt);
@@ -119,7 +125,10 @@ pub fn install(rt: &mut Runtime) {
     ] {
 
         let v = rt.object_get(path, &name.to_string());
-        rt.object_set(posix, name.into(), v);
+        rt.object_set(posix, name.into(), v.clone());
+        if let Value::Object(function) = v {
+            rt.register_host_native_binding(function, posix, name, true);
+        }
     }
     for nm in &["parse", "format", "relative"] {
         let v = rt.object_get(path, &nm.to_string());
@@ -133,6 +142,15 @@ pub fn install(rt: &mut Runtime) {
         rt.object_set(posix, (*nm).into(), v.clone());
         rt.object_set(win32, (*nm).into(), v);
     }
+    register_method(rt, win32, "matchesGlob", |rt, args| {
+        let p = path_string_arg(rt, args, 0, "path")?;
+        let pat = path_string_arg(rt, args, 1, "pattern")?;
+        Ok(Value::Boolean(glob_match(
+            pat.as_bytes(),
+            p.as_bytes(),
+            true,
+        )))
+    });
 
     register_method(rt, win32, "toNamespacedPath", |_rt, args| {
         let s = match args.first() {
@@ -142,12 +160,19 @@ pub fn install(rt: &mut Runtime) {
         let b = s.as_bytes();
         let out = if b.len() < 3 {
             s.clone()
-        } else if b[0] == b'\\' && b[1] == b'\\' {
+        } else if (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/') {
 
             if b[2] == b'?' || b[2] == b'.' {
-                s.clone()
+                s.replace('/', "\\")
             } else {
-                format!("\\\\?\\UNC\\{}", &s[2..])
+
+                let tail = s[2..].replace('/', "\\");
+                let parts: Vec<_> = tail.split('\\').filter(|part| !part.is_empty()).collect();
+                let mut normalized = parts.join("\\");
+                if parts.len() == 2 && !normalized.ends_with('\\') {
+                    normalized.push('\\');
+                }
+                format!("\\\\?\\UNC\\{}", normalized)
             }
         } else if b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
 
@@ -201,6 +226,9 @@ pub fn install(rt: &mut Runtime) {
         }
     }
 
+    #[cfg(not(windows))]
+    rt.object_set(path, "posix".into(), Value::Object(path));
+    #[cfg(windows)]
     rt.object_set(path, "posix".into(), Value::Object(posix));
     rt.object_set(path, "win32".into(), Value::Object(win32));
 
@@ -209,8 +237,14 @@ pub fn install(rt: &mut Runtime) {
             Ok(args.first().cloned().unwrap_or(Value::Undefined))
         });
     }
+    #[cfg(not(windows))]
+    rt.object_set(posix, "posix".into(), Value::Object(path));
+    #[cfg(windows)]
     rt.object_set(posix, "posix".into(), Value::Object(posix));
     rt.object_set(posix, "win32".into(), Value::Object(win32));
+    #[cfg(not(windows))]
+    rt.object_set(win32, "posix".into(), Value::Object(path));
+    #[cfg(windows)]
     rt.object_set(win32, "posix".into(), Value::Object(posix));
     rt.object_set(win32, "win32".into(), Value::Object(win32));
     rt.define_global_property("path", Value::Object(path));
@@ -602,25 +636,7 @@ fn js_string_from(s: String) -> Value {
 }
 
 fn path_invalid_arg_suffix(rt: &Runtime, value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Undefined) => " Received undefined".to_string(),
-        Some(Value::Null) => " Received null".to_string(),
-        Some(Value::String(s)) => format!(" Received type string ('{}')", s.as_str()),
-        Some(Value::Number(n)) if n.is_nan() => " Received type number (NaN)".to_string(),
-        Some(Value::Number(n)) => format!(" Received type number ({})", n),
-        Some(Value::Boolean(b)) => format!(" Received type boolean ({})", b),
-        Some(Value::Object(id)) => {
-            let ctor = match rt.object_get(*id, "constructor") {
-                Value::Object(c) => match rt.object_get(c, "name") {
-                    Value::String(name) if !name.as_str().is_empty() => name.as_str().to_string(),
-                    _ => "Object".to_string(),
-                },
-                _ => "Object".to_string(),
-            };
-            format!(" Received an instance of {ctor}")
-        }
-        _ => " Received an invalid value".to_string(),
-    }
+    rusty_js_runtime::node_received::received_suffix(rt, value)
 }
 
 fn path_invalid_arg_type(
@@ -720,6 +736,10 @@ fn posix_basename(path: &str, ext: Option<&str>) -> String {
     }
     let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
     if let Some(suffix) = ext {
+
+        if suffix == path {
+            return String::new();
+        }
         if !suffix.is_empty() && last.ends_with(suffix) {
             if last == suffix && trimmed[..trimmed.len() - last.len()].contains('/') {
                 return last.to_string();
@@ -827,55 +847,7 @@ fn posix_join_args(rt: &mut Runtime, args: &[Value]) -> Result<String, RuntimeEr
     Ok(posix_join(&parts))
 }
 
-fn posix_resolve_strs(parts: &[&str]) -> String {
-    let mut selected: Vec<&str> = Vec::new();
-    let mut hit_absolute = false;
-    for part in parts.iter().rev() {
-        if part.is_empty() {
-            continue;
-        }
-        selected.push(*part);
-        if part.starts_with('/') {
-            hit_absolute = true;
-            break;
-        }
-    }
-    selected.reverse();
-
-    let cwd;
-    if !hit_absolute {
-        cwd = std::env::current_dir()
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "/".to_string());
-        selected.insert(0, cwd.as_str());
-    }
-
-    let mut joined = String::new();
-    for part in selected {
-        if part.is_empty() {
-            continue;
-        }
-        if !joined.is_empty() && !joined.ends_with('/') {
-            joined.push('/');
-        }
-        joined.push_str(part);
-    }
-    posix_resolve_joined(&joined)
-}
-
 fn posix_resolve_args(rt: &mut Runtime, args: &[Value]) -> Result<String, RuntimeError> {
-    if args.iter().all(|v| matches!(v, Value::String(_))) {
-        let parts: Vec<&str> = args
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect();
-        return Ok(posix_resolve_strs(&parts));
-    }
-
     let mut parts: Vec<String> = Vec::new();
     let mut hit_absolute = false;
     for (idx, v) in args.iter().enumerate().rev() {
@@ -894,16 +866,30 @@ fn posix_resolve_args(rt: &mut Runtime, args: &[Value]) -> Result<String, Runtim
         }
     }
     if !hit_absolute {
-        let cwd = std::env::current_dir()
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "/".to_string());
-        parts.insert(0, cwd);
+        parts.insert(0, path_current_cwd(rt)?);
     }
     Ok(posix_resolve_joined(&parts.join("/")))
 }
 
+fn path_current_cwd(rt: &mut Runtime) -> Result<String, RuntimeError> {
+
+    let global = rt.global_object.expect("global object");
+    if let Value::Object(process) = rt.read_property(global, "process")? {
+        let cwd = rt.read_property(process, "cwd")?;
+        if let Value::String(value) = rt.call_function(cwd, Value::Object(process), Vec::new())? {
+            return Ok(value.as_str().to_string());
+        }
+    }
+    Ok(std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "/".to_string()))
+}
+
 fn posix_resolve_joined(joined: &str) -> String {
+    if joined.is_empty() {
+        return ".".to_string();
+    }
     let absolute = joined.starts_with('/');
     let segs: Vec<&str> = joined
         .split('/')
@@ -1026,8 +1012,14 @@ fn posix_format(rt: &Runtime, id: ObjectRef) -> String {
         return base;
     }
     if base.is_empty() {
-        let dir_or_root = if !dir.is_empty() { dir } else { root };
-        return dir_or_root;
+        if !dir.is_empty() {
+            return if dir.ends_with('/') {
+                dir
+            } else {
+                format!("{}/", dir)
+            };
+        }
+        return root;
     }
     if !dir.is_empty() {
         if dir == "/" {
@@ -1078,8 +1070,31 @@ fn posix_resolve_for_relative(path: &str) -> String {
     }
 }
 
-fn glob_match(pat: &[u8], s: &[u8]) -> bool {
-    fn rec(p: &[u8], pi: usize, s: &[u8], si: usize) -> bool {
+fn glob_match(pat: &[u8], s: &[u8], win32: bool) -> bool {
+    fn is_sep(c: u8, win32: bool) -> bool {
+        c == b'/' || (win32 && c == b'\\')
+    }
+    fn class_match(p: &[u8], pi: usize, c: u8) -> Option<(bool, usize)> {
+        let mut i = pi + 1;
+        let negated = matches!(p.get(i), Some(b'!'));
+        if negated {
+            i += 1;
+        }
+        let mut matched = false;
+        let mut saw_member = false;
+        while i < p.len() && p[i] != b']' {
+            saw_member = true;
+            if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+                matched |= p[i] <= c && c <= p[i + 2];
+                i += 3;
+            } else {
+                matched |= p[i] == c;
+                i += 1;
+            }
+        }
+        (i < p.len() && saw_member).then_some((if negated { !matched } else { matched }, i + 1))
+    }
+    fn rec(p: &[u8], pi: usize, s: &[u8], si: usize, win32: bool) -> bool {
         if pi == p.len() {
             return si == s.len();
         }
@@ -1089,7 +1104,7 @@ fn glob_match(pat: &[u8], s: &[u8]) -> bool {
 
                 let mut j = si;
                 loop {
-                    if rec(p, pi + 2, s, j) {
+                    if rec(p, pi + 2, s, j, win32) {
                         return true;
                     }
                     if j == s.len() {
@@ -1101,33 +1116,38 @@ fn glob_match(pat: &[u8], s: &[u8]) -> bool {
 
                 let mut j = si;
                 loop {
-                    if rec(p, pi + 1, s, j) {
+                    if rec(p, pi + 1, s, j, win32) {
                         return true;
                     }
                     if j == s.len() {
                         return false;
                     }
-                    if s[j] == b'/' {
+                    if is_sep(s[j], win32) {
                         return false;
                     }
                     j += 1;
                 }
             }
         } else if c == b'?' {
-            if si < s.len() && s[si] != b'/' {
-                rec(p, pi + 1, s, si + 1)
+            if si < s.len() && !is_sep(s[si], win32) {
+                rec(p, pi + 1, s, si + 1, win32)
             } else {
                 false
             }
+        } else if c == b'[' {
+            match s.get(si).and_then(|ch| class_match(p, pi, *ch)) {
+                Some((true, next)) if !is_sep(s[si], win32) => rec(p, next, s, si + 1, win32),
+                _ => false,
+            }
         } else {
-            if si < s.len() && s[si] == c {
-                rec(p, pi + 1, s, si + 1)
+            if si < s.len() && (s[si] == c || (win32 && is_sep(c, true) && is_sep(s[si], true))) {
+                rec(p, pi + 1, s, si + 1, win32)
             } else {
                 false
             }
         }
     }
-    rec(pat, 0, s, 0)
+    rec(pat, 0, s, 0, win32)
 }
 
 fn w_is_sep(c: char) -> bool {
@@ -1137,20 +1157,49 @@ fn w_is_sep(c: char) -> bool {
 fn win32_split(path: &str) -> (String, bool, String) {
     let ch: Vec<char> = path.chars().collect();
     let n = ch.len();
+
+    if n >= 4 && w_is_sep(ch[0]) && w_is_sep(ch[1]) && matches!(ch[2], '?' | '.') && w_is_sep(ch[3])
+    {
+
+        if ch[2] == '?'
+            && n >= 8
+            && ch[4..7]
+                .iter()
+                .collect::<String>()
+                .eq_ignore_ascii_case("UNC")
+            && w_is_sep(ch[7])
+        {
+            let device: String = ch[..7].iter().collect();
+            let rest: String = ch[8..].iter().collect();
+            return (device, true, rest.trim_start_matches(w_is_sep).to_string());
+        }
+        let device: String = ch[..4].iter().collect();
+        let rest: String = ch[4..].iter().collect();
+        return (device, true, rest.trim_start_matches(w_is_sep).to_string());
+    }
     if n >= 2 && w_is_sep(ch[0]) && w_is_sep(ch[1]) && (n == 2 || !w_is_sep(ch[2])) {
         let mut i = 2;
         while i < n && !w_is_sep(ch[i]) {
             i += 1;
         }
         let mut j = i;
-        if j < n {
+        while j < n && w_is_sep(ch[j]) {
             j += 1;
+        }
+        if j < n {
             while j < n && !w_is_sep(ch[j]) {
                 j += 1;
             }
         }
-        if i > 2 && j > i + 1 {
-            let device: String = ch[..j].iter().collect();
+        if i > 2 && j > i {
+            let server: String = ch[2..i].iter().collect();
+            let share_start = ch[2..j]
+                .iter()
+                .rposition(|c| w_is_sep(*c))
+                .map(|offset| offset + 3)
+                .unwrap_or(i + 1);
+            let share: String = ch[share_start..j].iter().collect();
+            let device = format!("\\\\{}\\{}", server, share);
             let rest: String = ch[j..].iter().collect();
             let rest = rest.trim_start_matches(w_is_sep).to_string();
             return (device, true, rest);
@@ -1204,12 +1253,22 @@ fn win32_normalize(path: &str) -> String {
     }
     let (device, absolute, rest) = win32_split(path);
     let trailing = rest.chars().last().map(w_is_sep).unwrap_or(false);
+    let input_trailing = path.chars().last().map(w_is_sep).unwrap_or(false);
     let mut out: Vec<&str> = Vec::new();
     for part in rest.split(w_is_sep) {
         match part {
             "" | "." => {}
             ".." => {
-                if !out.is_empty() && out.last() != Some(&"..") {
+
+                let opaque_device_chain = out.iter().any(|part| {
+                    part.contains(':')
+                        && !(part.len() >= 2
+                            && part.as_bytes()[0].is_ascii_alphabetic()
+                            && part.as_bytes()[1] == b':')
+                });
+                if opaque_device_chain {
+                    out.push("..");
+                } else if !out.is_empty() && out.last() != Some(&"..") {
                     out.pop();
                 } else if !absolute {
                     out.push("..");
@@ -1233,12 +1292,24 @@ fn win32_normalize(path: &str) -> String {
     } else {
         device.clone()
     };
-    if absolute {
+    let namespace_device = device.starts_with("\\\\?") || device.starts_with("\\\\.");
+    if absolute
+        && !result.ends_with(w_is_sep)
+        && (!namespace_device || !rest.is_empty() || input_trailing)
+    {
         result.push('\\');
-    } else if !device.is_empty() && body.is_empty() {
+    } else if !namespace_device && !device.is_empty() && body.is_empty() {
         result.push('.');
     }
     result.push_str(&body);
+
+    let relative_device_like = (result.len() >= 2
+        && result.as_bytes()[0].is_ascii_alphabetic()
+        && result.as_bytes()[1] == b':')
+        || result.starts_with("??\\");
+    if device.is_empty() && !absolute && relative_device_like {
+        result.insert_str(0, ".\\");
+    }
     if result.is_empty() {
         ".".to_string()
     } else {
@@ -1248,23 +1319,49 @@ fn win32_normalize(path: &str) -> String {
 
 fn win32_join(parts: &[String]) -> String {
     let mut joined = String::new();
+    let mut trailing = false;
     for part in parts {
         if part.is_empty() {
             continue;
         }
+        trailing = part.chars().last().map(w_is_sep).unwrap_or(false);
         if joined.is_empty() {
             joined = part.clone();
         } else {
-            if !joined.chars().last().map(w_is_sep).unwrap_or(false) {
-                joined.push('\\');
+
+            if joined.chars().all(w_is_sep) {
+                joined = "\\".to_string();
+                joined.push_str(part.trim_start_matches(w_is_sep));
+            } else {
+                if !joined.chars().last().map(w_is_sep).unwrap_or(false) {
+                    joined.push('\\');
+                }
+                joined.push_str(part);
             }
-            joined.push_str(part);
         }
     }
     if joined.is_empty() {
         return ".".to_string();
     }
-    win32_normalize(&joined)
+
+    let chars: Vec<char> = joined.chars().collect();
+    if chars.len() >= 2
+        && w_is_sep(chars[0])
+        && w_is_sep(chars[1])
+        && (chars.len() == 2 || !w_is_sep(chars[2]))
+        && joined[2..]
+            .trim_end_matches(w_is_sep)
+            .chars()
+            .all(|c| !w_is_sep(c))
+    {
+        joined.remove(0);
+    }
+    let mut normalized = win32_normalize(&joined);
+
+    if trailing && !normalized.ends_with(w_is_sep) {
+        normalized.push('\\');
+    }
+    normalized
 }
 
 fn win32_is_absolute(path: &str) -> bool {
@@ -1277,7 +1374,11 @@ fn win32_basename(path: &str, ext: Option<&str>) -> String {
         return String::new();
     }
     let mut last = s.rsplit(w_is_sep).next().unwrap_or(s);
-    if last.len() >= 2 && last.as_bytes()[1] == b':' && last.as_bytes()[0].is_ascii_alphabetic() {
+    if s == last
+        && last.len() >= 2
+        && last.as_bytes()[1] == b':'
+        && last.as_bytes()[0].is_ascii_alphabetic()
+    {
         last = &last[2..];
     }
     if let Some(suf) = ext {
@@ -1377,7 +1478,8 @@ fn win32_parse(path: &str) -> PosixParsed {
     };
     let dir = {
         let d = win32_dirname(path);
-        if d == "." {
+
+        if d == "." && (!path.chars().any(w_is_sep) || path.ends_with(w_is_sep)) {
             String::new()
         } else {
             d
@@ -1407,11 +1509,24 @@ fn win32_format(rt: &Runtime, id: ObjectRef) -> String {
         return base;
     }
     if base.is_empty() {
-        let dir_or_root = if !dir.is_empty() { dir } else { root };
-        return dir_or_root;
+        if !dir.is_empty() {
+            let drive_relative_root = dir.len() == 2
+                && dir.as_bytes()[0].is_ascii_alphabetic()
+                && dir.as_bytes()[1] == b':';
+            return if drive_relative_root || dir.ends_with(w_is_sep) {
+                dir
+            } else {
+                format!("{}\\", dir)
+            };
+        }
+        return root;
     }
     if !dir.is_empty() {
-        if win32_format_dir_is_root(&dir) {
+        let drive_relative_root = dir == root
+            && dir.len() == 2
+            && dir.as_bytes()[0].is_ascii_alphabetic()
+            && dir.as_bytes()[1] == b':';
+        if win32_format_dir_is_root(&dir) || drive_relative_root {
             format!("{}{}", dir, base)
         } else {
             format!("{}\\{}", dir, base)
@@ -1429,41 +1544,98 @@ fn win32_format_dir_is_root(dir: &str) -> bool {
 fn win32_relative(from: &str, to: &str) -> String {
     let f = win32_normalize(from);
     let t = win32_normalize(to);
-    if f.eq_ignore_ascii_case(&t) {
+    if win32_component_eq(&f, &t) {
         return String::new();
     }
     let (fd, _fa, fr) = win32_split(&f);
     let (td, _ta, tr) = win32_split(&t);
-    if !fd.eq_ignore_ascii_case(&td) {
-        return t;
-    }
-    let fseg: Vec<&str> = fr.split(w_is_sep).filter(|s| !s.is_empty()).collect();
-    let tseg: Vec<&str> = tr.split(w_is_sep).filter(|s| !s.is_empty()).collect();
+    let (fseg, tseg): (Vec<&str>, Vec<&str>) = if !win32_component_eq(&fd, &td) {
+
+        let unc_server = |device: &str| {
+            device
+                .trim_start_matches(w_is_sep)
+                .split(w_is_sep)
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        let from_server = unc_server(&fd);
+        let to_server = unc_server(&td);
+        if !win32_is_unc_device(&fd)
+            || !win32_is_unc_device(&td)
+            || !win32_component_eq(&from_server, &to_server)
+        {
+            return t;
+        }
+        let mut from_parts: Vec<&str> = fd
+            .trim_start_matches(w_is_sep)
+            .split(w_is_sep)
+            .filter(|s| !s.is_empty())
+            .collect();
+        from_parts.extend(fr.split(w_is_sep).filter(|s| !s.is_empty()));
+        let mut to_parts: Vec<&str> = td
+            .trim_start_matches(w_is_sep)
+            .split(w_is_sep)
+            .filter(|s| !s.is_empty())
+            .collect();
+        to_parts.extend(tr.split(w_is_sep).filter(|s| !s.is_empty()));
+        (from_parts, to_parts)
+    } else {
+        (
+            fr.split(w_is_sep).filter(|s| !s.is_empty()).collect(),
+            tr.split(w_is_sep).filter(|s| !s.is_empty()).collect(),
+        )
+    };
     let common = fseg
         .iter()
         .zip(tseg.iter())
-        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .take_while(|(a, b)| win32_component_eq(a, b))
         .count();
     let mut parts: Vec<&str> = vec![".."; fseg.len() - common];
     parts.extend_from_slice(&tseg[common..]);
     parts.join("\\")
 }
 
+fn win32_component_eq(left: &str, right: &str) -> bool {
+    left.to_lowercase() == right.to_lowercase()
+}
+
 fn win32_resolve(parts: &[String]) -> String {
-    let mut resolved = String::new();
+
+    let mut device = String::new();
     let mut absolute = false;
+    let mut tail = String::new();
     for part in parts.iter().rev() {
         if part.is_empty() {
             continue;
         }
-        resolved = if resolved.is_empty() {
-            part.clone()
-        } else {
-            format!("{}\\{}", part, resolved)
-        };
-        if win32_is_absolute(part) {
+        let (part_device, part_absolute, part_tail) = win32_split(part);
+        if absolute {
+
+            if device.is_empty() && !part_device.is_empty() {
+                device = part_device;
+                break;
+            }
+            continue;
+        }
+        if !part_device.is_empty() {
+            if !device.is_empty() && !win32_component_eq(&part_device, &device) {
+                continue;
+            }
+            device = part_device;
+        }
+        if !part_tail.is_empty() {
+            tail = if tail.is_empty() {
+                part_tail
+            } else {
+                format!("{}\\{}", part_tail, tail)
+            };
+        }
+        if part_absolute {
             absolute = true;
-            break;
+            if !device.is_empty() {
+                break;
+            }
         }
     }
     if !absolute {
@@ -1471,12 +1643,26 @@ fn win32_resolve(parts: &[String]) -> String {
             .ok()
             .and_then(|p| p.to_str().map(|s| s.to_string()))
             .unwrap_or_else(|| "C:\\".to_string());
-        resolved = if resolved.is_empty() {
-            cwd
-        } else {
-            format!("{}\\{}", cwd, resolved)
-        };
+        let (cwd_device, cwd_absolute, cwd_tail) = win32_split(&cwd);
+        if device.is_empty() {
+            device = cwd_device.clone();
+        }
+        if cwd_absolute && win32_component_eq(&device, &cwd_device) {
+            absolute = true;
+            tail = if tail.is_empty() {
+                cwd_tail
+            } else if cwd_tail.is_empty() {
+                tail
+            } else {
+                format!("{}\\{}", cwd_tail, tail)
+            };
+        }
     }
+    let mut resolved = device;
+    if absolute {
+        resolved.push('\\');
+    }
+    resolved.push_str(tail.trim_end_matches(w_is_sep));
     win32_normalize(&resolved)
 }
 

@@ -5,7 +5,9 @@
 # On a v* tag it cross-compiles the cruft binary for the five npm platform
 # targets, populates each @cruftless/cruft-<platform> package, smoke-tests the
 # binary, and publishes the platform packages plus the main @cruftless/cruft
-# package. workflow_dispatch runs build+smoke only by default (dry run).
+# package. It also creates a GitHub Release for the tag with one archive per
+# target (tar.gz, or zip for Windows) and a SHA256SUMS file.
+# workflow_dispatch runs build+smoke only by default (dry run).
 #
 # Requires one repo secret: NPM_TOKEN — an npm automation token on the
 # cruftless-dev account with publish rights to the @cruftless scope. The scope
@@ -89,6 +91,20 @@ jobs:
           "$BIN" packaging/npm/smoke/smoke.mjs
           "$BIN" -e 'if ((6*7)!==42) { process.exit(1) }'
 
+      - name: Gate packaged Linux artifact
+        if: startsWith(matrix.pkg, 'cruft-linux-')
+        shell: bash
+        run: |
+          CRUFT_GATE_PLATFORM_BINARY="${{ steps.bin.outputs.path }}" \
+            scripts/release-gate/gate-a-artifact.sh
+
+      - name: Gate packaged Windows artifact
+        if: matrix.pkg == 'cruft-win32-x64'
+        shell: pwsh
+        run: >
+          scripts/release-gate/gate-a-windows-artifact.ps1
+          -BinaryPath "${{ steps.bin.outputs.path }}"
+
       - name: Upload populated platform package
         uses: actions/upload-artifact@v4
         with:
@@ -168,3 +184,56 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish "packaging/npm/cruft" --access public
+
+  github-release:
+    name: GitHub release
+    needs: build
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download platform packages
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Package executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          while read -r pkg target; do
+            stage="stage/cruft-${TAG}-${target}"
+            mkdir -p "$stage"
+            cp LICENSE LICENSE-APACHE LICENSE-MIT NOTICE README.md "$stage/"
+            if [ -f "artifacts/$pkg/cruft.exe" ]; then
+              cp "artifacts/$pkg/cruft.exe" "$stage/"
+              (cd stage && zip -qr "../dist/cruft-${TAG}-${target}.zip" "cruft-${TAG}-${target}")
+            else
+              cp "artifacts/$pkg/cruft" "$stage/"
+              chmod +x "$stage/cruft"
+              tar -C stage -czf "dist/cruft-${TAG}-${target}.tar.gz" "cruft-${TAG}-${target}"
+            fi
+          done <<'MAP'
+          cruft-linux-x64 x86_64-unknown-linux-gnu
+          cruft-linux-arm64 aarch64-unknown-linux-gnu
+          cruft-darwin-x64 x86_64-apple-darwin
+          cruft-darwin-arm64 aarch64-apple-darwin
+          cruft-win32-x64 x86_64-pc-windows-msvc
+          MAP
+          (cd dist && sha256sum * > SHA256SUMS)
+          ls -l dist
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "cruft ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            --verify-tag

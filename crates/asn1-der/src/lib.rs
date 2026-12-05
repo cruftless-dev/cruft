@@ -1,4 +1,6 @@
 
+pub mod ber;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DerError {
     UnexpectedEnd,

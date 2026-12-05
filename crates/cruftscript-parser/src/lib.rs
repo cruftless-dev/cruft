@@ -688,7 +688,7 @@ impl<'a> Parser<'a> {
 
             if rest.starts_with("boundary ") {
                 if let Some(policy) = self.parse_boundary_policy_at(cursor) {
-                    cursor = policy.span.end;
+                    cursor = policy.span.end();
                     items.push(SourceItem::BoundaryPolicy(policy));
                     continue;
                 }
@@ -696,7 +696,7 @@ impl<'a> Parser<'a> {
 
             if rest.starts_with("type ") {
                 if let Some(type_alias) = self.parse_type_alias_at(self.src, 0, cursor) {
-                    cursor = type_alias.span.end;
+                    cursor = type_alias.span.end();
                     items.push(SourceItem::TypeAlias(type_alias));
                     continue;
                 }
@@ -704,7 +704,7 @@ impl<'a> Parser<'a> {
 
             if rest.starts_with("compartment ") {
                 if let Some(compartment) = self.parse_compartment_at(cursor) {
-                    cursor = compartment.span.end;
+                    cursor = compartment.span.end();
                     items.push(SourceItem::Compartment(compartment));
                     continue;
                 }
@@ -712,7 +712,7 @@ impl<'a> Parser<'a> {
 
             if rest.starts_with("export function ") {
                 if let Some(function) = self.parse_export_function_at(self.src, 0, cursor) {
-                    cursor = function.span.end;
+                    cursor = function.span.end();
                     push_top_level_export_function(&mut items, function);
                     continue;
                 }
@@ -780,7 +780,7 @@ impl<'a> Parser<'a> {
         let open = self.src[name_end + eq_rel..].find('{')? + name_end + eq_rel;
         let close = matching_close_brace(self.src, open)?;
         let body_span = Span::new(open + 1, close);
-        let body = &self.src[body_span.start..body_span.end];
+        let body = &self.src[body_span.start()..body_span.end()];
         Some(BoundaryPolicyDecl {
             name,
             span: Span::new(start, close + 1),
@@ -788,7 +788,7 @@ impl<'a> Parser<'a> {
             has_process_clause: body.contains("at process"),
             has_call_clause: body.contains("at call"),
             process_mode: parse_boundary_policy_process_mode(body),
-            sanitizer_defaults: parse_sanitizer_defaults(body, body_span.start),
+            sanitizer_defaults: parse_sanitizer_defaults(body, body_span.start()),
         })
     }
 
@@ -809,8 +809,8 @@ impl<'a> Parser<'a> {
             &mut self.diagnostics,
         );
         let body_span = Span::new(open + 1, close);
-        let body = &self.src[body_span.start..body_span.end];
-        let body_items = self.parse_compartment_body_items(body, body_span.start);
+        let body = &self.src[body_span.start()..body_span.end()];
+        let body_items = self.parse_compartment_body_items(body, body_span.start());
         Some(CompartmentDecl {
             name,
             boundary_clause,
@@ -838,7 +838,7 @@ impl<'a> Parser<'a> {
 
             if rest.starts_with("import ") {
                 if let Some(import) = self.parse_import_at(body, body_offset, cursor) {
-                    cursor = import.span.end - body_offset;
+                    cursor = import.span.end() - body_offset;
                     items.push(CompartmentItem::Import(import));
                     continue;
                 }
@@ -846,7 +846,7 @@ impl<'a> Parser<'a> {
 
             if rest.starts_with("type ") {
                 if let Some(type_alias) = self.parse_type_alias_at(body, body_offset, cursor) {
-                    cursor = type_alias.span.end - body_offset;
+                    cursor = type_alias.span.end() - body_offset;
                     items.push(CompartmentItem::TypeAlias(type_alias));
                     continue;
                 }
@@ -856,7 +856,7 @@ impl<'a> Parser<'a> {
                 if let Some(compartment) =
                     self.parse_nested_compartment_at(body, body_offset, cursor)
                 {
-                    cursor = compartment.span.end - body_offset;
+                    cursor = compartment.span.end() - body_offset;
                     items.push(CompartmentItem::Compartment(compartment));
                     continue;
                 }
@@ -864,7 +864,7 @@ impl<'a> Parser<'a> {
 
             if rest.starts_with("export function ") {
                 if let Some(function) = self.parse_export_function_at(body, body_offset, cursor) {
-                    cursor = function.span.end - body_offset;
+                    cursor = function.span.end() - body_offset;
                     items.push(CompartmentItem::ExportFunction(function));
                     continue;
                 }
@@ -872,7 +872,7 @@ impl<'a> Parser<'a> {
 
             if rest.starts_with("function ") {
                 if let Some(function) = self.parse_export_function_at(body, body_offset, cursor) {
-                    cursor = function.span.end - body_offset;
+                    cursor = function.span.end() - body_offset;
                     items.push(CompartmentItem::ExportFunction(function));
                     continue;
                 }
@@ -880,7 +880,7 @@ impl<'a> Parser<'a> {
 
             if starts_with_class_declaration(rest) || starts_with_export_class_declaration(rest) {
                 if let Some(class_decl) = self.parse_class_at(body, body_offset, cursor) {
-                    cursor = class_decl.span.end - body_offset;
+                    cursor = class_decl.span.end() - body_offset;
                     items.push(CompartmentItem::Class(class_decl));
                     continue;
                 }
@@ -964,7 +964,7 @@ impl<'a> Parser<'a> {
         );
         let body_span = Span::new(body_offset + open + 1, body_offset + close);
         let nested_body = &body[open + 1..close];
-        let body_items = self.parse_compartment_body_items(nested_body, body_span.start);
+        let body_items = self.parse_compartment_body_items(nested_body, body_span.start());
         Some(CompartmentDecl {
             name,
             boundary_clause,
@@ -1244,7 +1244,7 @@ impl<'a> Parser<'a> {
         }
         let close = find_matching(body, brace, '{', '}')?;
         let body_span = Span::new(body_offset + brace + 1, body_offset + close);
-        let function_body = parse_function_body(&body[brace + 1..close], body_span.start);
+        let function_body = parse_function_body(&body[brace + 1..close], body_span.start());
         let end = body_offset + close + 1;
 
         Some(ExportedFunction {
@@ -1272,12 +1272,12 @@ fn push_top_level_export_function(items: &mut Vec<SourceItem>, function: Exporte
         )
     }) {
         compartment.span = Span::new(
-            compartment.span.start.min(function.span.start),
-            compartment.span.end.max(function.span.end),
+            compartment.span.start().min(function.span.start()),
+            compartment.span.end().max(function.span.end()),
         );
         compartment.body_span = Span::new(
-            compartment.body_span.start.min(function.span.start),
-            compartment.body_span.end.max(function.span.end),
+            compartment.body_span.start().min(function.span.start()),
+            compartment.body_span.end().max(function.span.end()),
         );
         compartment
             .body_items
@@ -1342,7 +1342,7 @@ fn parse_class_constructor(
     }
     let params = parse_params(src, open_paren, close_paren, body_offset);
     let body_span = Span::new(body_offset + open_brace + 1, body_offset + close_brace);
-    let body = parse_function_body(&src[open_brace + 1..close_brace], body_span.start);
+    let body = parse_function_body(&src[open_brace + 1..close_brace], body_span.start());
     Some((
         ClassConstructorDecl {
             params,
@@ -1452,7 +1452,7 @@ fn parse_class_method(
     };
     let params = parse_params(src, open_paren, close_paren, body_offset);
     let body_span = Span::new(body_offset + open_brace + 1, body_offset + close_brace);
-    let body = parse_function_body(&src[open_brace + 1..close_brace], body_span.start);
+    let body = parse_function_body(&src[open_brace + 1..close_brace], body_span.start());
     Some((
         ClassMethodDecl {
             name: name.to_string(),
@@ -1830,7 +1830,7 @@ fn parse_if_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(IfStmt, usize
     let then_end = then_statements
         .last()
         .map(body_stmt_span)
-        .map(|span| span.end)
+        .map(|span| span.end())
         .unwrap_or(line.end);
     let then_body = FunctionBody {
         span: Span::new(line.end, then_end),
@@ -1844,7 +1844,7 @@ fn parse_if_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(IfStmt, usize
             let else_end = else_statements
                 .last()
                 .map(body_stmt_span)
-                .map(|span| span.end)
+                .map(|span| span.end())
                 .unwrap_or(else_line.end);
             else_body = Some(FunctionBody {
                 span: Span::new(else_line.end, else_end),
@@ -1856,8 +1856,8 @@ fn parse_if_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(IfStmt, usize
 
     let end = else_body
         .as_ref()
-        .map(|body| body.span.end)
-        .unwrap_or(then_body.span.end);
+        .map(|body| body.span.end())
+        .unwrap_or(then_body.span.end());
     Some((
         IfStmt {
             subject: guard.subject,
@@ -1885,7 +1885,7 @@ fn parse_while_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(WhileStmt,
     let body_end = body_statements
         .last()
         .map(body_stmt_span)
-        .map(|span| span.end)
+        .map(|span| span.end())
         .unwrap_or(line.end);
     let body = FunctionBody {
         span: Span::new(line.end, body_end),
@@ -1895,7 +1895,7 @@ fn parse_while_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(WhileStmt,
         WhileStmt {
             subject,
             guard,
-            span: Span::new(line.stmt_start, body.span.end),
+            span: Span::new(line.stmt_start, body.span.end()),
             body,
         },
         next_cursor,
@@ -1955,7 +1955,7 @@ fn parse_for_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(ForStmt, usi
     let body_end = body_statements
         .last()
         .map(body_stmt_span)
-        .map(|span| span.end)
+        .map(|span| span.end())
         .unwrap_or(line.end);
     let body = FunctionBody {
         span: Span::new(line.end, body_end),
@@ -1967,7 +1967,7 @@ fn parse_for_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(ForStmt, usi
             subject,
             guard,
             update,
-            span: Span::new(line.stmt_start, body.span.end),
+            span: Span::new(line.stmt_start, body.span.end()),
             body,
         },
         next_cursor,
@@ -2023,7 +2023,7 @@ fn parse_do_while_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(DoWhile
     let body_end = body_statements
         .last()
         .map(body_stmt_span)
-        .map(|span| span.end)
+        .map(|span| span.end())
         .unwrap_or(line.end);
     let body = FunctionBody {
         span: Span::new(line.end, body_end),
@@ -2054,8 +2054,24 @@ fn parse_switch_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(SwitchStm
     let open = header.trimmed.find('(')?;
     let close = find_matching(header.trimmed, open, '(', ')')?;
     let subject = parse_expr_envelope(header.trimmed, open + 1, close, header.stmt_start)?;
-    if !header.trimmed[close + 1..].trim_start().starts_with('{') {
+    let after_subject = header.trimmed[close + 1..].trim_start();
+    if !after_subject.starts_with('{') {
         return None;
+    }
+    let switch_open = header.trimmed.len() - after_subject.len();
+    if let Some(switch_close) = find_matching(header.trimmed, switch_open, '{', '}') {
+        if switch_close == header.trimmed.len() - 1 {
+            let arms = &header.trimmed[switch_open + 1..switch_close];
+            if arms.trim_start().starts_with("case ") || arms.trim_start().starts_with("default:") {
+                return parse_inline_switch_stmt(
+                    header,
+                    cursor,
+                    subject,
+                    switch_open,
+                    switch_close,
+                );
+            }
+        }
     }
 
     let mut cases = Vec::new();
@@ -2089,7 +2105,7 @@ fn parse_switch_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(SwitchStm
                     .statements
                     .last()
                     .map(body_stmt_span)
-                    .map(|span| span.end)
+                    .map(|span| span.end())
                     .unwrap_or(line.end);
                 cases.push(SwitchCase {
                     test,
@@ -2124,7 +2140,7 @@ fn parse_switch_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(SwitchStm
                 .statements
                 .last()
                 .map(body_stmt_span)
-                .map(|span| span.end)
+                .map(|span| span.end())
                 .unwrap_or(line.end);
             cases.push(SwitchCase {
                 test,
@@ -2183,6 +2199,78 @@ fn parse_switch_stmt(lines: &[BodyLine<'_>], cursor: usize) -> Option<(SwitchStm
     ))
 }
 
+fn parse_inline_switch_stmt(
+    header: BodyLine<'_>,
+    cursor: usize,
+    subject: ExprEnvelope,
+    switch_open: usize,
+    switch_close: usize,
+) -> Option<(SwitchStmt, usize)> {
+    let mut cases = Vec::new();
+    let mut default = None;
+    let mut offset = switch_open + 1;
+    while offset < switch_close {
+        let rest = &header.trimmed[offset..switch_close];
+        let trimmed = rest.trim_start();
+        offset += rest.len() - trimmed.len();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(case_rest) = trimmed.strip_prefix("case ") {
+            let colon_rel = find_top_level_char(case_rest, 0, case_rest.len(), ':')?;
+            let test_start = offset + "case ".len();
+            let test = parse_expr_envelope(
+                header.trimmed,
+                test_start,
+                test_start + colon_rel,
+                header.stmt_start,
+            )?;
+            let body_start = offset + "case ".len() + colon_rel + 1;
+            let (body, _) = switch_inline_case_body(
+                &header.trimmed[body_start..switch_close],
+                header.stmt_start + body_start,
+                header.end,
+            )?;
+            let span_end = body
+                .statements
+                .last()
+                .map(body_stmt_span)
+                .map(|span| span.end())
+                .unwrap_or(header.end);
+            cases.push(SwitchCase {
+                test,
+                body,
+                span: Span::new(header.stmt_start + offset, span_end),
+            });
+            let (body_raw, _) = trim_inline_switch_tail(&header.trimmed[body_start..switch_close]);
+            offset = body_start + body_raw.len();
+            continue;
+        }
+        if trimmed.starts_with("default:") {
+            let body_start = offset + "default:".len();
+            let (body, _) = switch_inline_case_body(
+                &header.trimmed[body_start..switch_close],
+                header.stmt_start + body_start,
+                header.end,
+            )?;
+            let (body_raw, _) = trim_inline_switch_tail(&header.trimmed[body_start..switch_close]);
+            default = Some(body);
+            offset = body_start + body_raw.len();
+            continue;
+        }
+        return None;
+    }
+    Some((
+        SwitchStmt {
+            subject,
+            cases,
+            default,
+            span: Span::new(header.stmt_start, header.end),
+        },
+        cursor + 1,
+    ))
+}
+
 fn switch_inline_case_body(
     raw: &str,
     base_offset: usize,
@@ -2195,11 +2283,16 @@ fn switch_inline_case_body(
         return None;
     }
     let local_start = stmt_raw.find(return_expr)?;
-    let argument = parse_expr_envelope(stmt_raw, local_start, stmt_raw.len(), base_offset)?;
+    let argument = parse_expr_envelope(
+        stmt_raw,
+        local_start,
+        trim_expression_statement_end(stmt_raw, local_start, stmt_raw.len()),
+        base_offset,
+    )?;
     let span = Span::new(base_offset, base_offset + stmt_raw.len());
     Some((
         FunctionBody {
-            span: Span::new(label_end, span.end),
+            span: Span::new(label_end, span.end()),
             statements: vec![BodyStmt::Return(ReturnStmt {
                 argument: Some(argument),
                 span,
@@ -2270,7 +2363,7 @@ fn switch_case_body(
     let body_end = statements
         .last()
         .map(body_stmt_span)
-        .map(|span| span.end)
+        .map(|span| span.end())
         .unwrap_or(label_end);
     FunctionBody {
         span: Span::new(label_end, body_end),
@@ -3179,7 +3272,7 @@ fn parse_expr_envelope(
     if raw.starts_with('(') && raw.ends_with(')') {
         let close = find_matching(raw, 0, '(', ')')?;
         if close == raw.len() - 1 {
-            return parse_expr_envelope(raw, 1, close, span.start);
+            return parse_expr_envelope(raw, 1, close, span.start());
         }
     }
 
@@ -3209,7 +3302,7 @@ fn parse_expr_envelope(
     }
     if let Some(target_raw) = raw.strip_prefix("delete ") {
         let target_start = raw.len() - target_raw.len();
-        let target = parse_expr_envelope(raw, target_start, raw.len(), span.start)?;
+        let target = parse_expr_envelope(raw, target_start, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::Delete {
                 target: Box::new(target),
@@ -3218,7 +3311,7 @@ fn parse_expr_envelope(
         });
     }
     if let Some((target_start, target_end, op, position)) = split_update_expression(raw) {
-        let target = parse_expr_envelope(raw, target_start, target_end, span.start)?;
+        let target = parse_expr_envelope(raw, target_start, target_end, span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::Update {
                 target: Box::new(target),
@@ -3229,8 +3322,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some((expr_start, expr_end, type_start, type_end)) = split_satisfies_operator(raw) {
-        let expr = parse_expr_envelope(raw, expr_start, expr_end, span.start)?;
-        let target = parse_type_expr(raw, type_start, type_end, span.start)?;
+        let expr = parse_expr_envelope(raw, expr_start, expr_end, span.start())?;
+        let target = parse_type_expr(raw, type_start, type_end, span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::Assertion {
                 expr: Box::new(expr),
@@ -3241,8 +3334,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some((expr_start, expr_end, type_start, type_end)) = split_as_assertion(raw) {
-        let expr = parse_expr_envelope(raw, expr_start, expr_end, span.start)?;
-        let target = parse_type_expr(raw, type_start, type_end, span.start)?;
+        let expr = parse_expr_envelope(raw, expr_start, expr_end, span.start())?;
+        let target = parse_type_expr(raw, type_start, type_end, span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::Assertion {
                 expr: Box::new(expr),
@@ -3253,7 +3346,7 @@ fn parse_expr_envelope(
         });
     }
     if let Some((expr_start, expr_end)) = split_non_null_assertion(raw) {
-        let expr = parse_expr_envelope(raw, expr_start, expr_end, span.start)?;
+        let expr = parse_expr_envelope(raw, expr_start, expr_end, span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::NonNull {
                 expr: Box::new(expr),
@@ -3263,7 +3356,7 @@ fn parse_expr_envelope(
     }
     if let Some(rest) = raw.strip_prefix('!') {
         if !rest.is_empty() && !rest.starts_with('=') {
-            let expr = parse_expr_envelope(raw, 1, raw.len(), span.start)?;
+            let expr = parse_expr_envelope(raw, 1, raw.len(), span.start())?;
             return Some(ExprEnvelope {
                 kind: ExprEnvelopeKind::LogicalNot {
                     expr: Box::new(expr),
@@ -3273,7 +3366,7 @@ fn parse_expr_envelope(
         }
     }
     if raw.starts_with('-') && raw.len() > 1 && !has_top_level_binary_operator_after_prefix(raw) {
-        let expr = parse_expr_envelope(raw, 1, raw.len(), span.start)?;
+        let expr = parse_expr_envelope(raw, 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::UnaryMinus {
                 expr: Box::new(expr),
@@ -3294,7 +3387,7 @@ fn parse_expr_envelope(
                 if let Some(spread_raw) = element_raw.strip_prefix("...") {
                     let spread_start = element_end - spread_raw.len();
                     let spread_arg =
-                        parse_expr_envelope(raw, spread_start, element_end, span.start)?;
+                        parse_expr_envelope(raw, spread_start, element_end, span.start())?;
                     let base = spread_expr.take().unwrap_or(ExprEnvelope {
                         kind: ExprEnvelopeKind::ArrayLiteral(std::mem::take(&mut pending_elements)),
                         span,
@@ -3319,7 +3412,7 @@ fn parse_expr_envelope(
                         raw,
                         element_start,
                         element_end,
-                        span.start,
+                        span.start(),
                     )?);
                 }
             }
@@ -3362,11 +3455,11 @@ fn parse_expr_envelope(
                 let name_raw = raw[prop_start..colon].trim();
                 let name = parse_object_literal_key(name_raw)?;
                 let key_start = raw[prop_start..colon].find(name_raw).unwrap_or(0) + prop_start;
-                let value = parse_expr_envelope(raw, colon + 1, prop_end, span.start)?;
+                let value = parse_expr_envelope(raw, colon + 1, prop_end, span.start())?;
                 properties.push(ObjectLiteralProperty {
                     name,
                     value,
-                    span: Span::new(span.start + key_start, span.start + prop_end),
+                    span: Span::new(span.start() + key_start, span.start() + prop_end),
                 });
             }
             return Some(ExprEnvelope {
@@ -3376,8 +3469,8 @@ fn parse_expr_envelope(
         }
     }
     if let Some(nullish) = find_top_level_nullish_coalesce_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, nullish, span.start)?;
-        let right = parse_expr_envelope(raw, nullish + 2, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, nullish, span.start())?;
+        let right = parse_expr_envelope(raw, nullish + 2, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::NullishCoalesce {
                 left: Box::new(left),
@@ -3388,10 +3481,11 @@ fn parse_expr_envelope(
     }
     if let Some(question) = find_top_level_conditional_question(raw, 0, raw.len()) {
         let colon = find_conditional_colon(raw, question + 1, raw.len())?;
-        let consequent = parse_expr_envelope(raw, question + 1, colon, span.start)?;
-        let alternate = parse_expr_envelope(raw, colon + 1, raw.len(), span.start)?;
+        let consequent = parse_expr_envelope(raw, question + 1, colon, span.start())?;
+        let alternate = parse_expr_envelope(raw, colon + 1, raw.len(), span.start())?;
 
-        if let Some((subject, guard)) = parse_narrowing_guard(raw[..question].trim(), span.start) {
+        if let Some((subject, guard)) = parse_narrowing_guard(raw[..question].trim(), span.start())
+        {
             return Some(ExprEnvelope {
                 kind: ExprEnvelopeKind::Conditional {
                     subject: Box::new(subject),
@@ -3402,7 +3496,7 @@ fn parse_expr_envelope(
                 span,
             });
         }
-        let condition = parse_expr_envelope(raw, 0, question, span.start)?;
+        let condition = parse_expr_envelope(raw, 0, question, span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::Ternary {
                 condition: Box::new(condition),
@@ -3412,9 +3506,12 @@ fn parse_expr_envelope(
             span,
         });
     }
+    if let Some(expr) = parse_binary_expression_by_precedence(raw, span) {
+        return Some(expr);
+    }
     if let Some(plus) = find_top_level_add_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, plus, span.start)?;
-        let right = parse_expr_envelope(raw, plus + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, plus, span.start())?;
+        let right = parse_expr_envelope(raw, plus + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryAdd {
                 left: Box::new(left),
@@ -3424,8 +3521,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(minus) = find_top_level_sub_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, minus, span.start)?;
-        let right = parse_expr_envelope(raw, minus + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, minus, span.start())?;
+        let right = parse_expr_envelope(raw, minus + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinarySub {
                 left: Box::new(left),
@@ -3435,8 +3532,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(star) = find_top_level_mul_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, star, span.start)?;
-        let right = parse_expr_envelope(raw, star + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, star, span.start())?;
+        let right = parse_expr_envelope(raw, star + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryMul {
                 left: Box::new(left),
@@ -3446,8 +3543,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(pow) = find_top_level_pow_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, pow, span.start)?;
-        let right = parse_expr_envelope(raw, pow + 2, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, pow, span.start())?;
+        let right = parse_expr_envelope(raw, pow + 2, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryPow {
                 left: Box::new(left),
@@ -3457,8 +3554,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(slash) = find_top_level_div_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, slash, span.start)?;
-        let right = parse_expr_envelope(raw, slash + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, slash, span.start())?;
+        let right = parse_expr_envelope(raw, slash + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryDiv {
                 left: Box::new(left),
@@ -3468,8 +3565,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(percent) = find_top_level_rem_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, percent, span.start)?;
-        let right = parse_expr_envelope(raw, percent + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, percent, span.start())?;
+        let right = parse_expr_envelope(raw, percent + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryRem {
                 left: Box::new(left),
@@ -3479,8 +3576,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(bitwise_and) = find_top_level_bitwise_and_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, bitwise_and, span.start)?;
-        let right = parse_expr_envelope(raw, bitwise_and + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, bitwise_and, span.start())?;
+        let right = parse_expr_envelope(raw, bitwise_and + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryBitwiseAnd {
                 left: Box::new(left),
@@ -3490,8 +3587,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(bitwise_or) = find_top_level_bitwise_or_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, bitwise_or, span.start)?;
-        let right = parse_expr_envelope(raw, bitwise_or + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, bitwise_or, span.start())?;
+        let right = parse_expr_envelope(raw, bitwise_or + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryBitwiseOr {
                 left: Box::new(left),
@@ -3501,8 +3598,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(bitwise_xor) = find_top_level_bitwise_xor_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, bitwise_xor, span.start)?;
-        let right = parse_expr_envelope(raw, bitwise_xor + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, bitwise_xor, span.start())?;
+        let right = parse_expr_envelope(raw, bitwise_xor + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryBitwiseXor {
                 left: Box::new(left),
@@ -3512,8 +3609,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(shift_left) = find_top_level_shift_left_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, shift_left, span.start)?;
-        let right = parse_expr_envelope(raw, shift_left + 2, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, shift_left, span.start())?;
+        let right = parse_expr_envelope(raw, shift_left + 2, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryShiftLeft {
                 left: Box::new(left),
@@ -3523,8 +3620,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(shift_right) = find_top_level_shift_right_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, shift_right, span.start)?;
-        let right = parse_expr_envelope(raw, shift_right + 2, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, shift_right, span.start())?;
+        let right = parse_expr_envelope(raw, shift_right + 2, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryShiftRight {
                 left: Box::new(left),
@@ -3535,8 +3632,8 @@ fn parse_expr_envelope(
     }
     if let Some(less_than_or_equal) = find_top_level_less_than_or_equal_operator(raw, 0, raw.len())
     {
-        let left = parse_expr_envelope(raw, 0, less_than_or_equal, span.start)?;
-        let right = parse_expr_envelope(raw, less_than_or_equal + 2, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, less_than_or_equal, span.start())?;
+        let right = parse_expr_envelope(raw, less_than_or_equal + 2, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryLessThanOrEqual {
                 left: Box::new(left),
@@ -3546,8 +3643,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(less_than) = find_top_level_less_than_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, less_than, span.start)?;
-        let right = parse_expr_envelope(raw, less_than + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, less_than, span.start())?;
+        let right = parse_expr_envelope(raw, less_than + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryLessThan {
                 left: Box::new(left),
@@ -3559,8 +3656,8 @@ fn parse_expr_envelope(
     if let Some(greater_than_or_equal) =
         find_top_level_greater_than_or_equal_operator(raw, 0, raw.len())
     {
-        let left = parse_expr_envelope(raw, 0, greater_than_or_equal, span.start)?;
-        let right = parse_expr_envelope(raw, greater_than_or_equal + 2, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, greater_than_or_equal, span.start())?;
+        let right = parse_expr_envelope(raw, greater_than_or_equal + 2, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryGreaterThanOrEqual {
                 left: Box::new(left),
@@ -3570,8 +3667,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(greater_than) = find_top_level_greater_than_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, greater_than, span.start)?;
-        let right = parse_expr_envelope(raw, greater_than + 1, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, greater_than, span.start())?;
+        let right = parse_expr_envelope(raw, greater_than + 1, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryGreaterThan {
                 left: Box::new(left),
@@ -3581,8 +3678,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(strict_equal) = find_top_level_strict_equal_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, strict_equal, span.start)?;
-        let right = parse_expr_envelope(raw, strict_equal + 3, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, strict_equal, span.start())?;
+        let right = parse_expr_envelope(raw, strict_equal + 3, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryStrictEqual {
                 left: Box::new(left),
@@ -3592,8 +3689,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(strict_not_equal) = find_top_level_strict_not_equal_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, strict_not_equal, span.start)?;
-        let right = parse_expr_envelope(raw, strict_not_equal + 3, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, strict_not_equal, span.start())?;
+        let right = parse_expr_envelope(raw, strict_not_equal + 3, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::BinaryStrictNotEqual {
                 left: Box::new(left),
@@ -3603,8 +3700,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(logical_and) = find_top_level_logical_and_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, logical_and, span.start)?;
-        let right = parse_expr_envelope(raw, logical_and + 2, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, logical_and, span.start())?;
+        let right = parse_expr_envelope(raw, logical_and + 2, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::LogicalAnd {
                 left: Box::new(left),
@@ -3614,8 +3711,8 @@ fn parse_expr_envelope(
         });
     }
     if let Some(logical_or) = find_top_level_logical_or_operator(raw, 0, raw.len()) {
-        let left = parse_expr_envelope(raw, 0, logical_or, span.start)?;
-        let right = parse_expr_envelope(raw, logical_or + 2, raw.len(), span.start)?;
+        let left = parse_expr_envelope(raw, 0, logical_or, span.start())?;
+        let right = parse_expr_envelope(raw, logical_or + 2, raw.len(), span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::LogicalOr {
                 left: Box::new(left),
@@ -3633,7 +3730,7 @@ fn parse_expr_envelope(
                     raw,
                     args_start + arg_start,
                     args_start + arg_end,
-                    span.start,
+                    span.start(),
                 )
             })
             .collect();
@@ -3643,7 +3740,7 @@ fn parse_expr_envelope(
         });
     }
     if let Some((callee_start, callee_end, args_start, args_end, optional)) = split_call(raw) {
-        let callee = parse_expr_envelope(raw, callee_start, callee_end, span.start)?;
+        let callee = parse_expr_envelope(raw, callee_start, callee_end, span.start())?;
         let args_inner = &raw[args_start..args_end];
         let args = split_args(args_inner)
             .into_iter()
@@ -3652,7 +3749,7 @@ fn parse_expr_envelope(
                     raw,
                     args_start + arg_start,
                     args_start + arg_end,
-                    span.start,
+                    span.start(),
                 )
             })
             .collect();
@@ -3668,7 +3765,7 @@ fn parse_expr_envelope(
     if let Some((object_start, object_end, property_start, property_end, optional)) =
         split_property_access(raw)
     {
-        let object = parse_expr_envelope(raw, object_start, object_end, span.start)?;
+        let object = parse_expr_envelope(raw, object_start, object_end, span.start())?;
         let property = raw[property_start..property_end].to_string();
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::PropertyAccess {
@@ -3682,8 +3779,8 @@ fn parse_expr_envelope(
     if let Some((object_start, object_end, index_start, index_end, optional)) =
         split_element_access(raw)
     {
-        let object = parse_expr_envelope(raw, object_start, object_end, span.start)?;
-        let index = parse_expr_envelope(raw, index_start, index_end, span.start)?;
+        let object = parse_expr_envelope(raw, object_start, object_end, span.start())?;
+        let index = parse_expr_envelope(raw, index_start, index_end, span.start())?;
         return Some(ExprEnvelope {
             kind: ExprEnvelopeKind::ElementAccess {
                 object: Box::new(object),
@@ -3703,6 +3800,290 @@ fn parse_expr_envelope(
         kind: ExprEnvelopeKind::Opaque(raw.to_string()),
         span,
     })
+}
+
+#[derive(Clone, Copy)]
+enum BinaryExprOperator {
+    LogicalOr,
+    LogicalAnd,
+    BitwiseOr,
+    BitwiseXor,
+    BitwiseAnd,
+    StrictEqual,
+    StrictNotEqual,
+    LessThan,
+    LessThanOrEqual,
+    GreaterThan,
+    GreaterThanOrEqual,
+    ShiftLeft,
+    ShiftRight,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+}
+
+fn parse_binary_expression_by_precedence(raw: &str, span: Span) -> Option<ExprEnvelope> {
+    let (operator, at, width) = binary_expression_operator(raw)?;
+    let left = parse_expr_envelope(raw, 0, at, span.start())?;
+    let right = parse_expr_envelope(raw, at + width, raw.len(), span.start())?;
+    let kind = match operator {
+        BinaryExprOperator::LogicalOr => ExprEnvelopeKind::LogicalOr {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::LogicalAnd => ExprEnvelopeKind::LogicalAnd {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::BitwiseOr => ExprEnvelopeKind::BinaryBitwiseOr {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::BitwiseXor => ExprEnvelopeKind::BinaryBitwiseXor {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::BitwiseAnd => ExprEnvelopeKind::BinaryBitwiseAnd {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::StrictEqual => ExprEnvelopeKind::BinaryStrictEqual {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::StrictNotEqual => ExprEnvelopeKind::BinaryStrictNotEqual {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::LessThan => ExprEnvelopeKind::BinaryLessThan {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::LessThanOrEqual => ExprEnvelopeKind::BinaryLessThanOrEqual {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::GreaterThan => ExprEnvelopeKind::BinaryGreaterThan {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::GreaterThanOrEqual => ExprEnvelopeKind::BinaryGreaterThanOrEqual {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::ShiftLeft => ExprEnvelopeKind::BinaryShiftLeft {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::ShiftRight => ExprEnvelopeKind::BinaryShiftRight {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::Add => ExprEnvelopeKind::BinaryAdd {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::Sub => ExprEnvelopeKind::BinarySub {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::Mul => ExprEnvelopeKind::BinaryMul {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::Div => ExprEnvelopeKind::BinaryDiv {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::Rem => ExprEnvelopeKind::BinaryRem {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        BinaryExprOperator::Pow => ExprEnvelopeKind::BinaryPow {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+    };
+    Some(ExprEnvelope { kind, span })
+}
+
+fn binary_expression_operator(raw: &str) -> Option<(BinaryExprOperator, usize, usize)> {
+    let pick = |candidates: &[(BinaryExprOperator, Option<usize>, usize)]| {
+        candidates
+            .iter()
+            .filter_map(|(operator, at, width)| at.map(|at| (*operator, at, *width)))
+            .max_by_key(|(_, at, _)| *at)
+    };
+    let end = raw.len();
+    if let Some(candidate) = pick(&[(
+        BinaryExprOperator::LogicalOr,
+        find_top_level_logical_or_operator(raw, 0, end),
+        2,
+    )]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[(
+        BinaryExprOperator::LogicalAnd,
+        find_top_level_logical_and_operator(raw, 0, end),
+        2,
+    )]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[(
+        BinaryExprOperator::BitwiseOr,
+        find_top_level_bitwise_or_operator(raw, 0, end),
+        1,
+    )]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[(
+        BinaryExprOperator::BitwiseXor,
+        find_top_level_bitwise_xor_operator(raw, 0, end),
+        1,
+    )]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[(
+        BinaryExprOperator::BitwiseAnd,
+        find_top_level_bitwise_and_operator(raw, 0, end),
+        1,
+    )]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[
+        (
+            BinaryExprOperator::StrictEqual,
+            find_top_level_strict_equal_operator(raw, 0, end),
+            3,
+        ),
+        (
+            BinaryExprOperator::StrictNotEqual,
+            find_top_level_strict_not_equal_operator(raw, 0, end),
+            3,
+        ),
+    ]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[
+        (
+            BinaryExprOperator::LessThanOrEqual,
+            find_top_level_less_than_or_equal_operator(raw, 0, end),
+            2,
+        ),
+        (
+            BinaryExprOperator::GreaterThanOrEqual,
+            find_top_level_greater_than_or_equal_operator(raw, 0, end),
+            2,
+        ),
+        (
+            BinaryExprOperator::LessThan,
+            find_top_level_less_than_operator(raw, 0, end),
+            1,
+        ),
+        (
+            BinaryExprOperator::GreaterThan,
+            find_top_level_greater_than_operator(raw, 0, end),
+            1,
+        ),
+    ]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[
+        (
+            BinaryExprOperator::ShiftLeft,
+            find_top_level_shift_left_operator(raw, 0, end),
+            2,
+        ),
+        (
+            BinaryExprOperator::ShiftRight,
+            find_top_level_shift_right_operator(raw, 0, end),
+            2,
+        ),
+    ]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[
+        (
+            BinaryExprOperator::Add,
+            find_top_level_add_operator(raw, 0, end),
+            1,
+        ),
+        (
+            BinaryExprOperator::Sub,
+            find_top_level_sub_operator(raw, 0, end),
+            1,
+        ),
+    ]) {
+        return Some(candidate);
+    }
+    if let Some(candidate) = pick(&[
+        (
+            BinaryExprOperator::Mul,
+            find_top_level_mul_operator(raw, 0, end),
+            1,
+        ),
+        (
+            BinaryExprOperator::Div,
+            find_top_level_div_operator(raw, 0, end),
+            1,
+        ),
+        (
+            BinaryExprOperator::Rem,
+            find_top_level_rem_operator(raw, 0, end),
+            1,
+        ),
+    ]) {
+        return Some(candidate);
+    }
+    find_first_top_level_pow_operator(raw, 0, end).map(|at| (BinaryExprOperator::Pow, at, 2))
+}
+
+fn find_first_top_level_pow_operator(src: &str, start: usize, end: usize) -> Option<usize> {
+    let mut idx = start;
+    let mut quote = None;
+    while idx < end {
+        let ch = src[idx..end].chars().next()?;
+        if let Some(q) = quote {
+            if ch == '\\' {
+                idx += ch.len_utf8();
+                if idx < end {
+                    idx += src[idx..end].chars().next()?.len_utf8();
+                }
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            idx += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' || ch == '\'' || ch == '`' {
+            quote = Some(ch);
+            idx += ch.len_utf8();
+            continue;
+        }
+        if ch == '(' || ch == '[' || ch == '{' {
+            let close = match ch {
+                '(' => ')',
+                '[' => ']',
+                '{' => '}',
+                _ => unreachable!(),
+            };
+            idx = find_matching(src, idx, ch, close)? + 1;
+            continue;
+        }
+        if src[idx..end].starts_with("**")
+            && !src[..idx].trim().is_empty()
+            && !src[idx + 2..end].trim().is_empty()
+        {
+            return Some(idx);
+        }
+        idx += ch.len_utf8();
+    }
+    None
 }
 
 fn split_new_expression(raw: &str) -> Option<(String, usize, usize)> {
@@ -4001,6 +4382,7 @@ fn parse_string_literal(raw: &str) -> Option<String> {
     if bytes.len() >= 2
         && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
             || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+        && string_literal_end(raw, 0) == Some(raw.len())
     {
         return cook_string_literal_text(&raw[1..raw.len() - 1]);
     }
@@ -5738,7 +6120,11 @@ fn find_top_level_binary_operator_without_angle_groups(
         }
         if ch == operator {
             let right_start = idx + ch.len_utf8();
-            if src[right_start..end].starts_with('=') || src[right_start..end].starts_with('<') {
+            let left_is_same_operator = idx > start && src[..idx].ends_with(operator);
+            if src[right_start..end].starts_with('=')
+                || src[right_start..end].starts_with('<')
+                || left_is_same_operator
+            {
                 idx += ch.len_utf8();
                 continue;
             }
@@ -5992,7 +6378,7 @@ compartment Bad boundary(secure) {
         let unit = parse_source_unit(src);
         assert!(unit.diagnostics.iter().any(|diag| {
             diag.code == DiagnosticCode::SkipReturnValidationOnImport
-                && src[diag.span.start..diag.span.end].contains("skip return validation")
+                && src[diag.span.start()..diag.span.end()].contains("skip return validation")
         }));
     }
 
@@ -6060,7 +6446,7 @@ compartment Core boundary(secure) {
         assert!(policy.has_process_clause);
         assert!(policy.has_call_clause);
         assert_eq!(policy.process_mode, Some(BoundaryPolicyProcessMode::Strict));
-        assert!(src[policy.body_span.start..policy.body_span.end].contains("at process"));
+        assert!(src[policy.body_span.start()..policy.body_span.end()].contains("at process"));
     }
 
     #[test]
@@ -6336,7 +6722,7 @@ compartment Core boundary(secure) {
         };
         assert_eq!(first.name, "UserShape");
         assert_eq!(second.name, "Picked");
-        assert!(first.span.end < second.span.start);
+        assert!(first.span.end() < second.span.start());
         assert!(matches!(
             second.aliased_type.kind,
             TypeExprKind::TypeRef { ref name, ref type_args }
@@ -6456,9 +6842,9 @@ compartment Core boundary(secure) {
 
         assert_eq!(id.name, "id");
         assert_eq!(process.name, "process");
-        assert!(id.span.start < id.span.end);
-        assert!(id.span.end < process.span.start);
-        assert!(process.span.end <= compartment.body_span.end);
+        assert!(id.span.start() < id.span.end());
+        assert!(id.span.end() < process.span.start());
+        assert!(process.span.end() <= compartment.body_span.end());
         assert_eq!(id.body.statements.len(), 2);
         assert!(matches!(id.body.statements[0], BodyStmt::If(_)));
     }
@@ -6839,6 +7225,34 @@ compartment Core boundary(secure) {
     }
 
     #[test]
+    fn does_not_consume_quoted_end_additive_expression_as_one_literal() {
+        let src = r#"boundary default = secure
+
+compartment Core boundary(secure) {
+  export function main(title: string): string boundary(secure) {
+    return "<h1>" + title.toUpperCase() + "</h1>"
+  }
+}
+"#;
+        let unit = parse_source_unit(src);
+        let compartment = match &unit.items[1] {
+            SourceItem::Compartment(compartment) => compartment,
+            _ => panic!("expected compartment"),
+        };
+        let function = match &compartment.body_items[0] {
+            CompartmentItem::ExportFunction(function) => function,
+            _ => panic!("expected function"),
+        };
+        let BodyStmt::Return(ret) = &function.body.statements[0] else {
+            panic!("expected return");
+        };
+        assert!(matches!(
+            ret.argument.as_ref().map(|expr| &expr.kind),
+            Some(ExprEnvelopeKind::BinaryAdd { .. })
+        ));
+    }
+
+    #[test]
     fn cooks_newline_escape_in_template_literal_segment() {
         let src = r#"boundary default = secure
 
@@ -7092,6 +7506,83 @@ compartment Core boundary(secure) {
     }
 
     #[test]
+    fn binary_expression_precedence_matches_javascript() {
+        fn returned_expression(source: &str) -> ExprEnvelope {
+            let unit = parse_source_unit(source);
+            let SourceItem::Compartment(compartment) = &unit.items[1] else {
+                panic!("expected compartment");
+            };
+            let CompartmentItem::ExportFunction(function) = &compartment.body_items[0] else {
+                panic!("expected exported function");
+            };
+            let BodyStmt::Return(ret) = &function.body.statements[0] else {
+                panic!("expected return");
+            };
+            ret.argument.clone().expect("return expression")
+        }
+
+        let remainder = returned_expression(
+            r#"boundary default = secure
+
+compartment Core boundary(secure) {
+  export function f(): number boundary(secure) { return 16 / 2 % 7 }
+}
+"#,
+        );
+        assert!(matches!(
+            remainder.kind,
+            ExprEnvelopeKind::BinaryRem { ref left, .. }
+                if matches!(left.kind, ExprEnvelopeKind::BinaryDiv { .. })
+        ));
+
+        let power = returned_expression(
+            r#"boundary default = secure
+
+compartment Core boundary(secure) {
+  export function f(): number boundary(secure) { return 2 ** 3 ** 2 }
+}
+"#,
+        );
+        assert!(matches!(
+            power.kind,
+            ExprEnvelopeKind::BinaryPow { ref right, .. }
+                if matches!(right.kind, ExprEnvelopeKind::BinaryPow { .. })
+        ));
+
+        let bitwise = returned_expression(
+            r#"boundary default = secure
+
+compartment Core boundary(secure) {
+  export function f(): number boundary(secure) { return 1 | 2 ^ 3 & 4 }
+}
+"#,
+        );
+        assert!(matches!(
+            bitwise.kind,
+            ExprEnvelopeKind::BinaryBitwiseOr { ref right, .. }
+                if matches!(right.kind, ExprEnvelopeKind::BinaryBitwiseXor { ref right, .. }
+                    if matches!(right.kind, ExprEnvelopeKind::BinaryBitwiseAnd { .. }))
+        ));
+
+        let logical = returned_expression(
+            r#"boundary default = secure
+
+compartment Core boundary(secure) {
+  export function f(): boolean boundary(secure) { return 1 + 2 << 1 === 6 && true || false }
+}
+"#,
+        );
+        assert!(matches!(
+            logical.kind,
+            ExprEnvelopeKind::LogicalOr { ref left, .. }
+                if matches!(left.kind, ExprEnvelopeKind::LogicalAnd { ref left, .. }
+                    if matches!(left.kind, ExprEnvelopeKind::BinaryStrictEqual { ref left, .. }
+                        if matches!(left.kind, ExprEnvelopeKind::BinaryShiftLeft { ref left, .. }
+                            if matches!(left.kind, ExprEnvelopeKind::BinaryAdd { .. }))))
+        ));
+    }
+
+    #[test]
     fn parses_nullish_coalescing_expression() {
         let src = r#"boundary default = secure
 
@@ -7280,6 +7771,31 @@ compartment Core boundary(secure) {
                 ..
             })] if value == "z"
         )));
+    }
+
+    #[test]
+    fn parses_fully_inline_switch_with_semicolon_arms() {
+        let src = r#"boundary default = secure
+
+compartment Core boundary(secure) {
+  function classify(n: number): string { switch (n) { case 1: return "one"; case 2: return "two"; default: return "other" } }
+  export function main(n: number): string boundary(secure) { return classify(n) }
+}
+"#;
+        let unit = parse_source_unit(src);
+        let compartment = match &unit.items[1] {
+            SourceItem::Compartment(compartment) => compartment,
+            _ => panic!("expected compartment"),
+        };
+        let function = match &compartment.body_items[0] {
+            CompartmentItem::ExportFunction(function) => function,
+            _ => panic!("expected private function"),
+        };
+        let BodyStmt::Switch(switch_stmt) = &function.body.statements[0] else {
+            panic!("expected switch");
+        };
+        assert_eq!(switch_stmt.cases.len(), 2);
+        assert!(switch_stmt.default.is_some());
     }
 
     #[test]

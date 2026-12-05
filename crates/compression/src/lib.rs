@@ -47,6 +47,8 @@ impl std::error::Error for DecodeError {}
 
 pub const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 
+pub type OwnedGeneratedBrotliStreamDecoder = rusty_js_brotli::OwnedGeneratedBrotliStreamDecoder;
+
 struct BitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,
@@ -364,7 +366,7 @@ pub fn inflate_with_limit_consumed(
     Ok((out, br.byte_pos))
 }
 
-pub fn crc32(data: &[u8]) -> u32 {
+pub fn crc32_with_seed(data: &[u8], seed: u32) -> u32 {
     let mut table = [0u32; 256];
     for n in 0..256u32 {
         let mut c = n;
@@ -377,11 +379,15 @@ pub fn crc32(data: &[u8]) -> u32 {
         }
         table[n as usize] = c;
     }
-    let mut c = 0xFFFFFFFFu32;
+    let mut c = seed ^ 0xFFFFFFFF;
     for &b in data {
         c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
     c ^ 0xFFFFFFFF
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    crc32_with_seed(data, 0)
 }
 
 pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
@@ -405,15 +411,21 @@ pub fn gunzip_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>, Deco
     Ok(result)
 }
 
-fn gunzip_member(data: &[u8], max_output: usize) -> Result<(Vec<u8>, usize), DecodeError> {
-    if data.len() < 18 {
+fn gzip_header_len(data: &[u8]) -> Result<usize, DecodeError> {
+    if data.len() < 2 {
         return Err(DecodeError::UnexpectedEnd);
     }
     if data[0] != 0x1f || data[1] != 0x8b {
         return Err(DecodeError::InvalidGzipMagic);
     }
+    if data.len() < 3 {
+        return Err(DecodeError::UnexpectedEnd);
+    }
     if data[2] != 8 {
         return Err(DecodeError::UnsupportedGzipMethod);
+    }
+    if data.len() < 18 {
+        return Err(DecodeError::UnexpectedEnd);
     }
     let flg = data[3];
     if flg & 0xE0 != 0 {
@@ -459,6 +471,12 @@ fn gunzip_member(data: &[u8], max_output: usize) -> Result<(Vec<u8>, usize), Dec
         }
         p += 2;
     }
+    Ok(p)
+}
+
+fn gunzip_member(data: &[u8], max_output: usize) -> Result<(Vec<u8>, usize), DecodeError> {
+
+    let p = gzip_header_len(data)?;
 
     if data.len() < p {
         return Err(DecodeError::UnexpectedEnd);
@@ -785,6 +803,25 @@ fn deflate_fixed_small_lazy(data: &[u8]) -> Vec<u8> {
             i += 1;
             deferred_match = false;
         }
+    }
+    let (c, n) = fixed_litlen(256);
+    bw.write_huff(c, n);
+    bw.finish()
+}
+
+fn deflate_fixed_run(byte: u8, len: usize) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.write_bits(1, 1);
+    bw.write_bits(1, 2);
+    let prefix = len.min(3);
+    for _ in 0..prefix {
+        write_fixed_literal(&mut bw, byte);
+    }
+    let mut remaining = len - prefix;
+    while remaining > 0 {
+        let chunk = remaining.min(ENC_MAX_MATCH);
+        write_fixed_match(&mut bw, chunk, 1);
+        remaining -= chunk;
     }
     let (c, n) = fixed_litlen(256);
     bw.write_huff(c, n);
@@ -1156,7 +1193,9 @@ pub fn gzip_deflate_node_default(data: &[u8]) -> Vec<u8> {
     let all_same_byte = data
         .first()
         .is_some_and(|first| data.iter().all(|b| b == first));
-    let deflated = if data.len() <= 16 && !all_same_byte {
+    let deflated = if all_same_byte && data.len() >= 3 {
+        deflate_fixed_run(data[0], data.len())
+    } else if data.len() <= 16 && !all_same_byte {
         deflate_fixed_small_lazy(data)
     } else {
         deflate_best(data)
@@ -1200,6 +1239,46 @@ pub fn brotli_decode(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
 
 pub fn brotli_decode_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>, DecodeError> {
     rusty_js_brotli::decode_with_limit(data, max_output).map_err(map_brotli_error)
+}
+
+pub fn brotli_decode_with_dictionary(
+    data: &[u8],
+    dictionary: &[u8],
+) -> Result<Vec<u8>, DecodeError> {
+    brotli_decode_with_dictionary_and_limit(data, dictionary, MAX_OUTPUT)
+}
+
+pub fn brotli_decode_with_dictionary_and_limit(
+    data: &[u8],
+    dictionary: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    rusty_js_brotli::decode_with_dictionary_and_limit(data, dictionary, max_output)
+        .map_err(map_brotli_error)
+}
+
+pub fn brotli_generated_stream_decoder<'a>(
+    data: &'a [u8],
+    dictionary: &'a [u8],
+) -> Result<rusty_js_brotli::GeneratedBrotliStreamDecoder<'a>, DecodeError> {
+    rusty_js_brotli::GeneratedBrotliStreamDecoder::new(data, dictionary).map_err(map_brotli_error)
+}
+
+pub fn brotli_owned_generated_stream_decoder(
+    data: Vec<u8>,
+    dictionary: Vec<u8>,
+) -> Result<rusty_js_brotli::OwnedGeneratedBrotliStreamDecoder, DecodeError> {
+    rusty_js_brotli::OwnedGeneratedBrotliStreamDecoder::new(data, dictionary)
+        .map_err(map_brotli_error)
+}
+
+pub fn brotli_decode_member_with_dictionary(
+    data: &[u8],
+    dictionary: &[u8],
+) -> Result<(Vec<u8>, usize), DecodeError> {
+    rusty_js_brotli::decode_member_with_dictionary_and_limit(data, dictionary, MAX_OUTPUT)
+        .map(|member| (member.output, member.consumed))
+        .map_err(map_brotli_error)
 }
 
 pub fn brotli_encode(data: &[u8], quality: u32, lgwin: u32) -> Result<Vec<u8>, DecodeError> {
@@ -1250,6 +1329,22 @@ pub fn brotli_encode_params(data: &[u8], p: &BrotliParams) -> Result<Vec<u8>, De
     rusty_js_brotli::encode(data, &params).map_err(|e| DecodeError::Brotli(format!("{e}")))
 }
 
+pub fn brotli_encode_with_dictionary(
+    data: &[u8],
+    dictionary: &[u8],
+    p: &BrotliParams,
+) -> Result<Vec<u8>, DecodeError> {
+    let params = rusty_js_brotli::BrotliParams {
+        quality: p.quality.min(11),
+        lgwin: p.lgwin.clamp(10, if p.large_window { 30 } else { 24 }),
+        mode: p.mode,
+        size_hint: p.size_hint,
+        large_window: p.large_window,
+    };
+    rusty_js_brotli::encode_with_dictionary(data, dictionary, &params)
+        .map_err(|e| DecodeError::Brotli(format!("{e}")))
+}
+
 #[cfg(test)]
 mod brotli_tests {
     use super::*;
@@ -1285,6 +1380,20 @@ mod brotli_tests {
         let encoded = brotli_compress(original).expect("brotli compress");
         let decoded = brotli_decode(&encoded).expect("brotli decode");
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn brotli_dictionary_roundtrip_requires_matching_history() {
+        let dictionary = b"shared prefix: a compact history for brotli dictionary copies";
+        let input = b"shared prefix: a compact history for brotli dictionary copies; then payload";
+        let encoded = brotli_encode_with_dictionary(input, dictionary, &BrotliParams::default())
+            .expect("dictionary encode");
+        assert_eq!(
+            brotli_decode_with_dictionary(&encoded, dictionary).expect("dictionary decode"),
+            input
+        );
+        assert!(brotli_decode(&encoded).is_err());
+        assert!(brotli_decode_with_dictionary(&encoded, b"wrong history").is_err());
     }
 
     #[test]
@@ -1404,5 +1513,442 @@ mod brotli_tests {
             matches!(&err, DecodeError::Brotli(message) if message.contains("maximum size")),
             "unexpected brotli cap error: {err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod crc32_tests {
+    use super::*;
+
+    #[test]
+    fn crc32_seed_continues_the_finalized_public_checksum() {
+        assert_eq!(crc32(b"abacus"), 0xc3d7_115b);
+        assert_eq!(crc32_with_seed(b"abacus", 0x7a30_360d), 0xf865_5a84);
+        assert_eq!(crc32_with_seed(b"acus", crc32(b"ab")), crc32(b"abacus"));
+    }
+}
+
+const WINDOW: usize = 32 * 1024;
+
+enum BlockState {
+    Header,
+    Stored(usize),
+    Huffman(HuffmanTable, HuffmanTable),
+    Done,
+}
+
+pub struct InflateStream {
+    data: Vec<u8>,
+    byte_pos: usize,
+    bit_pos: u32,
+    state: BlockState,
+    last_block: bool,
+    copy_len: usize,
+    copy_dist: usize,
+    window: Vec<u8>,
+}
+
+impl InflateStream {
+
+    pub fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            byte_pos: 0,
+            bit_pos: 0,
+            state: BlockState::Header,
+            last_block: false,
+            copy_len: 0,
+            copy_dist: 0,
+            window: Vec::new(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, BlockState::Done)
+    }
+
+    pub fn consumed(&self) -> usize {
+        self.byte_pos
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    fn emit(&mut self, out: &mut Vec<u8>, byte: u8) {
+        out.push(byte);
+        self.window.push(byte);
+    }
+
+    pub fn next_chunk(&mut self, max: usize) -> Result<Vec<u8>, DecodeError> {
+        let max = max.max(1);
+        let mut out = Vec::with_capacity(max.min(64 * 1024));
+        let data = std::mem::take(&mut self.data);
+        let result = self.fill(&data, &mut out, max);
+        self.data = data;
+        result?;
+        if self.window.len() > 2 * WINDOW {
+            let drop = self.window.len() - WINDOW;
+            self.window.drain(..drop);
+        }
+        Ok(out)
+    }
+
+    fn fill(&mut self, data: &[u8], out: &mut Vec<u8>, max: usize) -> Result<(), DecodeError> {
+        let mut br = BitReader {
+            data,
+            byte_pos: self.byte_pos,
+            bit_pos: self.bit_pos,
+        };
+        let result = self.fill_with(&mut br, out, max);
+        self.byte_pos = br.byte_pos;
+        self.bit_pos = br.bit_pos;
+        result
+    }
+
+    fn fill_with(
+        &mut self,
+        br: &mut BitReader,
+        out: &mut Vec<u8>,
+        max: usize,
+    ) -> Result<(), DecodeError> {
+        while out.len() < max {
+
+            while self.copy_len > 0 && out.len() < max {
+                let b = self.window[self.window.len() - self.copy_dist];
+                self.emit(out, b);
+                self.copy_len -= 1;
+            }
+            if out.len() >= max {
+                break;
+            }
+            match std::mem::replace(&mut self.state, BlockState::Done) {
+                BlockState::Done => {
+                    self.state = BlockState::Done;
+                    break;
+                }
+                BlockState::Header => {
+                    if self.last_block {
+                        br.align_to_byte();
+                        self.state = BlockState::Done;
+                        break;
+                    }
+                    self.last_block = br.read_bits(1)? != 0;
+                    match br.read_bits(2)? {
+                        0 => {
+                            br.align_to_byte();
+                            let len = br.read_aligned_u16_le()?;
+                            let nlen = br.read_aligned_u16_le()?;
+                            if len ^ nlen != 0xFFFF {
+                                return Err(DecodeError::InvalidStoredLen);
+                            }
+                            self.state = BlockState::Stored(len as usize);
+                        }
+                        1 => {
+                            self.state = BlockState::Huffman(
+                                HuffmanTable::from_lengths(&fixed_literal_lengths())?,
+                                HuffmanTable::from_lengths(&fixed_distance_lengths())?,
+                            );
+                        }
+                        2 => {
+                            let (lit, dist) = read_dynamic_tables(br)?;
+                            self.state = BlockState::Huffman(lit, dist);
+                        }
+                        _ => return Err(DecodeError::InvalidBlockType),
+                    }
+                }
+                BlockState::Stored(remaining) => {
+                    let take = remaining.min(max - out.len());
+                    let bytes = br.read_aligned_bytes(take)?;
+                    out.extend_from_slice(bytes);
+                    self.window.extend_from_slice(bytes);
+                    self.state = if remaining == take {
+                        BlockState::Header
+                    } else {
+                        BlockState::Stored(remaining - take)
+                    };
+                }
+                BlockState::Huffman(lit, dist) => {
+                    let mut end = false;
+                    while out.len() < max && self.copy_len == 0 {
+                        let sym = lit.decode(br)?;
+                        if sym < 256 {
+                            self.emit(out, sym as u8);
+                        } else if sym == 256 {
+                            end = true;
+                            break;
+                        } else {
+                            let code = (sym - 257) as usize;
+                            if code >= 29 {
+                                return Err(DecodeError::InvalidLengthCode);
+                            }
+                            let length = LENGTH_BASE[code] as usize
+                                + br.read_bits(LENGTH_EXTRA[code] as u32)? as usize;
+                            let dist_sym = dist.decode(br)? as usize;
+                            if dist_sym >= 30 {
+                                return Err(DecodeError::InvalidDistanceCode);
+                            }
+                            let distance = DISTANCE_BASE[dist_sym] as usize
+                                + br.read_bits(DISTANCE_EXTRA[dist_sym] as u32)? as usize;
+                            if distance > self.window.len() {
+                                return Err(DecodeError::DistanceTooFar);
+                            }
+                            self.copy_len = length;
+                            self.copy_dist = distance;
+                        }
+                    }
+                    self.state = if end {
+                        BlockState::Header
+                    } else {
+                        BlockState::Huffman(lit, dist)
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InflateFormat {
+    Raw,
+    Zlib,
+    Gzip,
+}
+
+pub struct InflateChunker {
+    format: InflateFormat,
+    base: usize,
+    inner: Option<InflateStream>,
+    data: Vec<u8>,
+    check: u32,
+    adler_b: u32,
+    size: u32,
+    done: bool,
+}
+
+impl InflateChunker {
+    pub fn new(format: InflateFormat, data: Vec<u8>) -> Result<Self, DecodeError> {
+        let mut chunker = Self {
+            format,
+            base: 0,
+            inner: None,
+            data,
+            check: 0,
+            adler_b: 0,
+            size: 0,
+            done: false,
+        };
+        chunker.start_member()?;
+        Ok(chunker)
+    }
+
+    fn start_member(&mut self) -> Result<(), DecodeError> {
+        let rest = &self.data[self.base..];
+        let header = match self.format {
+            InflateFormat::Raw => 0,
+            InflateFormat::Gzip => gzip_header_len(rest)?,
+            InflateFormat::Zlib => {
+                if rest.len() < 2 {
+                    return Err(DecodeError::UnexpectedEnd);
+                }
+                let (cmf, flg) = (rest[0], rest[1]);
+                if (cmf & 0x0F) != 8 {
+                    return Err(DecodeError::UnsupportedGzipMethod);
+                }
+                if ((cmf as u16) << 8 | flg as u16) % 31 != 0 {
+                    return Err(DecodeError::InvalidHuffmanCode);
+                }
+                if flg & 0x20 != 0 {
+                    return Err(DecodeError::GzipReservedFlags);
+                }
+                2
+            }
+        };
+        self.base += header;
+        self.check = if self.format == InflateFormat::Zlib {
+            1
+        } else {
+            0
+        };
+        self.adler_b = 0;
+        self.size = 0;
+        self.inner = Some(InflateStream::new(self.data[self.base..].to_vec()));
+        Ok(())
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn next_chunk(&mut self, max: usize) -> Result<Vec<u8>, DecodeError> {
+        loop {
+            if self.done {
+                return Ok(Vec::new());
+            }
+            let inner = self.inner.as_mut().expect("member in progress");
+            let out = inner.next_chunk(max)?;
+            match self.format {
+                InflateFormat::Gzip => {
+                    self.check = crc32_with_seed(&out, self.check);
+                    self.size = self.size.wrapping_add(out.len() as u32);
+                }
+                InflateFormat::Zlib => {
+                    let (mut a, mut b) = (self.check, self.adler_b);
+                    for &x in &out {
+                        a = (a + x as u32) % 65521;
+                        b = (b + a) % 65521;
+                    }
+                    self.check = a;
+                    self.adler_b = b;
+                }
+                InflateFormat::Raw => {}
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+
+            let consumed = inner.consumed();
+            let trailer_start = self.base + consumed;
+            match self.format {
+                InflateFormat::Raw => {
+                    self.done = true;
+                }
+                InflateFormat::Zlib => {
+                    let t = self
+                        .data
+                        .get(trailer_start..trailer_start + 4)
+                        .ok_or(DecodeError::UnexpectedEnd)?;
+                    let expected = u32::from_be_bytes([t[0], t[1], t[2], t[3]]);
+                    if (self.adler_b << 16) | self.check != expected {
+                        return Err(DecodeError::GzipCrcMismatch);
+                    }
+                    self.done = true;
+                }
+                InflateFormat::Gzip => {
+                    let t = self
+                        .data
+                        .get(trailer_start..trailer_start + 8)
+                        .ok_or(DecodeError::UnexpectedEnd)?;
+                    let crc = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                    let isize = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
+                    if crc != self.check {
+                        return Err(DecodeError::GzipCrcMismatch);
+                    }
+                    if isize != self.size {
+                        return Err(DecodeError::GzipSizeMismatch);
+                    }
+                    self.base = trailer_start + 8;
+                    let rest = &self.data[self.base..];
+                    if rest.len() >= 2 && rest[0] == 0x1f && rest[1] == 0x8b {
+                        self.start_member()?;
+                    } else {
+                        self.done = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod inflate_stream_tests {
+    use super::*;
+
+    fn drain(mut c: InflateChunker, max: usize) -> (Vec<u8>, usize) {
+        let mut all = Vec::new();
+        let mut biggest = 0;
+        loop {
+            let chunk = c.next_chunk(max).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            biggest = biggest.max(chunk.len());
+            all.extend_from_slice(&chunk);
+        }
+        (all, biggest)
+    }
+
+    #[test]
+    fn chunked_matches_one_shot_across_formats() {
+        let mut input = Vec::new();
+        for i in 0..200_000u32 {
+            input.push((i % 251) as u8 ^ (i >> 7) as u8);
+        }
+        input.extend(std::iter::repeat(b'a').take(300_000));
+        for (encoded, format) in [
+            (deflate_dynamic(&input), InflateFormat::Raw),
+            (deflate_fixed(&input), InflateFormat::Raw),
+            (deflate_stored(&input), InflateFormat::Raw),
+            (gzip_deflate_node_default(&input), InflateFormat::Gzip),
+        ] {
+            for max in [1, 7, 1024, 16 * 1024] {
+                let (out, biggest) =
+                    drain(InflateChunker::new(format, encoded.clone()).unwrap(), max);
+                assert_eq!(out, input);
+                assert!(biggest <= max);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_member_gzip_and_crc_check() {
+        let a = gzip_deflate_node_default(b"hello ");
+        let b = gzip_deflate_node_default(b"world");
+        let mut both = a.clone();
+        both.extend_from_slice(&b);
+        assert_eq!(
+            drain(InflateChunker::new(InflateFormat::Gzip, both).unwrap(), 3).0,
+            b"hello world"
+        );
+        let mut bad = a;
+        let n = bad.len();
+        bad[n - 6] ^= 1;
+        let mut c = InflateChunker::new(InflateFormat::Gzip, bad).unwrap();
+        let mut err = None;
+        for _ in 0..10 {
+            match c.next_chunk(64) {
+                Ok(chunk) if chunk.is_empty() => break,
+                Ok(_) => {}
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(err.is_some());
+    }
+}
+
+pub fn compressed_stream_len(format: &str, data: &[u8]) -> Result<usize, DecodeError> {
+    let drain = |offset: usize| -> Result<usize, DecodeError> {
+        let mut inner = InflateStream::new(
+            data.get(offset..)
+                .ok_or(DecodeError::UnexpectedEnd)?
+                .to_vec(),
+        );
+        while !inner.next_chunk(64 * 1024)?.is_empty() {}
+        Ok(offset + inner.consumed())
+    };
+    match format {
+        "deflate-raw" => drain(0),
+        "deflate" | "zlib" => Ok(drain(2)? + 4).and_then(|n| {
+            if n <= data.len() {
+                Ok(n)
+            } else {
+                Err(DecodeError::UnexpectedEnd)
+            }
+        }),
+        "gzip" => {
+            let header = gzip_header_len(data)?;
+            let n = drain(header)? + 8;
+            if n <= data.len() {
+                Ok(n)
+            } else {
+                Err(DecodeError::UnexpectedEnd)
+            }
+        }
+        "brotli" => brotli_decode_member_with_dictionary(data, &[]).map(|(_, consumed)| consumed),
+        _ => Ok(data.len()),
     }
 }

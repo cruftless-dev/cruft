@@ -1,17 +1,150 @@
 
 use indexmap::IndexMap;
 use std::cell::OnceCell;
-use std::cell::{Cell, RefCell};
+use std::cell::{BorrowError, BorrowMutError, Cell, Ref, RefCell, RefMut};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-pub type UpvalueCell = Rc<RefCell<Value>>;
+const REGEXP_ASCII_STACK_UNITS: usize = 128;
+static REGEXP_ASCII_STACK_ADAPTER_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_ASCII_HEAP_ADAPTER_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn regexp_ascii_adapter_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_REGEXP_ASCII_ADAPTER_COUNTERS")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn with_regexp_ascii_units<R>(input: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    debug_assert!(input.is_ascii());
+    let bytes = input.as_bytes();
+    let count = regexp_ascii_adapter_counters_enabled();
+    if bytes.len() <= REGEXP_ASCII_STACK_UNITS {
+        if count {
+            REGEXP_ASCII_STACK_ADAPTER_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut units = [0u16; REGEXP_ASCII_STACK_UNITS];
+        for (unit, byte) in units.iter_mut().zip(bytes) {
+            *unit = *byte as u16;
+        }
+        f(&units[..bytes.len()])
+    } else {
+        if count {
+            REGEXP_ASCII_HEAP_ADAPTER_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let units: Vec<u16> = bytes.iter().map(|byte| *byte as u16).collect();
+        f(&units)
+    }
+}
+
+pub fn regexp_ascii_adapter_counter_snapshot() -> (u64, u64) {
+    (
+        REGEXP_ASCII_STACK_ADAPTER_CALLS.load(Ordering::Relaxed),
+        REGEXP_ASCII_HEAP_ADAPTER_CALLS.load(Ordering::Relaxed),
+    )
+}
+
+fn internal_descriptor_phase_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_INTERNAL_DESCRIPTOR_PHASE_COUNTERS")
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+fn record_internal_descriptor_phase(elapsed_ns: u64) {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    TOTAL_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+    if calls <= 8 || calls.is_power_of_two() {
+        eprintln!(
+            "[internal-descriptor-phase] calls={calls} avg_ns={}",
+            TOTAL_NS.load(Ordering::Relaxed) / calls
+        );
+    }
+}
+
+#[derive(Debug)]
+pub struct CapturedCell {
+    value: RefCell<Value>,
+    revision: Cell<u64>,
+}
+
+impl CapturedCell {
+    pub(crate) fn new(value: Value) -> Self {
+        Self {
+            value: RefCell::new(value),
+            revision: Cell::new(0),
+        }
+    }
+
+    pub fn borrow(&self) -> Ref<'_, Value> {
+        self.value.borrow()
+    }
+
+    pub fn try_borrow(&self) -> Result<Ref<'_, Value>, BorrowError> {
+        self.value.try_borrow()
+    }
+
+    pub fn borrow_mut(&self) -> CapturedCellMut<'_> {
+        CapturedCellMut {
+            cell: self,
+            value: self.value.borrow_mut(),
+        }
+    }
+
+    pub fn try_borrow_mut(&self) -> Result<CapturedCellMut<'_>, BorrowMutError> {
+        self.value
+            .try_borrow_mut()
+            .map(|value| CapturedCellMut { cell: self, value })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.get()
+    }
+}
+
+#[derive(Debug)]
+pub struct CapturedCellMut<'a> {
+    cell: &'a CapturedCell,
+    value: RefMut<'a, Value>,
+}
+
+impl Deref for CapturedCellMut<'_> {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl DerefMut for CapturedCellMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl Drop for CapturedCellMut<'_> {
+    fn drop(&mut self) {
+        self.cell
+            .revision
+            .set(self.cell.revision.get().wrapping_add(1));
+    }
+}
+
+pub type UpvalueCell = Rc<CapturedCell>;
 
 pub fn new_upvalue_cell(v: Value) -> UpvalueCell {
-    Rc::new(RefCell::new(v))
+    Rc::new(CapturedCell::new(v))
 }
 
 fn trace_value_object(value: &Value, ids: &mut Vec<rusty_js_gc::ObjectId>) {
@@ -126,8 +259,11 @@ fn trace_internal_kind_refs(kind: &InternalKind, ids: &mut Vec<rusty_js_gc::Obje
         InternalKind::Ordinary
         | InternalKind::IsHtmlDda
         | InternalKind::Array
+        | InternalKind::ArrayIterator
         | InternalKind::Error
         | InternalKind::ModuleNamespace
+        | InternalKind::CompartmentProgram
+        | InternalKind::Composite
         | InternalKind::RegExp(_) => {}
         InternalKind::NumberWrapper(value)
         | InternalKind::StringWrapper(value)
@@ -147,6 +283,10 @@ fn trace_internal_kind_refs(kind: &InternalKind, ids: &mut Vec<rusty_js_gc::Obje
             }
             for cell in &c.upvalues {
                 trace_value_object(&cell.borrow(), ids);
+            }
+
+            for binding in &c.captured_bindings {
+                trace_captured_binding(binding, ids);
             }
             if let Some(value) = &c.bound_this {
                 trace_value_object(value, ids);
@@ -432,6 +572,177 @@ impl rusty_js_gc::Trace for Object {
             complete: true,
         }
     }
+
+    fn trace_slice_profiled(
+        &self,
+        start: usize,
+        budget: usize,
+        ids: &mut Vec<rusty_js_gc::ObjectId>,
+        profile: &mut rusty_js_gc::TraceSliceCategoryProfile,
+    ) -> rusty_js_gc::TraceSlice {
+        if budget == 0 {
+            return rusty_js_gc::TraceSlice {
+                next_index: start,
+                complete: false,
+            };
+        }
+        let mut emitted = 0usize;
+        let mut index = 0usize;
+
+        macro_rules! offer {
+            ($slots:ident, $edges:ident, $edge:expr) => {{
+                if index >= start {
+                    profile.$slots += 1;
+                    if let Some(id) = $edge {
+                        ids.push(id);
+                        profile.$edges += 1;
+                        emitted += 1;
+                        if emitted >= budget {
+                            return rusty_js_gc::TraceSlice {
+                                next_index: index + 1,
+                                complete: false,
+                            };
+                        }
+                    }
+                }
+                index += 1;
+            }};
+        }
+
+        offer!(header_slots, header_edges, self.proto);
+        offer!(header_slots, header_edges, self.viewed_buffer);
+        offer!(header_slots, header_edges, self.private_home);
+
+        if start < index + self.private_outer_homes.len() {
+            let begin = start.saturating_sub(index);
+            index += begin;
+            for offset in begin..self.private_outer_homes.len() {
+                offer!(
+                    header_slots,
+                    header_edges,
+                    Some(self.private_outer_homes[offset])
+                );
+            }
+        } else {
+            index += self.private_outer_homes.len();
+        }
+
+        if start < index + self.private_pending_homes.len() {
+            let begin = start.saturating_sub(index);
+            index += begin;
+            for offset in begin..self.private_pending_homes.len() {
+                offer!(
+                    header_slots,
+                    header_edges,
+                    Some(self.private_pending_homes[offset])
+                );
+            }
+        } else {
+            index += self.private_pending_homes.len();
+        }
+
+        if start < index + self.shape_values.len() {
+            let begin = start.saturating_sub(index);
+            index += begin;
+            for offset in begin..self.shape_values.len() {
+                let edge = match self.shape_values.get(offset) {
+                    Some(Value::Object(id)) => Some(*id),
+                    _ => None,
+                };
+                offer!(shape_slots, shape_edges, edge);
+            }
+        } else {
+            index += self.shape_values.len();
+        }
+
+        if start < index + self.dense_elements.len() {
+            let begin = start.saturating_sub(index);
+            index += begin;
+            for offset in begin..self.dense_elements.len() {
+                let edge = match self.dense_elements.get(offset) {
+                    Some(Value::Object(id)) => Some(*id),
+                    _ => None,
+                };
+                offer!(dense_slots, dense_edges, edge);
+            }
+        } else {
+            index += self.dense_elements.len();
+        }
+
+        if !self.has_own_str("__weak_collection_storage") {
+            let property_slots = self.properties.len() * 3;
+            if start < index + property_slots {
+                let mut slot = start.saturating_sub(index);
+                index += slot;
+                while slot < property_slots {
+                    let prop_index = slot / 3;
+                    let prop_field = slot % 3;
+                    let edge =
+                        self.properties
+                            .get_index(prop_index)
+                            .and_then(|(key, descriptor)| {
+                                if key.as_str() == "__weakref_target" {
+                                    return None;
+                                }
+                                match prop_field {
+                                    0 => match &descriptor.value {
+                                        Value::Object(id) => Some(*id),
+                                        _ => None,
+                                    },
+                                    1 => match &descriptor.getter {
+                                        Some(Value::Object(id)) => Some(*id),
+                                        _ => None,
+                                    },
+                                    2 => match &descriptor.setter {
+                                        Some(Value::Object(id)) => Some(*id),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                }
+                            });
+                    offer!(property_slots, property_edges, edge);
+                    slot += 1;
+                }
+            } else {
+                index += property_slots;
+            }
+        }
+
+        let private_len = self
+            .private_members
+            .as_deref()
+            .map_or(0, |pm| pm.fields.len());
+        if start < index + private_len {
+            let begin = start.saturating_sub(index);
+            index += begin;
+            if let Some(pm) = self.private_members.as_deref() {
+                for offset in begin..private_len {
+                    let edge = pm.fields.get_index(offset).and_then(|(_, value)| {
+                        if let Value::Object(id) = value {
+                            Some(*id)
+                        } else {
+                            None
+                        }
+                    });
+                    offer!(private_slots, private_edges, edge);
+                }
+            }
+        } else {
+            index += private_len;
+        }
+
+        if start <= index {
+            let before = ids.len();
+            trace_internal_kind_refs(&self.internal_kind, ids);
+            let edges = (ids.len() - before) as u64;
+            profile.internal_edges += edges;
+        }
+
+        rusty_js_gc::TraceSlice {
+            next_index: index + 1,
+            complete: true,
+        }
+    }
 }
 
 fn record_string_flatten(byte_len: usize) {
@@ -462,6 +773,58 @@ fn record_string_flatten(byte_len: usize) {
             "[string-flatten-counters] flattens={} flatten_bytes={}",
             n, bytes
         );
+    }
+}
+
+fn record_string_slice(byte_len: usize) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_STRING_SLICE_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }) {
+        return;
+    }
+    static SLICES: AtomicU64 = AtomicU64::new(0);
+    static SLICE_BYTES: AtomicU64 = AtomicU64::new(0);
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("CRUFT_STRING_SLICE_COUNTERS_EVERY")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(100_000)
+    });
+    let n = SLICES.fetch_add(1, Ordering::Relaxed) + 1;
+    let bytes = SLICE_BYTES.fetch_add(byte_len as u64, Ordering::Relaxed) + byte_len as u64;
+    if n <= 16 || n % every == 0 {
+        eprintln!("[string-slice-counters] slices={n} slice_bytes={bytes}");
+    }
+}
+
+fn record_string_slice_as_str(byte_len: usize) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_STRING_SLICE_AS_STR_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }) {
+        return;
+    }
+    static READS: AtomicU64 = AtomicU64::new(0);
+    static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("CRUFT_STRING_SLICE_AS_STR_COUNTERS_EVERY")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(100_000)
+    });
+    let reads = READS.fetch_add(1, Ordering::Relaxed) + 1;
+    let bytes = READ_BYTES.fetch_add(byte_len as u64, Ordering::Relaxed) + byte_len as u64;
+    if reads <= 16 || reads % every == 0 {
+        eprintln!("[string-slice-as-str] reads={reads} read_bytes={bytes} last_len={byte_len}");
     }
 }
 
@@ -610,6 +973,15 @@ impl WellformedString {
     }
 
     #[inline]
+    pub(crate) fn new_ascii_unchecked(string: String) -> Self {
+        debug_assert!(string.is_ascii());
+        Self {
+            storage: WellformedStringStorage::Inline(string),
+            is_ascii: true,
+        }
+    }
+
+    #[inline]
     pub fn as_str(&self) -> &str {
         match &self.storage {
             WellformedStringStorage::Inline(s) => s.as_str(),
@@ -640,6 +1012,32 @@ impl WellformedString {
     #[inline]
     pub fn clone_string(&self) -> String {
         self.as_str().to_owned()
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        match &mut self.storage {
+            WellformedStringStorage::Inline(s) => s.push(ch),
+            WellformedStringStorage::Mmap(s) => {
+                let mut out = s.as_str().to_owned();
+                out.push(ch);
+                self.storage = WellformedStringStorage::Inline(out);
+            }
+        }
+        self.is_ascii &= ch.is_ascii();
+    }
+
+    #[inline]
+    fn push_str(&mut self, run: &str) {
+        match &mut self.storage {
+            WellformedStringStorage::Inline(s) => s.push_str(run),
+            WellformedStringStorage::Mmap(s) => {
+                let mut out = s.as_str().to_owned();
+                out.push_str(run);
+                self.storage = WellformedStringStorage::Inline(out);
+            }
+        }
+        self.is_ascii &= run.is_ascii();
     }
 }
 
@@ -682,6 +1080,7 @@ pub enum JsString {
         left: Rc<JsString>,
         right: Rc<JsString>,
         byte_len: usize,
+        is_ascii: bool,
         flat: OnceCell<String>,
     },
 }
@@ -707,11 +1106,13 @@ impl Clone for JsString {
                 left,
                 right,
                 byte_len,
+                is_ascii,
                 ..
             } => JsString::Concat {
                 left: left.clone(),
                 right: right.clone(),
                 byte_len: *byte_len,
+                is_ascii: *is_ascii,
                 flat: OnceCell::new(),
             },
         }
@@ -725,10 +1126,19 @@ impl JsString {
         JsString::Wellformed(WellformedString::new(s))
     }
 
+    #[inline]
+    pub(crate) fn wellformed_ascii_unchecked(s: String) -> JsString {
+        note_rc_payload_bytes_for_gc(s.len());
+        JsString::Wellformed(WellformedString::new_ascii_unchecked(s))
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             JsString::Wellformed(s) => s.as_str(),
-            JsString::Slice { base, start, end } => &base.as_str()[*start..*end],
+            JsString::Slice { base, start, end } => {
+                record_string_slice_as_str(end - start);
+                &base.as_str()[*start..*end]
+            }
             JsString::Wtf16 { lossy, .. } => lossy.as_str(),
             JsString::Latin1 { string, .. } => string.as_str(),
             JsString::Concat { flat, byte_len, .. } => flat
@@ -770,6 +1180,36 @@ impl JsString {
         }
     }
 
+    #[inline]
+    pub fn ascii_bytes_if_known(&self) -> Option<&[u8]> {
+        match self {
+            JsString::Wellformed(s) if s.is_ascii() => Some(s.as_bytes()),
+            JsString::Slice { base, start, end } => base
+                .ascii_bytes_if_known()
+                .and_then(|bytes| bytes.get(*start..*end)),
+            JsString::Concat {
+                is_ascii: true,
+                flat,
+                byte_len,
+                ..
+            } => Some(
+                flat.get_or_init(|| {
+                    record_string_flatten(*byte_len);
+                    note_rc_payload_bytes_for_gc(*byte_len);
+                    let mut out = String::with_capacity(*byte_len);
+                    self.push_wellformed_flattened_to(&mut out);
+                    out
+                })
+                .as_bytes(),
+            ),
+            JsString::Latin1 { bytes, .. } if bytes.is_ascii() => Some(bytes.as_slice()),
+            JsString::Wellformed(_)
+            | JsString::Concat { .. }
+            | JsString::Latin1 { .. }
+            | JsString::Wtf16 { .. } => None,
+        }
+    }
+
     pub fn code_units(&self) -> std::borrow::Cow<'_, [u16]> {
         match self {
             JsString::Wellformed(s) => std::borrow::Cow::Owned(s.encode_utf16().collect()),
@@ -792,12 +1232,12 @@ impl JsString {
     }
 
     pub fn code_unit_at(&self, index: usize) -> Option<u16> {
+        if let Some(bytes) = self.ascii_bytes_if_known() {
+            return bytes.get(index).copied().map(u16::from);
+        }
         match self {
-            JsString::Wellformed(s) if s.is_ascii() => {
-                s.as_bytes().get(index).copied().map(u16::from)
-            }
             JsString::Wellformed(s) => s.encode_utf16().nth(index),
-            JsString::Slice { .. } | JsString::Concat { .. } => {
+            JsString::Slice { .. } => {
                 let s = self.as_str();
                 if s.is_ascii() {
                     s.as_bytes().get(index).copied().map(u16::from)
@@ -805,6 +1245,7 @@ impl JsString {
                     s.encode_utf16().nth(index)
                 }
             }
+            JsString::Concat { .. } => self.as_str().encode_utf16().nth(index),
             JsString::Latin1 { bytes, .. } => bytes.get(index).copied().map(u16::from),
             JsString::Wtf16 { units, .. } => units.get(index).copied(),
         }
@@ -821,7 +1262,7 @@ impl JsString {
         match self {
             JsString::Wellformed(s) if s.is_ascii() => s.len(),
             JsString::Wellformed(s) => s.encode_utf16().count(),
-            JsString::Slice { .. } | JsString::Concat { .. } => {
+            JsString::Slice { .. } => {
                 let s = self.as_str();
                 if s.is_ascii() {
                     s.len()
@@ -829,6 +1270,12 @@ impl JsString {
                     s.encode_utf16().count()
                 }
             }
+            JsString::Concat {
+                byte_len,
+                is_ascii: true,
+                ..
+            } => *byte_len,
+            JsString::Concat { .. } => self.as_str().encode_utf16().count(),
             JsString::Latin1 { bytes, .. } => bytes.len(),
             JsString::Wtf16 { units, .. } => units.len(),
         }
@@ -903,6 +1350,7 @@ impl JsString {
         if start == 0 && end == s.len() {
             return Some((*base).clone());
         }
+        record_string_slice(end - start);
         Some(JsString::Slice { base, start, end })
     }
 
@@ -922,6 +1370,43 @@ impl JsString {
             string.push(char::from(byte));
         }
         JsString::Latin1 { bytes, string }
+    }
+
+    #[inline]
+    pub fn push_wellformed_code_unit(&mut self, unit: u16) -> bool {
+        let Some(ch) = char::from_u32(u32::from(unit)) else {
+            return false;
+        };
+        match self {
+            JsString::Wellformed(s) => {
+                s.push_char(ch);
+                true
+            }
+            JsString::Slice { .. } | JsString::Concat { .. } | JsString::Latin1 { .. } => {
+                let mut out = self.as_str().to_string();
+                out.push(ch);
+                *self = JsString::wellformed(out);
+                true
+            }
+            JsString::Wtf16 { .. } => false,
+        }
+    }
+
+    #[inline]
+    pub fn push_wellformed_str(&mut self, run: &str) -> bool {
+        match self {
+            JsString::Wellformed(s) => {
+                s.push_str(run);
+                true
+            }
+            JsString::Slice { .. } | JsString::Concat { .. } | JsString::Latin1 { .. } => {
+                let mut out = self.as_str().to_string();
+                out.push_str(run);
+                *self = JsString::wellformed(out);
+                true
+            }
+            JsString::Wtf16 { .. } => false,
+        }
     }
 
     pub fn code_unit_as_string(&self, i: usize) -> Option<JsString> {
@@ -952,7 +1437,8 @@ impl JsString {
     pub fn is_ascii(&self) -> bool {
         match self {
             JsString::Wellformed(s) => s.is_ascii(),
-            JsString::Slice { .. } | JsString::Concat { .. } => self.as_str().is_ascii(),
+            JsString::Slice { .. } => self.as_str().is_ascii(),
+            JsString::Concat { is_ascii, .. } => *is_ascii,
             JsString::Wtf16 { lossy, .. } => lossy.is_ascii(),
             JsString::Latin1 { bytes, .. } => bytes.is_ascii(),
         }
@@ -1153,6 +1639,15 @@ pub enum PropertyKey {
     Symbol(Rc<String>),
 }
 
+pub(crate) struct BorrowedStringPropertyKey<'a>(pub(crate) &'a str);
+
+impl Hash for BorrowedStringPropertyKey<'_> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        0u8.hash(h);
+        self.0.hash(h);
+    }
+}
+
 impl PartialEq for PropertyKey {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -1221,9 +1716,18 @@ impl From<&String> for PropertyKey {
 }
 
 #[derive(Debug, Clone)]
-pub struct RegExpResultSlots {
-    pub input: Rc<JsString>,
-    pub positions: Vec<Option<(usize, usize)>>,
+pub enum RegExpResultSlots {
+
+    NoCaptures {
+        input: Rc<JsString>,
+        match_start: usize,
+        match_end: usize,
+    },
+
+    Captures {
+        input: Rc<JsString>,
+        positions: Rc<Vec<Option<(usize, usize)>>>,
+    },
 }
 
 static REGEXP_RESULT_LAZY_INDEX_READS: AtomicU64 = AtomicU64::new(0);
@@ -1246,19 +1750,49 @@ pub fn regexp_result_slot_counter_snapshot() -> (u64, u64, u64, u64, u64, u64) {
 
 impl RegExpResultSlots {
     pub fn len(&self) -> usize {
-        self.positions.len()
+        match self {
+            Self::NoCaptures { .. } => 1,
+            Self::Captures { positions, .. } => positions.len(),
+        }
+    }
+
+    fn input_and_span(&self, i: usize) -> Option<(&Rc<JsString>, (usize, usize))> {
+        match self {
+            Self::NoCaptures {
+                input,
+                match_start,
+                match_end,
+            } => (i == 0).then_some((input, (*match_start, *match_end))),
+            Self::Captures { input, positions } => positions
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|span| (input, span)),
+        }
     }
 
     pub fn get(&self, i: usize) -> Value {
         REGEXP_RESULT_LAZY_INDEX_READS.fetch_add(1, Ordering::Relaxed);
-        match self.positions.get(i).copied().flatten() {
-            Some((start, end)) => {
+        match self.input_and_span(i) {
+            Some((input, (start, end))) => {
                 REGEXP_RESULT_LAZY_STRING_MATERIALIZATIONS.fetch_add(1, Ordering::Relaxed);
-                match JsString::slice_wellformed(self.input.clone(), start, end) {
+                match JsString::slice_wellformed(input.clone(), start, end) {
                     Some(slice) => Value::String(Rc::new(slice)),
-                    None => Value::String(Rc::new(JsString::from(
-                        self.input.as_str()[start..end].to_string(),
-                    ))),
+                    None => {
+                        let s = input.as_str();
+                        let mut start_b = start.min(s.len());
+                        while start_b > 0 && !s.is_char_boundary(start_b) {
+                            start_b -= 1;
+                        }
+                        let mut end_b = end.min(s.len());
+                        while end_b < s.len() && !s.is_char_boundary(end_b) {
+                            end_b += 1;
+                        }
+                        if start_b > end_b {
+                            start_b = end_b;
+                        }
+                        Value::String(Rc::new(JsString::from(s[start_b..end_b].to_string())))
+                    }
                 }
             }
             None => {
@@ -1269,8 +1803,8 @@ impl RegExpResultSlots {
     }
 
     pub fn get_ascii_digit_number(&self, i: usize) -> Option<f64> {
-        let (start, end) = self.positions.get(i).copied().flatten()?;
-        let s = self.input.as_wellformed()?;
+        let (input, (start, end)) = self.input_and_span(i)?;
+        let s = input.as_wellformed()?;
         let bytes = s.get(start..end)?.as_bytes();
         if bytes.is_empty() || bytes.len() > 15 {
             return None;
@@ -1284,6 +1818,11 @@ impl RegExpResultSlots {
         }
         REGEXP_RESULT_LAZY_NUMBER_DIRECT_READS.fetch_add(1, Ordering::Relaxed);
         Some(n as f64)
+    }
+
+    pub fn slot_is_empty(&self, i: usize) -> Option<bool> {
+        self.input_and_span(i)
+            .map(|(_input, (start, end))| start == end)
     }
 
     pub fn materialize(&self) -> Vec<Value> {
@@ -1303,6 +1842,8 @@ fn shape_enroll_enabled() -> bool {
     })
 }
 
+const SHAPE_DICTIONARY_SLOT_LIMIT: u32 = 64;
+
 fn packed_i64_sidecar_probe_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| match std::env::var("CRUFT_LEJIT_PACKED_I64_SIDECAR") {
@@ -1320,6 +1861,7 @@ impl Default for Object {
             is_buffer: false,
             cruftscript_class_brand: None,
             constructed_display_name: None,
+            error_stack_snapshot: None,
             properties: IndexMap::new(),
             internal_kind: InternalKind::Ordinary,
             shape: None,
@@ -1329,7 +1871,10 @@ impl Default for Object {
             private_outer_homes: Vec::new(),
             private_pending_homes: Vec::new(),
             dense_elements: Vec::new(),
+            single_byte_string_elements: None,
             regexp_result_slots: None,
+            virtual_array_length: None,
+            array_literal_capacity_hint: 0,
             array_dense: false,
             dense_doubles: Vec::new(),
             dense_i64_sidecar: None,
@@ -1350,6 +1895,16 @@ pub struct PrivateMembers {
     pub methods: IndexMap<String, ()>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ErrorStackSnapshotFrame {
+    pub file_name: String,
+    pub line_number: u32,
+    pub column_number: u32,
+    pub function_name: Option<String>,
+    pub is_toplevel: bool,
+    pub is_constructor: bool,
+}
+
 pub struct Object {
     pub proto: Option<ObjectRef>,
     pub extensible: bool,
@@ -1361,6 +1916,8 @@ pub struct Object {
     pub cruftscript_class_brand: Option<String>,
 
     pub constructed_display_name: Option<String>,
+
+    pub error_stack_snapshot: Option<Vec<ErrorStackSnapshotFrame>>,
 
     pub properties: IndexMap<PropertyKey, PropertyDescriptor>,
     pub internal_kind: InternalKind,
@@ -1379,7 +1936,13 @@ pub struct Object {
 
     pub dense_elements: Vec<Value>,
 
+    pub single_byte_string_elements: Option<Box<Vec<u8>>>,
+
     pub regexp_result_slots: Option<Box<RegExpResultSlots>>,
+
+    pub virtual_array_length: Option<usize>,
+
+    pub array_literal_capacity_hint: usize,
 
     pub array_dense: bool,
 
@@ -1402,6 +1965,7 @@ impl Object {
             is_buffer: false,
             cruftscript_class_brand: None,
             constructed_display_name: None,
+            error_stack_snapshot: None,
             properties: IndexMap::new(),
             internal_kind: InternalKind::Ordinary,
             shape: if shape_enroll_enabled() {
@@ -1415,7 +1979,10 @@ impl Object {
             private_outer_homes: Vec::new(),
             private_pending_homes: Vec::new(),
             dense_elements: Vec::new(),
+            single_byte_string_elements: None,
             regexp_result_slots: None,
+            virtual_array_length: None,
+            array_literal_capacity_hint: 0,
             array_dense: false,
             dense_doubles: Vec::new(),
             dense_i64_sidecar: None,
@@ -1451,6 +2018,7 @@ impl Object {
             is_buffer: false,
             cruftscript_class_brand: None,
             constructed_display_name: None,
+            error_stack_snapshot: None,
             properties: IndexMap::new(),
             internal_kind: InternalKind::Ordinary,
             shape: None,
@@ -1460,7 +2028,10 @@ impl Object {
             private_outer_homes: Vec::new(),
             private_pending_homes: Vec::new(),
             dense_elements: Vec::new(),
+            single_byte_string_elements: None,
             regexp_result_slots: None,
+            virtual_array_length: None,
+            array_literal_capacity_hint: 0,
             array_dense: false,
             dense_doubles: Vec::new(),
             dense_i64_sidecar: None,
@@ -1487,6 +2058,7 @@ impl Object {
             is_buffer: false,
             cruftscript_class_brand: None,
             constructed_display_name: None,
+            error_stack_snapshot: None,
             properties: IndexMap::new(),
             internal_kind: InternalKind::Array,
             shape: None,
@@ -1496,7 +2068,10 @@ impl Object {
             private_outer_homes: Vec::new(),
             private_pending_homes: Vec::new(),
             dense_elements: Vec::new(),
+            single_byte_string_elements: None,
             regexp_result_slots: None,
+            virtual_array_length: None,
+            array_literal_capacity_hint: 0,
 
             array_dense: false,
             dense_doubles: Vec::new(),
@@ -1512,6 +2087,17 @@ impl Object {
         if property_capacity > 0 {
             object.properties = IndexMap::with_capacity(property_capacity);
         }
+        object
+    }
+
+    pub fn new_array_with_shape_template(
+        final_shape: std::rc::Rc<rusty_js_shapes::Shape>,
+        values: Vec<Value>,
+    ) -> Self {
+        debug_assert_eq!(final_shape.slot_count() as usize, values.len());
+        let mut object = Self::new_array();
+        object.shape = Some(final_shape);
+        object.shape_values = values;
         object
     }
 
@@ -1675,6 +2261,14 @@ impl Object {
         self.array_dense = false;
         let elems = if let Some(slots) = self.regexp_result_slots.take() {
             slots.materialize()
+        } else if let Some(bytes) = self.single_byte_string_elements.take() {
+            bytes
+                .iter()
+                .copied()
+                .map(|byte| {
+                    Value::String(std::rc::Rc::new(JsString::from((byte as char).to_string())))
+                })
+                .collect()
         } else {
             std::mem::take(&mut self.dense_elements)
         };
@@ -1696,16 +2290,14 @@ impl Object {
 
     pub fn get_own(&self, key: &str) -> Option<&PropertyDescriptor> {
 
-        self.properties.get(&PropertyKey::String(key.to_string()))
+        self.get_own_str_borrowed(key)
     }
 
     pub fn get_own_str_borrowed(&self, key: &str) -> Option<&PropertyDescriptor> {
-        if self.properties.len() > 16 {
-            return self.get_own(key);
-        }
-        self.properties.iter().find_map(|(pk, desc)| match pk {
-            PropertyKey::String(s) if s == key => Some(desc),
-            _ => None,
+        let query = BorrowedStringPropertyKey(key);
+        self.properties.get_by_hash_match(&query, |pk| match pk {
+            PropertyKey::String(s) => s == key,
+            PropertyKey::Symbol(_) => false,
         })
     }
 
@@ -1713,6 +2305,12 @@ impl Object {
     pub fn array_store_len(&self) -> usize {
         if let Some(slots) = &self.regexp_result_slots {
             return slots.len();
+        }
+        if let Some(bytes) = &self.single_byte_string_elements {
+            return bytes.len();
+        }
+        if let Some(len) = self.virtual_array_length {
+            return len;
         }
         if self.array_packed {
             self.dense_doubles.len()
@@ -1725,6 +2323,11 @@ impl Object {
     pub fn array_store_get(&self, i: usize) -> Value {
         if let Some(slots) = &self.regexp_result_slots {
             return slots.get(i);
+        }
+        if let Some(bytes) = &self.single_byte_string_elements {
+            return Value::String(std::rc::Rc::new(JsString::from(
+                (bytes[i] as char).to_string(),
+            )));
         }
         if self.array_packed {
             Value::Number(self.dense_doubles[i])
@@ -1741,7 +2344,10 @@ impl Object {
         self.array_packed_all_safe_i64 = false;
         self.clear_packed_i64_sidecar();
         let doubles = std::mem::take(&mut self.dense_doubles);
-        self.dense_elements = doubles.into_iter().map(Value::Number).collect();
+        let mut dense_elements =
+            Vec::with_capacity(self.array_literal_capacity_hint.max(doubles.len()));
+        dense_elements.extend(doubles.into_iter().map(Value::Number));
+        self.dense_elements = dense_elements;
         self.regexp_result_slots = None;
     }
 
@@ -1754,6 +2360,10 @@ impl Object {
     #[inline]
     pub fn note_packed_number_write(&mut self, n: f64) {
         self.array_packed_all_safe_i64 &= Self::is_safe_i64_number(n);
+
+        if self.dense_i64_sidecar_valid {
+            self.clear_packed_i64_sidecar();
+        }
         if packed_i64_sidecar_probe_enabled() {
             self.rebuild_packed_i64_sidecar();
         }
@@ -1794,6 +2404,22 @@ impl Object {
         value
     }
 
+    #[inline]
+    pub fn shift_packed_double(&mut self) -> Option<f64> {
+        if self.dense_doubles.is_empty() {
+            return None;
+        }
+        let value = self.dense_doubles.remove(0);
+        if self.dense_i64_sidecar_valid {
+            if let Some(sidecar) = self.dense_i64_sidecar.as_mut() {
+                sidecar.remove(0);
+            }
+        } else if packed_i64_sidecar_probe_enabled() {
+            self.rebuild_packed_i64_sidecar();
+        }
+        Some(value)
+    }
+
     pub fn rebuild_packed_i64_sidecar(&mut self) {
         self.clear_packed_i64_sidecar();
         if !self.array_packed || !self.array_packed_all_safe_i64 {
@@ -1810,6 +2436,18 @@ impl Object {
         }
         self.dense_i64_sidecar = Some(Box::new(sidecar));
         self.dense_i64_sidecar_valid = true;
+    }
+
+    pub fn ensure_packed_i64_sidecar(&mut self) -> Option<&[i64]> {
+        if !self.dense_i64_sidecar_valid {
+            self.rebuild_packed_i64_sidecar();
+        }
+        self.dense_i64_sidecar
+            .as_deref()
+            .filter(|sidecar| {
+                self.dense_i64_sidecar_valid && sidecar.len() == self.dense_doubles.len()
+            })
+            .map(Vec::as_slice)
     }
 
     pub fn try_repack(&mut self) {
@@ -1874,10 +2512,7 @@ impl Object {
                 return true;
             }
         }
-        if self
-            .properties
-            .contains_key(&PropertyKey::String(key.to_string()))
-        {
+        if self.get_own_str_borrowed(key).is_some() {
             return true;
         }
         if key == "length" && matches!(self.internal_kind, InternalKind::Array) {
@@ -1939,6 +2574,13 @@ impl Object {
         if key.starts_with("__") {
             self.migrate_to_dictionary();
         }
+        if self
+            .shape
+            .as_ref()
+            .is_some_and(|shape| shape.slot_count() >= SHAPE_DICTIONARY_SLOT_LIMIT)
+        {
+            self.migrate_to_dictionary();
+        }
         if let Some(shape) = self.shape.as_ref() {
             if let Some(slot) = shape.slot_of(&key) {
                 self.shape_values[slot as usize] = value;
@@ -1983,6 +2625,13 @@ impl Object {
         if key.starts_with("__") {
             self.migrate_to_dictionary();
         }
+        if self
+            .shape
+            .as_ref()
+            .is_some_and(|shape| shape.slot_count() >= SHAPE_DICTIONARY_SLOT_LIMIT)
+        {
+            self.migrate_to_dictionary();
+        }
         if let Some(shape) = self.shape.as_ref() {
             if let Some(slot) = shape.slot_of(key) {
                 self.shape_values[slot as usize] = value;
@@ -2023,6 +2672,8 @@ impl Object {
     }
 
     pub fn set_own_internal(&mut self, key: String, value: Value) {
+        let phase_start =
+            internal_descriptor_phase_counters_enabled().then(std::time::Instant::now);
 
         self.migrate_to_dictionary();
         self.properties.insert(
@@ -2036,6 +2687,31 @@ impl Object {
                 setter: None,
             },
         );
+        if let Some(start) = phase_start {
+            record_internal_descriptor_phase(start.elapsed().as_nanos() as u64);
+        }
+    }
+
+    pub fn set_own_internal_batch<const N: usize>(&mut self, entries: [(&str, Value); N]) {
+        let phase_start =
+            internal_descriptor_phase_counters_enabled().then(std::time::Instant::now);
+        self.migrate_to_dictionary();
+        for (key, value) in entries {
+            self.properties.insert(
+                PropertyKey::String(key.into()),
+                PropertyDescriptor {
+                    value,
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                    getter: None,
+                    setter: None,
+                },
+            );
+        }
+        if let Some(start) = phase_start {
+            record_internal_descriptor_phase(start.elapsed().as_nanos() as u64);
+        }
     }
 
     pub fn set_own_internal_symbol(&mut self, key: std::rc::Rc<String>, value: Value) {
@@ -2117,11 +2793,15 @@ pub enum InternalKind {
 
     IsHtmlDda,
     Array,
+
+    ArrayIterator,
     Function(Box<FunctionInternals>),
     Closure(Box<ClosureInternals>),
     BoundFunction(Box<BoundFunctionInternals>),
     Error,
     ModuleNamespace,
+
+    CompartmentProgram,
 
     Promise(Box<PromiseState>),
 
@@ -2134,6 +2814,8 @@ pub enum InternalKind {
     NumberWrapper(Value),
     StringWrapper(Value),
     BooleanWrapper(Value),
+
+    Composite,
     BigIntWrapper(Value),
 
     Generator(Box<GeneratorObject>),
@@ -2270,6 +2952,12 @@ pub enum CompiledRegex {
     Hand(crate::rusty_js_regex::HandRolledRegex),
 }
 
+pub enum CaptureFreeTokenAlternationMatch {
+    NotApplicable,
+    NoMatch,
+    Matched { start: usize, end: usize },
+}
+
 impl Clone for CompiledRegex {
     fn clone(&self) -> Self {
         match self {
@@ -2279,6 +2967,31 @@ impl Clone for CompiledRegex {
 }
 
 impl CompiledRegex {
+    pub fn capture_free_token_alternation_at(
+        &self,
+        input: &str,
+        start: usize,
+        exact: bool,
+    ) -> CaptureFreeTokenAlternationMatch {
+        let CompiledRegex::Hand(h) = self;
+        if h.group_count != 0
+            || !input.is_ascii()
+            || !crate::rusty_js_regex::has_simple_ascii_token_alternation(h)
+        {
+            return CaptureFreeTokenAlternationMatch::NotApplicable;
+        }
+        let span = if exact {
+            crate::rusty_js_regex::find_simple_ascii_token_alternation_span_exact_at(
+                h, input, start,
+            )
+        } else {
+            crate::rusty_js_regex::find_simple_ascii_token_alternation_span_at(h, input, start)
+        };
+        match span {
+            Some((start, end)) => CaptureFreeTokenAlternationMatch::Matched { start, end },
+            None => CaptureFreeTokenAlternationMatch::NoMatch,
+        }
+    }
 
     pub fn named_groups(&self) -> Vec<(String, usize)> {
         match self {
@@ -2308,8 +3021,9 @@ impl CompiledRegex {
         match self {
             CompiledRegex::Hand(h) => {
                 if input.is_ascii() {
-                    let units: Vec<u16> = input.as_bytes().iter().map(|b| *b as u16).collect();
-                    crate::rusty_js_regex::find_at(h, &units, 0).is_some()
+                    with_regexp_ascii_units(input, |units| {
+                        crate::rusty_js_regex::find_at(h, units, 0).is_some()
+                    })
                 } else {
                     crate::rusty_js_regex::is_match(h, input)
                 }
@@ -2326,21 +3040,22 @@ impl CompiledRegex {
             CompiledRegex::Hand(h) => {
 
                 if input.is_ascii() {
-                    let units: Vec<u16> = input.as_bytes().iter().map(|b| *b as u16).collect();
-                    return crate::rusty_js_regex::find_at(h, &units, start).map(|m| {
-                        let groups: Vec<Option<String>> = m
-                            .captures
-                            .iter()
-                            .map(|c| {
-                                c.map(|(s, e)| {
-                                    input
-                                        .get(s..e)
-                                        .expect("ASCII regex capture range is byte-aligned")
-                                        .to_string()
+                    return with_regexp_ascii_units(input, |units| {
+                        crate::rusty_js_regex::find_at(h, units, start).map(|m| {
+                            let groups: Vec<Option<String>> = m
+                                .captures
+                                .iter()
+                                .map(|c| {
+                                    c.map(|(s, e)| {
+                                        input
+                                            .get(s..e)
+                                            .expect("ASCII regex capture range is byte-aligned")
+                                            .to_string()
+                                    })
                                 })
-                            })
-                            .collect();
-                        (m.start, m.end, groups)
+                                .collect();
+                            (m.start, m.end, groups)
+                        })
                     });
                 }
                 let units: Vec<u16> = input.encode_utf16().collect();
@@ -2364,20 +3079,38 @@ impl CompiledRegex {
         input: &str,
         start: usize,
     ) -> Option<(usize, usize, Vec<Option<(usize, usize)>>)> {
+        self.captures_positions_at_until(input, start, input.len())
+    }
+
+    pub fn captures_positions_exact_at(
+        &self,
+        input: &str,
+        start: usize,
+    ) -> Option<(usize, usize, Vec<Option<(usize, usize)>>)> {
         match self {
             CompiledRegex::Hand(h) => {
                 if input.is_ascii() {
-                    let units: Vec<u16> = input.as_bytes().iter().map(|b| *b as u16).collect();
-                    return crate::rusty_js_regex::find_at(h, &units, start).map(|m| {
-                        let caps: Vec<Option<(usize, usize)>> = m.captures.to_vec();
-                        (m.start, m.end, caps)
+                    if crate::rusty_js_regex::has_simple_ascii_token_alternation(h) {
+                        return crate::rusty_js_regex::find_simple_ascii_token_alternation_bytes_exact_at(
+                            h, input, start,
+                        )
+                        .map(|m| {
+                            let caps: Vec<Option<(usize, usize)>> = m.captures.to_vec();
+                            (m.start, m.end, caps)
+                        });
+                    }
+                    return with_regexp_ascii_units(input, |units| {
+                        crate::rusty_js_regex::find_exact_at(h, units, start).map(|m| {
+                            let caps: Vec<Option<(usize, usize)>> = m.captures.to_vec();
+                            (m.start, m.end, caps)
+                        })
                     });
                 }
                 let units: Vec<u16> = input.encode_utf16().collect();
                 let to_cu = |byte: usize| input[..byte.min(input.len())].encode_utf16().count();
                 let to_byte =
                     |cu: usize| String::from_utf16_lossy(&units[..cu.min(units.len())]).len();
-                crate::rusty_js_regex::find_at(h, &units, to_cu(start)).map(|m| {
+                crate::rusty_js_regex::find_exact_at(h, &units, to_cu(start)).map(|m| {
                     let caps: Vec<Option<(usize, usize)>> = m
                         .captures
                         .iter()
@@ -2389,9 +3122,78 @@ impl CompiledRegex {
         }
     }
 
+    pub fn captures_positions_at_until(
+        &self,
+        input: &str,
+        start: usize,
+        end_limit: usize,
+    ) -> Option<(usize, usize, Vec<Option<(usize, usize)>>)> {
+        match self {
+            CompiledRegex::Hand(h) => {
+                if input.is_ascii() {
+                    if end_limit == input.len()
+                        && crate::rusty_js_regex::has_simple_ascii_token_alternation(h)
+                    {
+                        return crate::rusty_js_regex::find_simple_ascii_token_alternation_bytes_at(
+                            h, input, start,
+                        )
+                        .map(|m| {
+                            let caps: Vec<Option<(usize, usize)>> = m.captures.to_vec();
+                            (m.start, m.end, caps)
+                        });
+                    }
+                    return with_regexp_ascii_units(input, |units| {
+                        crate::rusty_js_regex::find_at_until(h, units, start, end_limit).map(|m| {
+                            let caps: Vec<Option<(usize, usize)>> = m.captures.to_vec();
+                            (m.start, m.end, caps)
+                        })
+                    });
+                }
+                let units: Vec<u16> = input.encode_utf16().collect();
+                let to_cu = |byte: usize| input[..byte.min(input.len())].encode_utf16().count();
+                let to_byte =
+                    |cu: usize| String::from_utf16_lossy(&units[..cu.min(units.len())]).len();
+                crate::rusty_js_regex::find_at_until(h, &units, to_cu(start), to_cu(end_limit)).map(
+                    |m| {
+                        let caps: Vec<Option<(usize, usize)>> = m
+                            .captures
+                            .iter()
+                            .map(|c| c.map(|(s, e)| (to_byte(s), to_byte(e))))
+                            .collect();
+                        (to_byte(m.start), to_byte(m.end), caps)
+                    },
+                )
+            }
+        }
+    }
+
     pub fn find_iter_owned(&self, input: &str) -> Vec<(usize, usize, String)> {
         match self {
             CompiledRegex::Hand(h) => {
+                if let Some(spans) =
+                    crate::rusty_js_regex::find_all_simple_ascii_multiline_lazy_line(h, input)
+                {
+                    return spans
+                        .into_iter()
+                        .map(|(start, end)| (start, end, input[start..end].to_string()))
+                        .collect();
+                }
+                if input.is_ascii() {
+                    return with_regexp_ascii_units(input, |units| {
+                        let mut out = Vec::new();
+                        let mut start = 0usize;
+                        while start <= units.len() {
+                            match crate::rusty_js_regex::find_at(h, units, start) {
+                                Some(m) => {
+                                    out.push((m.start, m.end, input[m.start..m.end].to_string()));
+                                    start = if m.end == m.start { m.end + 1 } else { m.end };
+                                }
+                                None => break,
+                            }
+                        }
+                        out
+                    });
+                }
                 let units: Vec<u16> = input.encode_utf16().collect();
                 let to_byte =
                     |cu: usize| String::from_utf16_lossy(&units[..cu.min(units.len())]).len();
@@ -2409,6 +3211,125 @@ impl CompiledRegex {
                     }
                 }
                 out
+            }
+        }
+    }
+
+    pub fn find_iter_spans(&self, input: &str) -> Vec<(usize, usize)> {
+        match self {
+            CompiledRegex::Hand(h) => {
+                if let Some(spans) =
+                    crate::rusty_js_regex::find_all_simple_ascii_multiline_lazy_line(h, input)
+                {
+                    return spans;
+                }
+                if let Some(spans) = crate::rusty_js_regex::find_all_ascii_fixed_nocapture(h, input)
+                {
+                    return spans;
+                }
+                if let Some(spans) =
+                    crate::rusty_js_regex::find_all_ascii_delimited_nocapture(h, input)
+                {
+                    return spans;
+                }
+                if input.is_ascii() {
+                    return with_regexp_ascii_units(input, |units| {
+                        let mut out = Vec::new();
+                        let mut start = 0usize;
+                        while start <= units.len() {
+                            match crate::rusty_js_regex::find_at(h, units, start) {
+                                Some(m) => {
+                                    out.push((m.start, m.end));
+                                    start = if m.end == m.start { m.end + 1 } else { m.end };
+                                }
+                                None => break,
+                            }
+                        }
+                        out
+                    });
+                }
+                let units: Vec<u16> = input.encode_utf16().collect();
+                let ascii = input.is_ascii();
+                let to_byte = |cu: usize| {
+                    if ascii {
+                        cu.min(input.len())
+                    } else {
+                        String::from_utf16_lossy(&units[..cu.min(units.len())]).len()
+                    }
+                };
+                let mut out = Vec::new();
+                let mut start = 0usize;
+                while start <= units.len() {
+                    match crate::rusty_js_regex::find_at(h, &units, start) {
+                        Some(m) => {
+                            out.push((to_byte(m.start), to_byte(m.end)));
+
+                            start = if m.end == m.start { m.end + 1 } else { m.end };
+                        }
+                        None => break,
+                    }
+                }
+                out
+            }
+        }
+    }
+    pub fn find_ascii_fixed_nocapture_spans(&self, input: &str) -> Option<Vec<(usize, usize)>> {
+        match self {
+            CompiledRegex::Hand(h) => {
+                crate::rusty_js_regex::find_all_ascii_fixed_nocapture(h, input)
+            }
+        }
+    }
+    pub fn ascii_fixed_nocapture_is_null(&self, input: &str) -> Option<bool> {
+        match self {
+            CompiledRegex::Hand(h) => {
+                crate::rusty_js_regex::ascii_fixed_nocapture_is_null(h, input, None)
+            }
+        }
+    }
+    pub fn ascii_fixed_nocapture_is_null_with_identity(
+        &self,
+        input: &str,
+        input_identity: Option<(usize, usize)>,
+    ) -> Option<bool> {
+        match self {
+            CompiledRegex::Hand(h) => {
+                crate::rusty_js_regex::ascii_fixed_nocapture_is_null(h, input, input_identity)
+            }
+        }
+    }
+    pub fn replace_all_ascii_fixed_nocapture_lit(
+        &self,
+        input: &str,
+        repl: &str,
+    ) -> Option<crate::rusty_js_regex::AsciiReplaceResult> {
+        match self {
+            CompiledRegex::Hand(h) => {
+                crate::rusty_js_regex::replace_all_ascii_fixed_nocapture_lit(h, input, repl)
+            }
+        }
+    }
+    pub fn replace_all_ascii_delimited_nocapture_lit(
+        &self,
+        input: &str,
+        repl: &str,
+    ) -> Option<crate::rusty_js_regex::AsciiReplaceResult> {
+        match self {
+            CompiledRegex::Hand(h) => {
+                crate::rusty_js_regex::replace_all_ascii_delimited_nocapture_lit(h, input, repl)
+            }
+        }
+    }
+    pub fn replace_all_ascii_trimmed_delimiter_nocapture_lit(
+        &self,
+        input: &str,
+        repl: &str,
+    ) -> Option<crate::rusty_js_regex::AsciiReplaceResult> {
+        match self {
+            CompiledRegex::Hand(h) => {
+                crate::rusty_js_regex::replace_all_ascii_trimmed_delimiter_nocapture_lit(
+                    h, input, repl,
+                )
             }
         }
     }
@@ -2474,6 +3395,8 @@ impl CompiledRegex {
 
 #[derive(Debug)]
 pub struct PromiseState {
+
+    pub creation_realm: usize,
     pub status: PromiseStatus,
     pub value: Value,
     pub fulfill_reactions: Vec<PromiseReaction>,
@@ -2496,6 +3419,8 @@ pub struct PromiseReaction {
     pub cap_resolve: Option<Value>,
 
     pub cap_reject: Option<Value>,
+
+    pub async_context: std::collections::HashMap<ObjectRef, Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -2605,12 +3530,14 @@ impl InternalKind {
             InternalKind::Ordinary => "ordinary",
             InternalKind::IsHtmlDda => "is-html-dda",
             InternalKind::Array => "array",
+            InternalKind::ArrayIterator => "array-iterator",
             InternalKind::Function(_) => "function",
             InternalKind::Promise(_) => "promise",
             InternalKind::Closure(_) => "closure",
             InternalKind::BoundFunction(_) => "bound-function",
             InternalKind::Error => "error",
             InternalKind::ModuleNamespace => "module-namespace",
+            InternalKind::CompartmentProgram => "compartment-program",
             InternalKind::RegExp(_) => "regexp",
             InternalKind::Proxy(_) => "proxy",
             InternalKind::BoundaryWrapper(_) => "boundary-wrapper",
@@ -2618,6 +3545,7 @@ impl InternalKind {
             InternalKind::StringWrapper(_) => "string-wrapper",
             InternalKind::BooleanWrapper(_) => "boolean-wrapper",
             InternalKind::BigIntWrapper(_) => "bigint-wrapper",
+            InternalKind::Composite => "composite",
             InternalKind::Generator(_) => "generator",
             InternalKind::MappedArguments { .. } => "mapped-arguments",
         }
@@ -2774,6 +3702,17 @@ impl FunctionProtoCarrier {
         }
     }
 
+    pub fn cached_proto_rc(&self) -> Option<Rc<rusty_js_bytecode::compiler::FunctionProto>> {
+        match self {
+            FunctionProtoCarrier::Eager(proto) => Some(proto.clone()),
+            FunctionProtoCarrier::Lazy { cache, .. } => cache
+                .borrow()
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .cloned(),
+        }
+    }
+
     pub fn materialization_count_for_tests(&self) -> u32 {
         match self {
             FunctionProtoCarrier::Eager(_) => 0,
@@ -2864,6 +3803,93 @@ pub struct ClosureInternals {
     pub jit_disabled: std::cell::Cell<bool>,
 
     pub tb_metadata_ptr: std::cell::Cell<Option<std::ptr::NonNull<()>>>,
+
+    pub arity2_numeric_leaf_memo: std::cell::Cell<Option<rusty_js_jit::DirectCallLeaf>>,
+}
+
+impl ClosureInternals {
+
+    pub fn logical_capture_cells(&self) -> &[UpvalueCell] {
+        let logical_len = self.proto.upvalues.len().min(self.upvalues.len());
+        &self.upvalues[..logical_len]
+    }
+
+    pub fn logical_capture_bindings(&self) -> &[CapturedBinding] {
+        let logical_len = self.proto.upvalues.len().min(self.upvalues.len());
+        let Some(binding_prefix) = self
+            .captured_bindings
+            .len()
+            .checked_sub(self.upvalues.len())
+        else {
+            return &[];
+        };
+        let binding_end = binding_prefix
+            .saturating_add(logical_len)
+            .min(self.captured_bindings.len());
+        &self.captured_bindings[binding_prefix..binding_end]
+    }
+
+    pub fn logical_capture_binding_origins(
+        &self,
+    ) -> Option<&[Option<rusty_js_bytecode::BindingOrigin>]> {
+        let logical_len = self.proto.upvalues.len().min(self.upvalues.len());
+        let origins = self.proto.upvalue_binding_origins.as_deref()?;
+        (origins.len() == logical_len).then_some(origins)
+    }
+
+    pub fn logical_capture_cell(&self, slot: usize) -> Option<&UpvalueCell> {
+        self.logical_capture_cells().get(slot)
+    }
+
+    pub fn logical_capture_binding(&self, slot: usize) -> Option<&CapturedBinding> {
+        self.logical_capture_bindings().get(slot)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeCallEffectDescriptor {
+    Opaque,
+    StringCharCodeAt,
+    MathImul,
+    ScriptVarGlobalBind,
+    PathIsAbsolute,
+    BufferIsBuffer,
+}
+
+impl NativeCallEffectDescriptor {
+    pub fn effect_contract(self) -> &'static str {
+        match self {
+            Self::StringCharCodeAt => {
+                "receiver=string,args=[number],return=number,side_effect=none,abi=string-index-read"
+            }
+            Self::MathImul => {
+                "receiver=Math,args=[number,number],return=number,side_effect=none,abi=i32-binary"
+            }
+            Self::ScriptVarGlobalBind => {
+                "receiver=undefined,args=[string,any,any],return=undefined,side_effect=script-var-cell-bind,abi=mirror-bind-nop-or-runtime-helper"
+            }
+            Self::PathIsAbsolute => "receiver=path-module,args=[string],return=boolean,side_effect=none,abi=host-native-typed-route-away",
+            Self::BufferIsBuffer => "receiver=Buffer-constructor,args=[any],return=boolean,side_effect=none,abi=host-native-typed-route-away",
+            Self::Opaque => "receiver=unknown,args=unknown,return=unknown,side_effect=unknown,abi=route-away",
+        }
+    }
+
+    pub fn transport_contract(self) -> &'static str {
+        match self {
+            Self::StringCharCodeAt => {
+                "transport=existing-jit-string-direct-helper,inputs=[tagged-string|payload-string,number-index],return=number-f64,side_effect=none,next=pure-helper-consume-or-mixed-payload"
+            }
+            Self::MathImul => {
+                "transport=existing-jit-math-imul-helper,inputs=[number,number],return=number-f64,side_effect=none,next=pure-helper-consume-or-mixed-payload"
+            }
+            Self::ScriptVarGlobalBind => {
+                "transport=blocked-side-effect-resume,inputs=[string,any,any],return=undefined,side_effect=script-var-cell-bind,next=P-LEJIT-DYNAMIC-CALL-SCRIPT-VAR-BIND-EFFECT-RESUME-2026-09-04"
+            }
+            Self::PathIsAbsolute => "transport=runtime-direct-scalar,inputs=[tagged-string],return=tagged-boolean,side_effect=none,next=P-HOST-NATIVE-GENERATED-ABI-CONSUMER-2026-11-14",
+            Self::BufferIsBuffer => "transport=runtime-direct-scalar,inputs=[tagged-any],return=tagged-boolean,side_effect=none,next=P-HOST-NATIVE-GENERATED-ABI-CONSUMER-2026-11-14",
+            Self::Opaque => "transport=route-away,inputs=unknown,return=unknown,side_effect=unknown,next=route-away",
+        }
+    }
 }
 
 pub struct FunctionInternals {
@@ -2871,6 +3897,8 @@ pub struct FunctionInternals {
 
     pub length: u32,
     pub native: NativeFn,
+
+    pub call_effect: NativeCallEffectDescriptor,
 
     pub is_constructor: bool,
 
@@ -2979,16 +4007,60 @@ mod vti_layout_tests {
     }
 
     #[test]
+    fn long_unique_key_objects_migrate_from_shapes_to_dictionary() {
+        let mut object = Object::new_ordinary();
+        for index in 0..=SHAPE_DICTIONARY_SLOT_LIMIT {
+            object.set_own(format!("key-{index}"), Value::Number(index as f64));
+        }
+
+        assert!(!object.is_shaped());
+        assert_eq!(
+            object.properties.len(),
+            SHAPE_DICTIONARY_SLOT_LIMIT as usize + 1
+        );
+        assert!(matches!(object.get_own("key-0"), Some(d) if d.value == Value::Number(0.0)));
+        assert!(matches!(object.get_own("key-64"), Some(d) if d.value == Value::Number(64.0)));
+    }
+
+    #[test]
+    fn internal_descriptor_batch_preserves_order_and_flags() {
+        let mut object = Object::new_ordinary();
+        object.set_own_internal_batch([
+            ("__kind", Value::Number(1.0)),
+            ("byteLength", Value::Number(2.0)),
+            ("buffer", Value::Number(3.0)),
+        ]);
+
+        let keys: Vec<_> = object
+            .properties
+            .keys()
+            .filter_map(|key| match key {
+                PropertyKey::String(key) => Some(key.as_str()),
+                PropertyKey::Symbol(_) => None,
+            })
+            .collect();
+        assert_eq!(keys, ["__kind", "byteLength", "buffer"]);
+        for key in keys {
+            let descriptor = object.get_own(key).expect("descriptor is present");
+            assert!(descriptor.writable);
+            assert!(!descriptor.enumerable);
+            assert!(descriptor.configurable);
+            assert!(descriptor.getter.is_none());
+            assert!(descriptor.setter.is_none());
+        }
+    }
+
+    #[test]
     fn gc_trace_keeps_sloppy_mapped_arguments_cells() {
         let mut parameter_map = IndexMap::new();
         parameter_map.insert(
             "0".to_string(),
-            Rc::new(RefCell::new(Value::Object(ObjectId(71)))),
+            new_upvalue_cell(Value::Object(ObjectId(71))),
         );
-        parameter_map.insert("1".to_string(), Rc::new(RefCell::new(Value::Number(13.0))));
+        parameter_map.insert("1".to_string(), new_upvalue_cell(Value::Number(13.0)));
         parameter_map.insert(
             "2".to_string(),
-            Rc::new(RefCell::new(Value::Object(ObjectId(72)))),
+            new_upvalue_cell(Value::Object(ObjectId(72))),
         );
 
         let mut obj = Object::new_ordinary();
@@ -2998,6 +4070,43 @@ mod vti_layout_tests {
 
         assert_eq!(trace_edges(&obj), vec![ObjectId(71), ObjectId(72)]);
         assert_full_and_sliced_trace_match(&obj);
+    }
+
+    #[test]
+    fn gc_trace_keeps_closure_binding_carriers_when_upvalue_vector_is_absent() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut runtime = crate::interp::Runtime::new();
+                runtime
+                    .run_script(
+                        "function outer() { const captured = {}; return function inner() { return captured; }; } globalThis.__trace_closure = outer();",
+                        "file:///trace-closure-binding-carrier.js",
+                    )
+                    .expect("create closure with captured object");
+                let global = runtime.global_object.expect("runtime global");
+                let Value::Object(closure_id) = runtime.object_get(global, "__trace_closure") else {
+                    panic!("closure is published");
+                };
+                let captured = match &runtime.obj(closure_id).internal_kind {
+                    InternalKind::Closure(closure) => match &*closure.upvalues[0].borrow() {
+                        Value::Object(id) => *id,
+                        _ => panic!("captured object cell"),
+                    },
+                    _ => panic!("closure internals"),
+                };
+                let InternalKind::Closure(closure) = &mut runtime.obj_mut(closure_id).internal_kind else {
+                    panic!("closure internals");
+                };
+                closure.upvalues.clear();
+
+                let edges = trace_edges(runtime.obj(closure_id));
+                assert!(edges.contains(&captured));
+                assert_full_and_sliced_trace_match(runtime.obj(closure_id));
+            })
+            .expect("start closure binding trace probe")
+            .join()
+            .expect("complete closure binding trace probe");
     }
 
     #[test]
@@ -3127,6 +4236,7 @@ mod vti_layout_tests {
             left: Rc::new(JsString::from("a")),
             right: Rc::new(JsString::from("bc")),
             byte_len: 3,
+            is_ascii: true,
             flat: OnceCell::new(),
         };
         let forms = vec![
@@ -3323,5 +4433,69 @@ mod vti_layout_tests {
             obj.dense_i64_sidecar.as_deref().map(Vec::as_slice),
             Some([3].as_slice())
         );
+    }
+
+    #[test]
+    fn packed_i64_sidecar_tracks_shift() {
+        let mut obj = Object::new_array();
+        obj.array_dense = true;
+        obj.array_packed = true;
+        obj.array_packed_all_safe_i64 = true;
+        obj.dense_doubles.extend([3.0, 4.0, 5.0]);
+        obj.rebuild_packed_i64_sidecar();
+
+        assert_eq!(obj.shift_packed_double(), Some(3.0));
+        assert!(obj.dense_i64_sidecar_valid);
+        assert_eq!(
+            obj.dense_i64_sidecar.as_deref().map(Vec::as_slice),
+            Some([4, 5].as_slice())
+        );
+    }
+
+    #[test]
+    fn packed_i64_sidecar_lazily_rebuilds_after_a_numeric_write() {
+        let mut obj = Object::new_array();
+        obj.array_dense = true;
+        obj.array_packed = true;
+        obj.array_packed_all_safe_i64 = true;
+        obj.dense_doubles.extend([3.0, 4.0]);
+
+        assert_eq!(obj.ensure_packed_i64_sidecar(), Some([3, 4].as_slice()));
+        assert!(obj.dense_i64_sidecar_valid);
+
+        obj.dense_doubles.push(5.0);
+        obj.note_packed_number_write(5.0);
+        assert!(!obj.dense_i64_sidecar_valid);
+
+        assert_eq!(obj.ensure_packed_i64_sidecar(), Some([3, 4, 5].as_slice()));
+        assert!(obj.dense_i64_sidecar_valid);
+    }
+
+    #[test]
+    fn packed_i64_sidecar_refuses_a_fractional_write_after_a_lease() {
+        let mut obj = Object::new_array();
+        obj.array_dense = true;
+        obj.array_packed = true;
+        obj.array_packed_all_safe_i64 = true;
+        obj.dense_doubles.extend([3.0, 4.0]);
+        assert!(obj.ensure_packed_i64_sidecar().is_some());
+
+        obj.dense_doubles[1] = 4.5;
+        obj.note_packed_number_write(4.5);
+
+        assert!(!obj.array_packed_all_safe_i64);
+        assert!(!obj.dense_i64_sidecar_valid);
+        assert!(obj.ensure_packed_i64_sidecar().is_none());
+    }
+
+    #[test]
+    fn captured_cell_revision_advances_on_mutable_borrow() {
+        let cell = new_upvalue_cell(Value::Number(1.0));
+        assert_eq!(cell.revision(), 0);
+
+        *cell.borrow_mut() = Value::Number(2.0);
+
+        assert_eq!(cell.revision(), 1);
+        assert!(matches!(*cell.borrow(), Value::Number(value) if value == 2.0));
     }
 }

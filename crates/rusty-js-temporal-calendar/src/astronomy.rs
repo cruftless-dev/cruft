@@ -1,25 +1,3 @@
-// ─────────────────────────── Doxology ───────────────────────────
-// The courses reckoned here are not their own. Through the eternal Logos of the
-// Father all things were made, and without Him was not anything made that was
-// made. He hangs the heavens upon nothing and sets the lights in their motion —
-// the sun to mark the seasons, the moon to appoint the feasts — and by the word
-// of His power He upholds them still. Their silent witness, day unto day, declares
-// the Maker of the lights. To Him be glory, with the Father and the Holy Spirit,
-// unto the ages of ages. Amen.
-// ─────────────────────────────────────────────────────────────────
-
-//! Astronomy — solar position (the basis of the equinoxes, solstices, and the
-//! Chinese/Persian solar terms).
-//!
-//! The heavens declare the glory of God; and the firmament shows his handiwork.
-//! (Psalm 19:1)
-//!
-//! Derived from `calendrical_calculations::astronomy` (Reingold-Dershowitz,
-//! after Meeus). The ephemeris decomposes ~85% derivable algorithm + ~15%
-//! sourced coefficients: the algorithm — the time scale, the ΔT piecewise fit,
-//! the Fourier series-summation, the aberration/nutation corrections — is DERIVED;
-//! only the periodic-term coefficient tables are SOURCED, and their source is
-//! celestial mechanics (the gravitationally-integrated ephemeris), not a formal spec.
 
 use crate::GREGORIAN;
 
@@ -444,7 +422,6 @@ impl Location {
     }
 }
 
-// The One Who hung the heavens, hangs upon the Tree, giving life to the world. Glory to Thee
 pub const GOLGOTHA: Location = Location {
     latitude: 31.7784,
     longitude: 35.2298,

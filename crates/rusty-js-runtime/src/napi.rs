@@ -64,6 +64,7 @@ pub const napi_float32_array: napi_typedarray_type = 7;
 pub const napi_float64_array: napi_typedarray_type = 8;
 pub const napi_bigint64_array: napi_typedarray_type = 9;
 pub const napi_biguint64_array: napi_typedarray_type = 10;
+pub const napi_float16_array: napi_typedarray_type = 11;
 
 #[repr(C)]
 pub struct napi_extended_error_info {
@@ -394,12 +395,26 @@ pub struct NapiEnv {
     handles: Vec<Option<Value>>,
     scopes: Vec<usize>,
     refs: Vec<Option<Value>>,
+
+    weak_ref_slots: std::collections::BTreeSet<usize>,
+
+    attached_finalizers: BTreeMap<u32, Vec<NapiWrappedNative>>,
+
+    module_api_version: i32,
+
+    tearing_down: bool,
+
+    cleanup_hooks: Vec<(usize, usize)>,
+
+    in_basic_finalizer: bool,
     wrapped: BTreeMap<u32, NapiWrappedNative>,
     pending_exception: Option<Value>,
     instance_data: *mut c_void,
     last_error_msg: std::ffi::CString,
     last_error_code: napi_status,
     last_error_info: napi_extended_error_info,
+
+    module_file_name: std::ffi::CString,
 }
 
 pub struct NapiRefHandle {
@@ -437,12 +452,19 @@ impl NapiEnv {
             handles: Vec::with_capacity(64),
             scopes: Vec::with_capacity(8),
             refs: Vec::new(),
+            weak_ref_slots: std::collections::BTreeSet::new(),
+            attached_finalizers: BTreeMap::new(),
+            module_api_version: 8,
+            tearing_down: false,
+            cleanup_hooks: Vec::new(),
+            in_basic_finalizer: false,
             wrapped: BTreeMap::new(),
             pending_exception: None,
             instance_data: std::ptr::null_mut(),
             last_error_msg,
             last_error_code: napi_ok,
             last_error_info,
+            module_file_name: std::ffi::CString::new("").unwrap(),
         })
     }
 
@@ -489,8 +511,11 @@ impl NapiEnv {
                 out.push(*id);
             }
         }
-        for r in self.refs.iter().flatten() {
-            if let Value::Object(id) = r {
+        for (slot, r) in self.refs.iter().enumerate() {
+            if self.weak_ref_slots.contains(&slot) {
+                continue;
+            }
+            if let Some(Value::Object(id)) = r {
                 out.push(*id);
             }
         }
@@ -506,36 +531,108 @@ impl NapiEnv {
     ) -> Vec<u32> {
         self.wrapped
             .keys()
+            .chain(self.attached_finalizers.keys())
             .copied()
             .filter(|id| is_dead(rusty_js_gc::ObjectId(*id)))
             .collect()
     }
 
-    pub(crate) fn finalize_dead_wrapped_object_ids(&mut self, ids: &[u32]) {
-        let env = self as *mut NapiEnv;
-        for id in ids {
-            if let Some(entry) = self.wrapped.remove(id) {
-                if let Some(finalizer) = entry.finalizer {
-                    unsafe {
-                        finalizer(env, entry.native as *mut c_void, entry.hint as *mut c_void);
-                    }
+    pub(crate) fn clear_dead_weak_refs(
+        &mut self,
+        mut is_dead: impl FnMut(rusty_js_gc::ObjectId) -> bool,
+    ) {
+        for slot in self.weak_ref_slots.iter() {
+            if let Some(Some(Value::Object(id))) = self.refs.get(*slot) {
+                if is_dead(*id) {
+                    self.refs[*slot] = None;
                 }
+            }
+        }
+    }
+
+    fn set_ref_weak(&mut self, slot: usize, weak: bool) {
+        if weak {
+            self.weak_ref_slots.insert(slot);
+        } else {
+            self.weak_ref_slots.remove(&slot);
+        }
+    }
+
+    pub(crate) fn finalize_dead_wrapped_object_ids(&mut self, ids: &[u32]) {
+
+        let env = SendPtr(self as *mut NapiEnv);
+        for id in ids {
+            let mut entries = self.attached_finalizers.remove(id).unwrap_or_default();
+            if let Some(entry) = self.wrapped.remove(id) {
+                entries.push(entry);
+            }
+            for entry in entries {
+                let Some(finalizer) = entry.finalizer else {
+                    continue;
+                };
+                if self.module_api_version == i32::MAX {
+
+                    self.in_basic_finalizer = true;
+                    unsafe {
+                        finalizer(
+                            env.0,
+                            entry.native as *mut c_void,
+                            entry.hint as *mut c_void,
+                        )
+                    };
+                    self.in_basic_finalizer = false;
+                    continue;
+                }
+                let (f, data, hint) = (SendFn(finalizer), entry.native, entry.hint);
+                let job: crate::interp::HostCompletionJob = Box::new(move |_rt| {
+                    let (env, f) = (env, f);
+                    unsafe { (f.0)(env.0, data as *mut c_void, hint as *mut c_void) };
+                });
+                unsafe { (&*self.rt).enqueue_host_completion(job) };
             }
         }
     }
 }
 
-impl Drop for NapiEnv {
-    fn drop(&mut self) {
+impl NapiEnv {
+
+    pub(crate) fn teardown(&mut self) {
+
+        while let Some((fun, arg)) = self.cleanup_hooks.pop() {
+            let f: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(fun) };
+            unsafe { f(arg as *mut c_void) };
+        }
+        self.tearing_down = true;
         let env = self as *mut NapiEnv;
+        let attached = std::mem::take(&mut self.attached_finalizers);
         let wrapped = std::mem::take(&mut self.wrapped);
-        for entry in wrapped.into_values() {
+        for entry in attached
+            .into_values()
+            .flatten()
+            .chain(wrapped.into_values())
+        {
             if let Some(finalizer) = entry.finalizer {
                 unsafe {
                     finalizer(env, entry.native as *mut c_void, entry.hint as *mut c_void);
                 }
             }
         }
+    }
+
+    fn teardown_status(&self) -> Option<napi_status> {
+        if !self.tearing_down {
+            None
+        } else if self.module_api_version >= 10 {
+            Some(23)
+        } else {
+            Some(napi_pending_exception)
+        }
+    }
+}
+
+impl Drop for NapiEnv {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }
 
@@ -558,6 +655,9 @@ macro_rules! rt_mut {
 macro_rules! owner_env_mut {
     ($env:expr, $mouth:expr) => {{
         let env = env_mut!($env);
+        if env.in_basic_finalizer {
+            napi_basic_finalizer_violation();
+        }
         let status = env.assert_owner_thread_status($mouth);
         if status != napi_ok {
             return status;
@@ -1131,6 +1231,7 @@ unsafe fn old_v8_make_error_object(
 }
 
 include!("napi_generated.rs");
+include!("napi_host_exports.rs");
 
 unsafe fn napi_get_value_string_utf8__impl(
     env: napi_env,
@@ -1139,6 +1240,17 @@ unsafe fn napi_get_value_string_utf8__impl(
     bufsize: usize,
     result: *mut usize,
 ) -> napi_status {
+
+    if value.is_null() {
+        return napi_invalid_arg;
+    }
+    if buf.is_null()
+        && result.is_null()
+        && !env.is_null()
+        && matches!((*env).get_handle(value), Some(Value::String(_)))
+    {
+        return napi_invalid_arg;
+    }
     let env = env_mut!(env);
     let s = match env.get_handle(value) {
         Some(Value::String(s)) => s.clone(),
@@ -1158,7 +1270,11 @@ unsafe fn napi_get_value_string_utf8__impl(
         }
         return napi_ok;
     }
-    let n = bytes.len().min(bufsize - 1);
+    let mut n = bytes.len().min(bufsize - 1);
+
+    while n > 0 && n < bytes.len() && (bytes[n] & 0xC0) == 0x80 {
+        n -= 1;
+    }
     std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buf, n);
     *buf.add(n) = 0;
     if !result.is_null() {
@@ -1173,10 +1289,21 @@ struct NapiCallbackStorage {
     env: *mut NapiEnv,
 }
 
+unsafe fn napi_name_with_length(utf8name: *const c_char, length: usize) -> String {
+    if utf8name.is_null() {
+        String::new()
+    } else if length == usize::MAX {
+        CStr::from_ptr(utf8name).to_string_lossy().into_owned()
+    } else {
+        String::from_utf8_lossy(std::slice::from_raw_parts(utf8name as *const u8, length))
+            .into_owned()
+    }
+}
+
 unsafe fn napi_create_function__impl(
     env: napi_env,
     utf8name: *const c_char,
-    _length: usize,
+    length: usize,
     cb: Option<napi_callback>,
     data: *mut c_void,
     result: *mut napi_value,
@@ -1189,11 +1316,7 @@ unsafe fn napi_create_function__impl(
     let env_ptr = env;
     let env = owner_env_mut!(env, "napi_create_function");
     let rt = &mut *env.rt;
-    let name = if utf8name.is_null() {
-        "".into()
-    } else {
-        CStr::from_ptr(utf8name).to_string_lossy().into_owned()
-    };
+    let name = napi_name_with_length(utf8name, length);
     let storage = std::rc::Rc::new(NapiCallbackStorage {
         cb,
         data,
@@ -1216,6 +1339,8 @@ unsafe fn napi_create_function__impl(
             new_target: rt.current_new_target.clone(),
         };
         let info_box = Box::into_raw(Box::new(info));
+
+        unsafe { napi_record_status(fn_storage.env, napi_ok) };
         let ret_handle = unsafe { (fn_storage.cb)(fn_storage.env, info_box) };
         let _ = unsafe { Box::from_raw(info_box) };
 
@@ -1234,6 +1359,12 @@ unsafe fn napi_create_function__impl(
     });
     let obj = crate::intrinsics::make_native(&name, move |rt, args| native(rt, args));
     let id = rt.alloc_object(obj);
+
+    let proto_id = rt.alloc_object(Object::new_ordinary());
+    rt.obj_mut(proto_id)
+        .set_own_internal("constructor".into(), Value::Object(id));
+    rt.obj_mut(id)
+        .set_own_internal("prototype".into(), Value::Object(proto_id));
     let _ = storage;
     *result = env.push_handle(Value::Object(id));
     napi_ok
@@ -1285,6 +1416,9 @@ unsafe fn napi_call_function__impl(
     result: *mut napi_value,
 ) -> napi_status {
     let env = owner_env_mut!(env, "napi_call_function");
+    if let Some(st) = env.teardown_status() {
+        return st;
+    }
     let recv_v = env.get_handle(recv).cloned().unwrap_or(Value::Undefined);
     let func_v = match env.get_handle(func) {
         Some(v) => v.clone(),
@@ -1371,10 +1505,6 @@ unsafe fn napi_create_reference__impl(
     result: *mut napi_ref,
 ) -> napi_status {
     check_arg!(result);
-    if initial_refcount == 0 {
-
-        return napi_generic_failure;
-    }
     let env_ptr = env;
 
     let env = owner_env_mut!(env, "napi_create_reference");
@@ -1382,8 +1512,13 @@ unsafe fn napi_create_reference__impl(
         Some(v) => v.clone(),
         None => return napi_invalid_arg,
     };
+
+    if env.module_api_version < 10 && !matches!(v, Value::Object(_) | Value::Symbol(_)) {
+        return napi_invalid_arg;
+    }
     let slot = env.refs.len();
     env.refs.push(Some(v));
+    env.set_ref_weak(slot, initial_refcount == 0);
     let handle = Box::into_raw(Box::new(NapiRefHandle {
         slot,
         env: env_ptr,
@@ -1402,6 +1537,7 @@ unsafe fn napi_delete_reference__impl(env: napi_env, r: napi_ref) -> napi_status
     if handle.slot < env.refs.len() {
         env.refs[handle.slot] = None;
     }
+    env.weak_ref_slots.remove(&handle.slot);
     napi_ok
 }
 
@@ -1409,9 +1545,10 @@ unsafe fn napi_reference_ref__impl(env: napi_env, r: napi_ref, result: *mut u32)
     if r.is_null() {
         return napi_invalid_arg;
     }
-    let _env = owner_env_mut!(env, "napi_reference_ref");
+    let env = owner_env_mut!(env, "napi_reference_ref");
     let h = &mut *r;
     h.count += 1;
+    env.set_ref_weak(h.slot, false);
     if !result.is_null() {
         *result = h.count;
     }
@@ -1422,10 +1559,14 @@ unsafe fn napi_reference_unref__impl(env: napi_env, r: napi_ref, result: *mut u3
     if r.is_null() {
         return napi_invalid_arg;
     }
-    let _env = owner_env_mut!(env, "napi_reference_unref");
+    let env = owner_env_mut!(env, "napi_reference_unref");
     let h = &mut *r;
-    if h.count > 0 {
-        h.count -= 1;
+    if h.count == 0 {
+        return napi_generic_failure;
+    }
+    h.count -= 1;
+    if h.count == 0 {
+        env.set_ref_weak(h.slot, true);
     }
     if !result.is_null() {
         *result = h.count;
@@ -1444,12 +1585,11 @@ unsafe fn napi_get_reference_value__impl(
     }
     let env = owner_env_mut!(env, "napi_get_reference_value");
     let h = &*r;
-    let v = env
-        .refs
-        .get(h.slot)
-        .and_then(|o| o.clone())
-        .unwrap_or(Value::Undefined);
-    *result = env.push_handle(v);
+    *result = match env.refs.get(h.slot).and_then(|o| o.clone()) {
+        Some(v) => env.push_handle(v),
+
+        None => std::ptr::null_mut(),
+    };
     napi_ok
 }
 
@@ -1459,8 +1599,204 @@ unsafe fn napi_get_last_error_info__impl(
 ) -> napi_status {
     check_arg!(result);
     let env = env_mut!(env);
+    let code = env.last_error_info.error_code;
+
+    if env.last_error_code != code || env.last_error_msg.as_bytes().is_empty() {
+        env.last_error_info.error_message = napi_status_message(code);
+    }
     *result = &env.last_error_info as *const _;
     napi_ok
+}
+
+unsafe fn napi_prop_op(
+    env: &mut NapiEnv,
+    op: &str,
+    args: Vec<Value>,
+) -> Result<Value, napi_status> {
+    if let Some(st) = env.teardown_status() {
+        return Err(st);
+    }
+    let rt = &mut *env.rt;
+    let (Some(Value::Object(obj)), Some(key)) = (args.first(), args.get(1)) else {
+        return Err(napi_invalid_arg);
+    };
+    let obj = *obj;
+    let is_proxy = matches!(rt.proxy_target_handler_checked(obj), Ok(Some(_)) | Err(_));
+    let fast_key = match key {
+        Value::String(s) if !is_proxy => Some(s.as_str().to_string()),
+        Value::Number(n) if !is_proxy => {
+            Some(crate::abstract_ops::to_string(&Value::Number(*n)).to_string())
+        }
+        _ => None,
+    };
+    match (op, fast_key) {
+        ("set", Some(k)) => {
+            rt.object_set(obj, k, args.get(2).cloned().unwrap_or(Value::Undefined));
+            Ok(Value::Boolean(true))
+        }
+        ("has", Some(k)) => Ok(Value::Boolean(rt.has_property(obj, &k))),
+        ("hasOwn", Some(k)) => Ok(Value::Boolean(rt.obj(obj).has_own_str(&k))),
+        ("hasOwn", None) => hx_call(env, "Object", "hasOwn", args),
+        (m, _) => hx_call(env, "Reflect", m, args),
+    }
+}
+
+unsafe fn napi_get_prop(
+    env: &mut NapiEnv,
+    object: rusty_js_gc::ObjectId,
+    key: Value,
+) -> Result<Value, napi_status> {
+    if let Some(st) = env.teardown_status() {
+        return Err(st);
+    }
+    let rt = &mut *env.rt;
+    let is_proxy = matches!(
+        rt.proxy_target_handler_checked(object),
+        Ok(Some(_)) | Err(_)
+    );
+    let fast_key = match &key {
+        Value::String(s) if !is_proxy => Some(s.as_str().to_string()),
+        Value::Number(n) if !is_proxy => {
+            Some(crate::abstract_ops::to_string(&Value::Number(*n)).to_string())
+        }
+        _ => None,
+    };
+    match fast_key {
+        Some(k) => rt
+            .read_property(object, &k)
+            .map_err(|e| napi_coerce_threw(env, e)),
+        None => hx_call(env, "Reflect", "get", vec![Value::Object(object), key]),
+    }
+}
+
+unsafe fn napi_instanceof_op(
+    env: &mut NapiEnv,
+    object: napi_value,
+    constructor: napi_value,
+    out: *mut bool,
+) -> napi_status {
+    let (Some(o), Some(c)) = (
+        env.get_handle(object).cloned(),
+        env.get_handle(constructor).cloned(),
+    ) else {
+        return napi_invalid_arg;
+    };
+    let rt = &mut *env.rt;
+    if !rt.is_callable(&c) {
+        let e = napi_realm_error(
+            rt,
+            "TypeError",
+            Value::String(Rc::new(crate::value::JsString::from(
+                "Constructor must be a function",
+            ))),
+            None,
+        );
+        env.pending_exception = Some(e);
+        return napi_function_expected;
+    }
+    match rt.instanceof_operator(&o, &c) {
+        Ok(b) => {
+            *out = b;
+            napi_ok
+        }
+        Err(e) => napi_coerce_threw(env, e),
+    }
+}
+
+fn napi_basic_finalizer_violation() -> ! {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(
+        err,
+        "FATAL ERROR: Finalizer is calling a function that may affect GC state. \
+         The finalizers are run directly from GC and must not affect GC state. \
+         Use `node_api_post_finalizer` from inside of the finalizer to work around this issue. \
+         It schedules the call as a new task in the event loop."
+    );
+    let _ = err.flush();
+    std::process::abort();
+}
+
+unsafe fn napi_coerce_threw(env: &mut NapiEnv, e: crate::RuntimeError) -> napi_status {
+
+    let rt = &mut *env.rt;
+    let js = |m: &str| Value::String(Rc::new(crate::value::JsString::from(m)));
+    env.pending_exception = Some(match e {
+        crate::RuntimeError::Thrown(v) => v,
+        crate::RuntimeError::TypeError(m) => napi_realm_error(rt, "TypeError", js(&m), None),
+        crate::RuntimeError::RangeError(m) => napi_realm_error(rt, "RangeError", js(&m), None),
+        crate::RuntimeError::ReferenceError(m) => {
+            napi_realm_error(rt, "ReferenceError", js(&m), None)
+        }
+        crate::RuntimeError::SyntaxError(m) => napi_realm_error(rt, "SyntaxError", js(&m), None),
+        other => napi_realm_error(rt, "Error", js(&format!("{other:?}")), None),
+    });
+    napi_pending_exception
+}
+
+unsafe fn napi_coerce_type_error(env: &mut NapiEnv, msg: &str) -> napi_status {
+    let rt = &mut *env.rt;
+    let e = napi_realm_error(
+        rt,
+        "TypeError",
+        Value::String(Rc::new(crate::value::JsString::from(msg))),
+        None,
+    );
+    env.pending_exception = Some(e);
+    napi_pending_exception
+}
+
+fn napi_status_message(code: napi_status) -> *const c_char {
+    const MESSAGES: [&[u8]; 24] = [
+        b"\0",
+        b"Invalid argument\0",
+        b"An object was expected\0",
+        b"A string was expected\0",
+        b"A string or symbol was expected\0",
+        b"A function was expected\0",
+        b"A number was expected\0",
+        b"A boolean was expected\0",
+        b"An array was expected\0",
+        b"Unknown failure\0",
+        b"An exception is pending\0",
+        b"The async work item was cancelled\0",
+        b"napi_escape_handle already called on scope\0",
+        b"Invalid handle scope usage\0",
+        b"Invalid callback scope usage\0",
+        b"Thread-safe function queue is full\0",
+        b"Thread-safe function handle is closing\0",
+        b"A bigint was expected\0",
+        b"A date was expected\0",
+        b"An arraybuffer was expected\0",
+        b"A detachable arraybuffer was expected\0",
+        b"Main thread would deadlock\0",
+        b"External buffers are not allowed\0",
+        b"Cannot run JavaScript\0",
+    ];
+    match usize::try_from(code).ok().and_then(|i| MESSAGES.get(i)) {
+        Some(_) if code == napi_ok => std::ptr::null(),
+        Some(m) => m.as_ptr() as *const c_char,
+        None => std::ptr::null(),
+    }
+}
+
+unsafe fn napi_record_status(env: napi_env, status: napi_status) -> napi_status {
+    if env.is_null() {
+        return status;
+    }
+    let env = &mut *env;
+    if env.last_error_code == status
+        && status != napi_ok
+        && !env.last_error_msg.as_bytes().is_empty()
+    {
+
+        return status;
+    }
+    env.last_error_code = status;
+    env.last_error_msg = std::ffi::CString::default();
+    env.last_error_info.error_code = status;
+    env.last_error_info.error_message = napi_status_message(status);
+    status
 }
 
 unsafe fn napi_open_handle_scope__impl(
@@ -1519,14 +1855,19 @@ unsafe fn napi_escape_handle__impl(
     if saved > env.handles.len() {
         return napi_invalid_arg;
     }
+    let scope_pos = env.scopes.iter().rposition(|s| *s == saved);
+    if scope_pos.is_none() && env.scopes.iter().any(|s| *s == saved + 1) {
+
+        return napi_escape_called_twice;
+    }
+    if let Some(i) = scope_pos {
+        env.scopes[i] = saved + 1;
+    }
     let escaped_index = saved;
     if escaped_index == env.handles.len() {
         env.handles.push(Some(v));
     } else {
         env.handles[escaped_index] = Some(v);
-    }
-    if let Some(scope_saved) = env.scopes.iter_mut().rfind(|s| **s == saved) {
-        *scope_saved = saved + 1;
     }
     *result = (escaped_index + 1) as napi_value;
     napi_ok
@@ -1638,6 +1979,10 @@ unsafe fn napi_define_properties__impl(
     property_count: usize,
     properties: *const napi_property_descriptor,
 ) -> napi_status {
+
+    if object.is_null() || (property_count > 0 && properties.is_null()) {
+        return napi_invalid_arg;
+    }
     let env_ptr = env;
     let env = owner_env_mut!(env, "napi_define_properties");
     let target = match env.get_handle(object) {
@@ -1645,20 +1990,65 @@ unsafe fn napi_define_properties__impl(
         _ => return napi_object_expected,
     };
     let rt = &mut *env.rt;
+    let is_proxy = matches!(
+        rt.proxy_target_handler_checked(target),
+        Ok(Some(_)) | Err(_)
+    );
     for i in 0..property_count {
         let d = &*properties.add(i);
+        let key_value = if d.utf8name.is_null() && !d.name.is_null() {
+            env.get_handle(d.name).cloned()
+        } else {
+            None
+        };
         let name = if !d.utf8name.is_null() {
             CStr::from_ptr(d.utf8name).to_string_lossy().into_owned()
-        } else if !d.name.is_null() {
-            match env.get_handle(d.name) {
-                Some(v) => crate::abstract_ops::to_string(v).as_str().to_string(),
-                None => continue,
+        } else if let Some(v) = &key_value {
+            match v {
+                Value::Symbol(_) => String::new(),
+                v => crate::abstract_ops::to_string(v).as_str().to_string(),
             }
         } else {
             continue;
         };
         let desc = napi_property_descriptor_value(env_ptr, d, &name);
-        rt.obj_mut(target).insert_str(name, desc);
+        let symbol_key = matches!(key_value, Some(Value::Symbol(_)));
+        if is_proxy || symbol_key {
+
+            let key = match key_value {
+                Some(k) => k,
+                None => Value::String(Rc::new(crate::value::JsString::from(name))),
+            };
+            let rt = &mut *env.rt;
+            let dobj = rt.alloc_object(Object::new_ordinary());
+            let b = |x: bool| Value::Boolean(x);
+            match (&desc.getter, &desc.setter) {
+                (None, None) => {
+                    rt.object_set(dobj, "value".into(), desc.value.clone());
+                    rt.object_set(dobj, "writable".into(), b(desc.writable));
+                }
+                (g, st) => {
+                    if let Some(g) = g {
+                        rt.object_set(dobj, "get".into(), g.clone());
+                    }
+                    if let Some(st) = st {
+                        rt.object_set(dobj, "set".into(), st.clone());
+                    }
+                }
+            }
+            rt.object_set(dobj, "enumerable".into(), b(desc.enumerable));
+            rt.object_set(dobj, "configurable".into(), b(desc.configurable));
+            if let Err(st) = hx_call(
+                env,
+                "Reflect",
+                "defineProperty",
+                vec![Value::Object(target), key, Value::Object(dobj)],
+            ) {
+                return st;
+            }
+            continue;
+        }
+        (&mut *env.rt).obj_mut(target).insert_str(name, desc);
     }
     napi_ok
 }
@@ -1672,6 +2062,27 @@ macro_rules! env_mut_or_null {
     }};
 }
 
+unsafe fn napi_realm_error(
+    rt: &mut Runtime,
+    name: &str,
+    message: Value,
+    code: Option<Value>,
+) -> Value {
+    let ctor = rt.global_get(name);
+    let err = match rt.construct(ctor, vec![message.clone()]) {
+        Ok(v) => v,
+        Err(_) => {
+            let id = rt.alloc_object(Object::new_ordinary());
+            rt.object_set(id, "message".into(), message);
+            Value::Object(id)
+        }
+    };
+    if let (Value::Object(id), Some(code)) = (&err, code) {
+        rt.object_set(*id, "code".into(), code);
+    }
+    err
+}
+
 unsafe fn make_error_obj(
     env: napi_env,
     msg: napi_value,
@@ -1680,23 +2091,47 @@ unsafe fn make_error_obj(
 ) -> napi_value {
     let env_ref = env_mut_or_null!(env);
     let rt = &mut *env_ref.rt;
-    let id = rt.alloc_object(Object::new_ordinary());
-    if !msg.is_null() {
-        if let Some(v) = env_ref.get_handle(msg).cloned() {
-            rt.object_set(id, "message".into(), v);
-        }
-    }
-    if !code.is_null() {
-        if let Some(v) = env_ref.get_handle(code).cloned() {
-            rt.object_set(id, "code".into(), v);
-        }
-    }
-    rt.object_set(
-        id,
-        "name".into(),
-        Value::String(Rc::new(crate::value::JsString::from(name))),
+    let message = if msg.is_null() {
+        Value::Undefined
+    } else {
+        env_ref.get_handle(msg).cloned().unwrap_or(Value::Undefined)
+    };
+    let code = if code.is_null() {
+        None
+    } else {
+        env_ref.get_handle(code).cloned()
+    };
+    let err = napi_realm_error(rt, name, message, code);
+    env_ref.push_handle(err)
+}
+
+unsafe fn napi_throw_error_ctor__impl(
+    env: &mut NapiEnv,
+    code: *const c_char,
+    msg: *const c_char,
+    name: &str,
+) -> napi_status {
+    let m = if msg.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(msg).to_string_lossy().into_owned()
+    };
+    let code = if code.is_null() {
+        None
+    } else {
+        Some(Value::String(Rc::new(crate::value::JsString::from(
+            CStr::from_ptr(code).to_string_lossy().into_owned(),
+        ))))
+    };
+    let rt = &mut *env.rt;
+    let err = napi_realm_error(
+        rt,
+        name,
+        Value::String(Rc::new(crate::value::JsString::from(m))),
+        code,
     );
-    env_ref.push_handle(Value::Object(id))
+    env.pending_exception = Some(err);
+    napi_ok
 }
 
 unsafe fn napi_create_symbol__impl(
@@ -1731,7 +2166,44 @@ unsafe fn napi_get_value_string_latin1__impl(
     result: *mut usize,
 ) -> napi_status {
 
-    napi_get_value_string_utf8(env, value, buf, bufsize, result)
+    if value.is_null() {
+        return napi_invalid_arg;
+    }
+    if buf.is_null()
+        && result.is_null()
+        && !env.is_null()
+        && matches!((*env).get_handle(value), Some(Value::String(_)))
+    {
+        return napi_invalid_arg;
+    }
+
+    let env = env_mut!(env);
+    let s = match env.get_handle(value) {
+        Some(Value::String(s)) => s.clone(),
+        _ => return napi_string_expected,
+    };
+    let units = s.code_units();
+    if buf.is_null() {
+        if !result.is_null() {
+            *result = units.len();
+        }
+        return napi_ok;
+    }
+    if bufsize == 0 {
+        if !result.is_null() {
+            *result = 0;
+        }
+        return napi_ok;
+    }
+    let n = units.len().min(bufsize - 1);
+    for (i, u) in units.iter().take(n).enumerate() {
+        *buf.add(i) = (*u & 0xff) as u8 as c_char;
+    }
+    *buf.add(n) = 0;
+    if !result.is_null() {
+        *result = n;
+    }
+    napi_ok
 }
 
 unsafe fn napi_get_value_string_utf16__impl(
@@ -1741,6 +2213,17 @@ unsafe fn napi_get_value_string_utf16__impl(
     bufsize: usize,
     result: *mut usize,
 ) -> napi_status {
+
+    if value.is_null() {
+        return napi_invalid_arg;
+    }
+    if buf.is_null()
+        && result.is_null()
+        && !env.is_null()
+        && matches!((*env).get_handle(value), Some(Value::String(_)))
+    {
+        return napi_invalid_arg;
+    }
     let env = env_mut!(env);
     let s = match env.get_handle(value) {
         Some(Value::String(s)) => s.clone(),
@@ -1799,13 +2282,43 @@ unsafe fn napi_create_bigint_uint64__impl(
 }
 
 unsafe fn napi_create_bigint_words__impl(
-    _env: napi_env,
-    _sign_bit: i32,
-    _word_count: usize,
-    _words: *const u64,
-    _result: *mut napi_value,
+    env: napi_env,
+    sign_bit: i32,
+    word_count: usize,
+    words: *const u64,
+    result: *mut napi_value,
 ) -> napi_status {
-    napi_generic_failure
+    check_arg!(result);
+    let env = owner_env_mut!(env, "napi_create_bigint_words");
+
+    if word_count > i32::MAX as usize || (word_count > 0 && words.is_null()) {
+        return napi_invalid_arg;
+    }
+
+    if word_count > (1usize << 24) {
+        let e = napi_realm_error(
+            &mut *env.rt,
+            "RangeError",
+            Value::String(Rc::new(crate::value::JsString::from(
+                "Maximum BigInt size exceeded",
+            ))),
+            None,
+        );
+        env.pending_exception = Some(e);
+        return napi_pending_exception;
+    }
+    let mut be = Vec::with_capacity(word_count * 8);
+    for i in (0..word_count).rev() {
+        be.extend_from_slice(&(*words.add(i)).to_be_bytes());
+    }
+    let mag = crate::bigint::JsBigInt::from_be_bytes(&be);
+    let v = if sign_bit != 0 && !mag.is_zero() {
+        mag.neg()
+    } else {
+        mag
+    };
+    *result = env.push_handle(Value::BigInt(Rc::new(v)));
+    napi_ok
 }
 
 unsafe fn napi_get_value_bigint_int64__impl(
@@ -1814,19 +2327,19 @@ unsafe fn napi_get_value_bigint_int64__impl(
     result: *mut i64,
     lossless: *mut bool,
 ) -> napi_status {
-    if result.is_null() {
+    if result.is_null() || lossless.is_null() || value.is_null() {
         return napi_invalid_arg;
     }
     let env = env_mut!(env);
     match env.get_handle(value) {
         Some(Value::BigInt(b)) => {
-            *result = b.to_f64() as i64;
-            if !lossless.is_null() {
-                *lossless = true;
-            }
+
+            let v = b.to_u64_wrapping() as i64;
+            *result = v;
+            *lossless = crate::bigint::JsBigInt::from_i64(v) == **b;
             napi_ok
         }
-        _ => napi_number_expected,
+        _ => 17,
     }
 }
 
@@ -1836,30 +2349,66 @@ unsafe fn napi_get_value_bigint_uint64__impl(
     result: *mut u64,
     lossless: *mut bool,
 ) -> napi_status {
-    if result.is_null() {
+    if result.is_null() || lossless.is_null() || value.is_null() {
         return napi_invalid_arg;
     }
     let env = env_mut!(env);
     match env.get_handle(value) {
         Some(Value::BigInt(b)) => {
-            *result = b.to_f64() as u64;
-            if !lossless.is_null() {
-                *lossless = true;
-            }
+            let v = b.to_u64_wrapping();
+            *result = v;
+            *lossless = crate::bigint::JsBigInt::from_u64(v) == **b;
             napi_ok
         }
-        _ => napi_number_expected,
+        _ => 17,
     }
 }
 
 unsafe fn napi_get_value_bigint_words__impl(
-    _env: napi_env,
-    _value: napi_value,
-    _sign_bit: *mut i32,
-    _word_count: *mut usize,
-    _words: *mut u64,
+    env: napi_env,
+    value: napi_value,
+    sign_bit: *mut i32,
+    word_count: *mut usize,
+    words: *mut u64,
 ) -> napi_status {
-    napi_generic_failure
+    if word_count.is_null() || value.is_null() {
+        return napi_invalid_arg;
+    }
+    let env = env_mut!(env);
+    let b = match env.get_handle(value) {
+        Some(Value::BigInt(b)) => b.clone(),
+        _ => return 17,
+    };
+
+    let be = b.to_be_bytes();
+    let mut le_words: Vec<u64> = Vec::new();
+    let mut end = be.len();
+    while end > 0 {
+        let start = end.saturating_sub(8);
+        let mut w = 0u64;
+        for &byte in &be[start..end] {
+            w = (w << 8) | byte as u64;
+        }
+        le_words.push(w);
+        end = start;
+    }
+    if le_words.is_empty() {
+        le_words.push(0);
+    }
+    if words.is_null() {
+        *word_count = le_words.len();
+        return napi_ok;
+    }
+    if sign_bit.is_null() {
+        return napi_invalid_arg;
+    }
+    let n = (*word_count).min(le_words.len());
+    for (i, w) in le_words.iter().take(n).enumerate() {
+        *words.add(i) = *w;
+    }
+    *sign_bit = if b.is_negative() { 1 } else { 0 };
+    *word_count = n;
+    napi_ok
 }
 
 unsafe fn napi_create_arraybuffer__impl(
@@ -1894,6 +2443,7 @@ unsafe fn napi_create_arraybuffer__impl(
             data: vec![0u8; byte_length],
             detached: false,
             untransferable: false,
+            immutable: false,
             shared: None,
         },
     );
@@ -1912,37 +2462,14 @@ unsafe fn napi_create_dataview__impl(
     result: *mut napi_value,
 ) -> napi_status {
     check_arg!(result);
+    check_arg!(arraybuffer);
     let env = owner_env_mut!(env, "napi_create_dataview");
-    let buf_id = match env.get_handle(arraybuffer) {
-        Some(Value::Object(id)) => *id,
+    let buf = match env.get_handle(arraybuffer) {
+        Some(v @ Value::Object(id)) if (*env.rt).array_buffers.contains_key(id) => v.clone(),
+        Some(Value::Object(_)) => return napi_invalid_arg,
         _ => return napi_object_expected,
     };
-    let rt = &mut *env.rt;
-    if !rt.array_buffers.contains_key(&buf_id) {
-        return napi_invalid_arg;
-    }
-    let dv_proto = match rt.global_get("DataView") {
-        Value::Object(c) => match rt.object_get(c, "prototype") {
-            Value::Object(p) => Some(p),
-            _ => None,
-        },
-        _ => None,
-    };
-    let mut o = Object::new_ordinary();
-    o.proto = dv_proto;
-    let id = rt.alloc_object(o);
-    rt.register_typed_array_view(
-        id,
-        crate::interp::TypedArrayViewRecord {
-            buffer: buf_id,
-            byte_offset,
-            fixed_length: Some(length),
-            bytes_per_element: 1,
-            element_kind: "DataView".into(),
-        },
-    );
-    *result = env.push_handle(Value::Object(id));
-    napi_ok
+    napi_construct_view(env, "DataView", buf, byte_offset, length, result)
 }
 
 fn napi_typedarray_ctor_name(type_: napi_typedarray_type) -> Option<(&'static str, usize)> {
@@ -1968,6 +2495,8 @@ fn napi_typedarray_ctor_name(type_: napi_typedarray_type) -> Option<(&'static st
         Some(("BigInt64Array", 8))
     } else if type_ == napi_biguint64_array {
         Some(("BigUint64Array", 8))
+    } else if type_ == napi_float16_array {
+        Some(("Float16Array", 2))
     } else {
         None
     }
@@ -1982,49 +2511,43 @@ unsafe fn napi_create_typedarray__impl(
     result: *mut napi_value,
 ) -> napi_status {
     check_arg!(result);
+    check_arg!(arraybuffer);
     let env = owner_env_mut!(env, "napi_create_typedarray");
-    let Some((ctor_name, bytes_per_element)) = napi_typedarray_ctor_name(type_) else {
+    let Some((ctor_name, _bytes_per_element)) = napi_typedarray_ctor_name(type_) else {
         return napi_invalid_arg;
     };
-    let buf_id = match env.get_handle(arraybuffer) {
-        Some(Value::Object(id)) => *id,
+    let buf = match env.get_handle(arraybuffer) {
+        Some(v @ Value::Object(id)) if (*env.rt).array_buffers.contains_key(id) => v.clone(),
         _ => return napi_invalid_arg,
     };
+
+    napi_construct_view(env, ctor_name, buf, byte_offset, length, result)
+}
+
+unsafe fn napi_construct_view(
+    env: &mut NapiEnv,
+    ctor_name: &str,
+    buffer: Value,
+    byte_offset: usize,
+    length: usize,
+    result: *mut napi_value,
+) -> napi_status {
     let rt = &mut *env.rt;
-    let Some(buffer) = rt.array_buffers.get(&buf_id) else {
-        return napi_invalid_arg;
-    };
-    let Some(byte_len) = length.checked_mul(bytes_per_element) else {
-        return napi_invalid_arg;
-    };
-    let Some(end) = byte_offset.checked_add(byte_len) else {
-        return napi_invalid_arg;
-    };
-    if byte_offset % bytes_per_element != 0 || end > buffer.byte_len() {
-        return napi_invalid_arg;
+    let ctor = rt.global_get(ctor_name);
+    match rt.construct(
+        ctor,
+        vec![
+            buffer,
+            Value::Number(byte_offset as f64),
+            Value::Number(length as f64),
+        ],
+    ) {
+        Ok(v) => {
+            *result = env.push_handle(v);
+            napi_ok
+        }
+        Err(e) => napi_coerce_threw(env, e),
     }
-    let view_proto = match rt.global_get(ctor_name) {
-        Value::Object(c) => match rt.object_get(c, "prototype") {
-            Value::Object(p) => Some(p),
-            _ => None,
-        },
-        _ => None,
-    };
-    let mut o = Object::new_ordinary();
-    o.proto = view_proto;
-    let id = rt.alloc_object(o);
-    rt.register_typed_array_view(
-        id,
-        crate::interp::TypedArrayViewRecord {
-            buffer: buf_id,
-            byte_offset,
-            fixed_length: Some(length),
-            bytes_per_element,
-            element_kind: ctor_name.into(),
-        },
-    );
-    *result = env.push_handle(Value::Object(id));
-    napi_ok
 }
 
 unsafe fn napi_run_script__impl(
@@ -2033,8 +2556,12 @@ unsafe fn napi_run_script__impl(
     result: *mut napi_value,
 ) -> napi_status {
     check_arg!(result);
+    check_arg!(script);
     let env = owner_env_mut!(env, "napi_run_script");
     let script_v = env.get_handle(script).cloned().unwrap_or(Value::Undefined);
+    if !matches!(script_v, Value::String(_)) {
+        return napi_string_expected;
+    }
     let rt = &mut *env.rt;
     let eval = rt.global_get("eval");
     match rt.call_function(eval, Value::Undefined, vec![script_v]) {
@@ -2094,6 +2621,7 @@ unsafe fn create_buffer_from_bytes(
             data: bytes,
             detached: false,
             untransferable: false,
+            immutable: false,
             shared: None,
         },
     );
@@ -2101,7 +2629,7 @@ unsafe fn create_buffer_from_bytes(
         *result_data = rt.array_buffers.get_mut(&ab_id).unwrap().data.as_mut_ptr() as *mut c_void;
     }
 
-    let buf_proto = match rt.global_get("Buffer") {
+    let buf_proto = match rt.global_get_binding("Buffer") {
         Value::Object(c) => match rt.object_get(c, "prototype") {
             Value::Object(p) => Some(p),
             _ => None,
@@ -2109,14 +2637,11 @@ unsafe fn create_buffer_from_bytes(
         _ => None,
     };
     let mut vo = Object::new_ordinary();
-    vo.set_own_internal(
-        "__kind".into(),
-        Value::String(Rc::new(crate::value::JsString::from("Uint8Array"))),
-    );
-    vo.set_own_internal(
-        "__ta_kind".into(),
-        Value::String(Rc::new(crate::value::JsString::from("Uint8Array"))),
-    );
+    let uint8array_kind = Value::String(Rc::new(crate::value::JsString::from("Uint8Array")));
+    vo.set_own_internal_batch([
+        ("__kind", uint8array_kind.clone()),
+        ("__ta_kind", uint8array_kind),
+    ]);
     vo.is_buffer = true;
     vo.proto = buf_proto;
     let view_id = rt.alloc_object(vo);
@@ -2189,21 +2714,19 @@ fn canonicalize_napi_return_buffer_like(rt: &mut Runtime, value: Value) -> Value
             data: bytes,
             detached: false,
             untransferable: false,
+            immutable: false,
             shared: None,
         },
     );
     {
         let o = rt.obj_mut(id);
         o.is_buffer = true;
-        o.set_own_internal(
-            "__kind".into(),
-            Value::String(Rc::new(crate::value::JsString::from("Uint8Array"))),
-        );
-        o.set_own_internal(
-            "__ta_kind".into(),
-            Value::String(Rc::new(crate::value::JsString::from("Uint8Array"))),
-        );
-        o.set_own_internal("__is_buffer__".into(), Value::Boolean(true));
+        let uint8array_kind = Value::String(Rc::new(crate::value::JsString::from("Uint8Array")));
+        o.set_own_internal_batch([
+            ("__kind", uint8array_kind.clone()),
+            ("__ta_kind", uint8array_kind),
+            ("__is_buffer__", Value::Boolean(true)),
+        ]);
     }
     rt.register_typed_array_view(
         id,
@@ -2233,7 +2756,23 @@ unsafe fn napi_create_external_buffer__impl(
     } else {
         std::slice::from_raw_parts(data as *const u8, length).to_vec()
     };
-    create_buffer_from_bytes(env, bytes, std::ptr::null_mut(), result)
+    let st = create_buffer_from_bytes(env, bytes, std::ptr::null_mut(), result);
+    if st == napi_ok {
+
+        if let Some(Value::Object(id)) = env.get_handle(*result).cloned() {
+            napi_attach_finalizer(env, id, data, _finalize_cb, _finalize_hint);
+
+            if !_finalize_cb.is_null() {
+                let rt = &mut *env.rt;
+                if let Some(buf) = rt.typed_array_views.get(&id).map(|v| v.buffer) {
+                    if let Some(rec) = rt.array_buffers.get_mut(&buf) {
+                        rec.untransferable = true;
+                    }
+                }
+            }
+        }
+    }
+    st
 }
 
 unsafe fn napi_get_arraybuffer_info__impl(
@@ -2242,23 +2781,33 @@ unsafe fn napi_get_arraybuffer_info__impl(
     data: *mut *mut c_void,
     byte_length: *mut usize,
 ) -> napi_status {
+    check_arg!(value);
     let env = owner_env_mut!(env, "napi_get_arraybuffer_info");
     let id = match env.get_handle(value) {
         Some(Value::Object(id)) => *id,
         _ => return napi_invalid_arg,
     };
-    let rt = &*env.rt;
+    let rt = &mut *env.rt;
+
+    let Some(rec) = rt.array_buffers.get_mut(&id) else {
+        return napi_invalid_arg;
+    };
+    let len = rec.byte_length;
+    let ptr = if rec.detached {
+        std::ptr::null_mut()
+    } else if let Some(shared) = &rec.shared {
+        shared
+            .lock()
+            .map(|mut v| v.as_mut_ptr() as *mut c_void)
+            .unwrap_or(std::ptr::null_mut())
+    } else {
+        rec.data.as_mut_ptr() as *mut c_void
+    };
     if !data.is_null() {
-        *data = match rt.object_get(id, "__ab_data") {
-            Value::Number(n) => n as usize as *mut c_void,
-            _ => std::ptr::null_mut(),
-        };
+        *data = ptr;
     }
     if !byte_length.is_null() {
-        *byte_length = match rt.object_get(id, "byteLength") {
-            Value::Number(n) => n as usize,
-            _ => 0,
-        };
+        *byte_length = if rec.detached { 0 } else { len };
     }
     napi_ok
 }
@@ -2294,6 +2843,7 @@ unsafe fn napi_create_external__impl(
     let id = rt.alloc_object(Object::new_ordinary());
     rt.obj_mut(id)
         .set_own_internal("__external_ptr".into(), Value::Number(data as usize as f64));
+    napi_attach_finalizer(env, id, data, _finalize_cb, _finalize_hint);
     *result = env.push_handle(Value::Object(id));
     napi_ok
 }
@@ -2321,18 +2871,57 @@ unsafe fn napi_get_value_external__impl(
 
 unsafe fn napi_add_finalizer__impl(
     env: napi_env,
-    _object: napi_value,
-    _native_object: *mut c_void,
-    _finalize_cb: *mut c_void,
-    _finalize_hint: *mut c_void,
+    object: napi_value,
+    native_object: *mut c_void,
+    finalize_cb: *mut c_void,
+    finalize_hint: *mut c_void,
     result: *mut napi_ref,
 ) -> napi_status {
-
-    if !result.is_null() {
-        *result = std::ptr::null_mut();
+    check_arg!(object);
+    if finalize_cb.is_null() {
+        return napi_invalid_arg;
     }
-    let _ = env;
+    let env_ptr = env;
+    let env = owner_env_mut!(env, "napi_add_finalizer");
+    let id = match env.get_handle(object) {
+        Some(Value::Object(id)) => *id,
+        _ => return napi_invalid_arg,
+    };
+    napi_attach_finalizer(env, id, native_object, finalize_cb, finalize_hint);
+    if !result.is_null() {
+
+        let slot = env.refs.len();
+        env.refs.push(Some(Value::Object(id)));
+        env.set_ref_weak(slot, true);
+        *result = Box::into_raw(Box::new(NapiRefHandle {
+            slot,
+            env: env_ptr,
+            count: 0,
+        }));
+    }
     napi_ok
+}
+
+unsafe fn napi_attach_finalizer(
+    env: &mut NapiEnv,
+    id: rusty_js_gc::ObjectId,
+    data: *mut c_void,
+    finalize_cb: *mut c_void,
+    hint: *mut c_void,
+) {
+    if finalize_cb.is_null() {
+        return;
+    }
+    env.attached_finalizers
+        .entry(id.0)
+        .or_default()
+        .push(NapiWrappedNative {
+            native: data as usize,
+            finalizer: Some(std::mem::transmute::<*mut c_void, napi_finalize>(
+                finalize_cb,
+            )),
+            hint: hint as usize,
+        });
 }
 
 unsafe fn napi_adjust_external_memory__impl(
@@ -2346,12 +2935,25 @@ unsafe fn napi_adjust_external_memory__impl(
     napi_ok
 }
 
-unsafe fn napi_object_freeze__impl(_env: napi_env, _object: napi_value) -> napi_status {
-    napi_ok
+unsafe fn napi_integrity_level(env: napi_env, object: napi_value, method: &str) -> napi_status {
+    check_arg!(object);
+    let env = owner_env_mut!(env, "napi_object_integrity");
+    let o = match env.get_handle(object) {
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => return napi_object_expected,
+    };
+    match hx_call(env, "Object", method, vec![o]) {
+        Ok(_) => napi_ok,
+        Err(st) => st,
+    }
 }
 
-unsafe fn napi_object_seal__impl(_env: napi_env, _object: napi_value) -> napi_status {
-    napi_ok
+unsafe fn napi_object_freeze__impl(env: napi_env, object: napi_value) -> napi_status {
+    napi_integrity_level(env, object, "freeze")
+}
+
+unsafe fn napi_object_seal__impl(env: napi_env, object: napi_value) -> napi_status {
+    napi_integrity_level(env, object, "seal")
 }
 
 unsafe fn napi_get_new_target__impl(
@@ -2378,19 +2980,43 @@ unsafe fn napi_get_property_names__impl(
     object: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    if result.is_null() {
-        return napi_invalid_arg;
-    }
-    let env = owner_env_mut!(env, "napi_get_property_names");
-    let id = match env.get_handle(object) {
+
+    check_arg!(result);
+    check_arg!(object);
+    let env_ref = owner_env_mut!(env, "napi_get_property_names");
+    let mut cur = match env_ref.get_handle(object) {
         Some(Value::Object(id)) => *id,
         _ => return napi_object_expected,
     };
-    let rt = &mut *env.rt;
-
-    let keys = rt.ordinary_own_enumerable_string_keys(id);
+    let rt = &mut *env_ref.rt;
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if matches!(rt.proxy_target_handler_checked(cur), Ok(Some(_)) | Err(_)) {
+            return napi_get_all_property_names__st(env, object, 0, (1 << 1) | (1 << 4), 1, result);
+        }
+        let own_keys = match rt.ordinary_own_enumerable_string_keys_interruptible(cur) {
+            Ok(keys) => keys,
+            Err(error) => return napi_coerce_threw(env_ref, error),
+        };
+        for k in own_keys {
+            if let Err(error) = rt.native_loop_safepoint() {
+                return napi_coerce_threw(env_ref, error);
+            }
+            if seen.insert(k.clone()) {
+                keys.push(k);
+            }
+        }
+        match rt.obj(cur).proto {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
     let arr = rt.alloc_object(Object::new_array());
     for (i, k) in keys.iter().enumerate() {
+        if let Err(error) = rt.native_loop_safepoint() {
+            return napi_coerce_threw(env_ref, error);
+        }
         rt.object_set(
             arr,
             i.to_string(),
@@ -2398,23 +3024,35 @@ unsafe fn napi_get_property_names__impl(
         );
     }
     rt.object_set(arr, "length".into(), Value::Number(keys.len() as f64));
-    *result = env.push_handle(Value::Object(arr));
+    *result = env_ref.push_handle(Value::Object(arr));
     napi_ok
 }
 
 unsafe fn napi_add_env_cleanup_hook__impl(
-    _env: napi_env,
-    _fun: *mut c_void,
-    _arg: *mut c_void,
+    env: napi_env,
+    fun: *mut c_void,
+    arg: *mut c_void,
 ) -> napi_status {
+    check_arg!(fun);
+    let env = env_mut!(env);
+    env.cleanup_hooks.push((fun as usize, arg as usize));
     napi_ok
 }
 
 unsafe fn napi_remove_env_cleanup_hook__impl(
-    _env: napi_env,
-    _fun: *mut c_void,
-    _arg: *mut c_void,
+    env: napi_env,
+    fun: *mut c_void,
+    arg: *mut c_void,
 ) -> napi_status {
+    check_arg!(fun);
+    let env = env_mut!(env);
+    if let Some(i) = env
+        .cleanup_hooks
+        .iter()
+        .rposition(|h| *h == (fun as usize, arg as usize))
+    {
+        env.cleanup_hooks.remove(i);
+    }
     napi_ok
 }
 
@@ -2503,6 +3141,7 @@ unsafe fn napi_coerce_to_object__impl(
         return napi_invalid_arg;
     }
     let env_ref = env_mut!(env);
+    check_arg!(value);
     let v = env_ref
         .get_handle(value)
         .cloned()
@@ -2510,11 +3149,16 @@ unsafe fn napi_coerce_to_object__impl(
 
     let out = match v {
         Value::Object(_) => v,
+        Value::Undefined | Value::Null => {
+            return napi_coerce_type_error(env_ref, "Cannot convert undefined or null to object");
+        }
         other => {
             let rt = &mut *env_ref.rt;
-            let id = rt.alloc_object(Object::new_ordinary());
-            rt.object_set(id, "__value".into(), other);
-            Value::Object(id)
+            let ctor = rt.global_get("Object");
+            match rt.call_function(ctor, Value::Undefined, vec![other]) {
+                Ok(o) => o,
+                Err(e) => return napi_coerce_threw(env_ref, e),
+            }
         }
     };
     *result = env_ref.push_handle(out);
@@ -3703,7 +4347,10 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
     arraybuffer: *mut napi_value,
     byte_offset: *mut usize,
 ) -> napi_status {
-    napi_get_typedarray_info__impl(env, value, type_, length, data, arraybuffer, byte_offset)
+    napi_record_status(
+        env,
+        napi_get_typedarray_info__impl(env, value, type_, length, data, arraybuffer, byte_offset),
+    )
 }
 
 #[no_mangle]
@@ -3715,7 +4362,10 @@ pub unsafe extern "C" fn napi_create_typedarray(
     byte_offset: usize,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_create_typedarray__impl(env, type_, length, arraybuffer, byte_offset, result)
+    napi_record_status(
+        env,
+        napi_create_typedarray__impl(env, type_, length, arraybuffer, byte_offset, result),
+    )
 }
 
 #[no_mangle]
@@ -3727,7 +4377,10 @@ pub unsafe extern "C" fn napi_create_external_buffer(
     finalize_hint: *mut c_void,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_create_external_buffer__impl(env, length, data, finalize_cb, finalize_hint, result)
+    napi_record_status(
+        env,
+        napi_create_external_buffer__impl(env, length, data, finalize_cb, finalize_hint, result),
+    )
 }
 
 #[no_mangle]
@@ -3737,7 +4390,10 @@ pub unsafe extern "C" fn napi_set_instance_data(
     finalize_cb: Option<napi_finalize>,
     finalize_hint: *mut c_void,
 ) -> napi_status {
-    napi_set_instance_data__impl(env, data, finalize_cb, finalize_hint)
+    napi_record_status(
+        env,
+        napi_set_instance_data__impl(env, data, finalize_cb, finalize_hint),
+    )
 }
 
 #[no_mangle]
@@ -3745,7 +4401,7 @@ pub unsafe extern "C" fn napi_get_instance_data(
     env: napi_env,
     data: *mut *mut c_void,
 ) -> napi_status {
-    napi_get_instance_data__impl(env, data)
+    napi_record_status(env, napi_get_instance_data__impl(env, data))
 }
 
 #[no_mangle]
@@ -3753,7 +4409,7 @@ pub unsafe extern "C" fn napi_get_uv_event_loop(
     env: napi_env,
     loop_: *mut *mut c_void,
 ) -> napi_status {
-    napi_get_uv_event_loop__impl(env, loop_)
+    napi_record_status(env, napi_get_uv_event_loop__impl(env, loop_))
 }
 
 #[no_mangle]
@@ -3762,23 +4418,30 @@ pub unsafe extern "C" fn napi_fatal_error(
     location_len: usize,
     message: *const c_char,
     message_len: usize,
-) {
-    let slice_to_string = |ptr: *const c_char, len: usize| -> String {
+) -> ! {
+
+    let text = |ptr: *const c_char, len: usize| -> String {
         if ptr.is_null() {
-            return String::new();
+            String::new()
+        } else if len == usize::MAX {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        } else {
+            String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)).into_owned()
         }
-        let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
-        String::from_utf8_lossy(bytes).into_owned()
     };
-    let loc = slice_to_string(location, location_len);
-    let msg = slice_to_string(message, message_len);
-    if loc.is_empty() {
-        panic!("napi_fatal_error: {msg}");
-    }
-    if msg.is_empty() {
-        panic!("napi_fatal_error: {loc}");
-    }
-    panic!("napi_fatal_error: {loc}: {msg}");
+    let loc = text(location, location_len);
+    let msg = text(message, message_len);
+
+    use std::io::Write;
+    let line = if loc.is_empty() {
+        format!("FATAL ERROR: {msg}")
+    } else {
+        format!("FATAL ERROR: {loc} {msg}")
+    };
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+    std::process::abort();
 }
 
 #[no_mangle]
@@ -3786,11 +4449,10 @@ pub unsafe extern "C" fn napi_module_register(module: *mut napi_module) {
     if module.is_null() {
         return;
     }
-    let Some(register) = (*module).nm_register_func else {
-        return;
-    };
+
+    let register = (*module).nm_register_func.map(|f| f as usize).unwrap_or(0);
     if let Ok(mut pending) = PENDING_NAPI_MODULE_REGISTER.lock() {
-        *pending = Some(register as usize);
+        *pending = Some(register);
     }
 }
 
@@ -3804,8 +4466,8 @@ unsafe fn napi_define_class__impl(
     properties: *const napi_property_descriptor,
     result: *mut napi_value,
 ) -> napi_status {
-    let _ = length;
-    if result.is_null() {
+
+    if result.is_null() || utf8name.is_null() || (property_count > 0 && properties.is_null()) {
         return napi_invalid_arg;
     }
     let ctor = match ctor {
@@ -3813,11 +4475,7 @@ unsafe fn napi_define_class__impl(
         None => return napi_invalid_arg,
     };
     let env_ref = env_mut!(env);
-    let name = if utf8name.is_null() {
-        "".into()
-    } else {
-        CStr::from_ptr(utf8name).to_string_lossy().into_owned()
-    };
+    let name = napi_name_with_length(utf8name, length);
 
     let env_ptr = env;
     let storage = std::rc::Rc::new(NapiCallbackStorage {
@@ -3836,6 +4494,8 @@ unsafe fn napi_define_class__impl(
             new_target: rt.current_new_target.clone(),
         };
         let info_box = Box::into_raw(Box::new(info));
+
+        unsafe { napi_record_status(storage2.env, napi_ok) };
         let ret_handle = unsafe { (storage2.cb)(storage2.env, info_box) };
         let _ = unsafe { Box::from_raw(info_box) };
         if let Some(exc) = env.pending_exception.take() {
@@ -3893,6 +4553,14 @@ unsafe fn napi_wrap__impl(
         Some(Value::Object(id)) => *id,
         _ => return napi_object_expected,
     };
+    if !result.is_null() && finalize_cb.is_null() {
+
+        return napi_invalid_arg;
+    }
+    if env_ref.wrapped.contains_key(&id.0) {
+
+        return napi_invalid_arg;
+    }
     let finalizer = if finalize_cb.is_null() {
         None
     } else {
@@ -3900,30 +4568,23 @@ unsafe fn napi_wrap__impl(
             finalize_cb,
         ))
     };
-    if let Some(previous) = env_ref.wrapped.insert(
+    env_ref.wrapped.insert(
         id.0,
         NapiWrappedNative {
             native: native as usize,
             finalizer,
             hint: finalize_hint as usize,
         },
-    ) {
-        if let Some(finalizer) = previous.finalizer {
-            finalizer(
-                env,
-                previous.native as *mut c_void,
-                previous.hint as *mut c_void,
-            );
-        }
-    }
+    );
     if !result.is_null() {
 
         let slot = env_ref.refs.len();
         env_ref.refs.push(Some(Value::Object(id)));
+        env_ref.set_ref_weak(slot, true);
         let handle = Box::into_raw(Box::new(NapiRefHandle {
             slot,
             env,
-            count: 1,
+            count: 0,
         }));
         *result = handle;
     }
@@ -3943,11 +4604,11 @@ unsafe fn napi_unwrap__impl(
         Some(Value::Object(id)) => *id,
         _ => return napi_object_expected,
     };
-    *result = env_ref
-        .wrapped
-        .get(&id.0)
-        .map(|entry| entry.native as *mut c_void)
-        .unwrap_or(std::ptr::null_mut());
+
+    match env_ref.wrapped.get(&id.0) {
+        Some(entry) => *result = entry.native as *mut c_void,
+        None => return napi_invalid_arg,
+    }
     napi_ok
 }
 
@@ -3956,23 +4617,18 @@ unsafe fn napi_remove_wrap__impl(
     object: napi_value,
     result: *mut *mut c_void,
 ) -> napi_status {
-    if result.is_null() {
-        return napi_invalid_arg;
-    }
     let env_ref = env_mut!(env);
     let id = match env_ref.get_handle(object) {
         Some(Value::Object(id)) => *id,
         _ => return napi_object_expected,
     };
-    *result = match env_ref.wrapped.remove(&id.0) {
-        Some(entry) => {
-            if let Some(finalizer) = entry.finalizer {
-                finalizer(env, entry.native as *mut c_void, entry.hint as *mut c_void);
-            }
-            entry.native as *mut c_void
-        }
-        None => std::ptr::null_mut(),
+
+    let Some(entry) = env_ref.wrapped.remove(&id.0) else {
+        return napi_invalid_arg;
     };
+    if !result.is_null() {
+        *result = entry.native as *mut c_void;
+    }
     napi_ok
 }
 
@@ -3980,16 +4636,49 @@ unsafe fn napi_get_version__impl(_env: napi_env, result: *mut u32) -> napi_statu
     if result.is_null() {
         return napi_invalid_arg;
     }
-    *result = 8;
+    *result = 10;
     napi_ok
 }
 
-unsafe fn napi_get_node_version__impl(_env: napi_env, result: *mut *const c_void) -> napi_status {
+#[repr(C)]
+pub struct napi_node_version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub release: *const c_char,
+}
+unsafe impl Sync for napi_node_version {}
+unsafe impl Send for napi_node_version {}
 
-    static VERSION: [u32; 3] = [20, 10, 0];
-    if !result.is_null() {
-        *result = &VERSION as *const _ as *const c_void;
-    }
+unsafe fn napi_get_node_version__impl(env: napi_env, result: *mut *const c_void) -> napi_status {
+    check_arg!(result);
+    let env = env_mut!(env);
+
+    static VERSION: std::sync::OnceLock<napi_node_version> = std::sync::OnceLock::new();
+    let rt = &mut *env.rt;
+    let version = match rt.global_get_binding("process") {
+        Value::Object(p) => match rt.read_property(p, "version") {
+            Ok(Value::String(s)) => s.as_str().to_string(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    let v = VERSION.get_or_init(|| {
+        let core = version
+            .trim_start_matches('v')
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let mut it = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        napi_node_version {
+            major: it.next().unwrap_or(0),
+            minor: it.next().unwrap_or(0),
+            patch: it.next().unwrap_or(0),
+            release: b"node\0".as_ptr() as *const c_char,
+        }
+    });
+    *result = v as *const napi_node_version as *const c_void;
     napi_ok
 }
 
@@ -4064,8 +4753,8 @@ unsafe fn napi_queue_async_work__impl(env: napi_env, work: *mut NapiAsyncWork) -
     }
     let env_ref = &mut *env;
     let rt = &mut *env_ref.rt;
-    let inbox = rt.host_completion_inbox.clone();
-    let keepalive = rt.napi_keepalive.clone();
+    let inbox = rt.host_completion_inbox_handle();
+    let keepalive = rt.napi_state.keepalive_handle();
     let wake = rt.agent_wake_handle();
     let w = &mut *work;
     if w.queued {
@@ -4098,6 +4787,8 @@ unsafe fn napi_queue_async_work__impl(env: napi_env, work: *mut NapiAsyncWork) -
         let work_local = work_ptr;
         let keepalive = keepalive_for_thread;
         let status: napi_status = {
+
+            let _slot = uv_pool_acquire();
             unsafe {
                 (execute_local.0)(env_local.0, data_local.0);
             }
@@ -4186,6 +4877,16 @@ pub struct NapiTsfn {
     keepalive_active: std::sync::atomic::AtomicBool,
 
     keepalive_counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+
+    finalize_cb: Option<napi_finalize>,
+    finalize_data: SendPtr<c_void>,
+
+    max_queue_size: usize,
+    queue: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+
+    closing: std::sync::atomic::AtomicBool,
+
+    finalized: std::sync::atomic::AtomicBool,
 }
 
 unsafe fn napi_create_threadsafe_function__impl(
@@ -4218,7 +4919,7 @@ unsafe fn napi_create_threadsafe_function__impl(
         Some(other) => format!("{other:?}"),
         None => "<unnamed>".to_string(),
     };
-    let keepalive_counter = (&*env_ref.rt).napi_keepalive.clone();
+    let keepalive_counter = (&*env_ref.rt).napi_state.keepalive_handle();
 
     let prev_keepalive = keepalive_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -4234,6 +4935,18 @@ unsafe fn napi_create_threadsafe_function__impl(
         active: std::sync::atomic::AtomicBool::new(true),
         keepalive_active: std::sync::atomic::AtomicBool::new(true),
         keepalive_counter,
+        finalize_cb: if _thread_finalize_cb.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, napi_finalize>(
+                _thread_finalize_cb,
+            ))
+        },
+        finalize_data: SendPtr(_thread_finalize_data),
+        max_queue_size: _max_queue_size,
+        queue: std::sync::Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
+        closing: std::sync::atomic::AtomicBool::new(false),
+        finalized: std::sync::atomic::AtomicBool::new(false),
     });
     if std::env::var_os("CRUFT_NAPI_TRACE_KEEPALIVE").is_some() {
         eprintln!(
@@ -4251,19 +4964,45 @@ unsafe fn napi_create_threadsafe_function__impl(
 unsafe fn napi_call_threadsafe_function__impl(
     tsfn: napi_threadsafe_function,
     data: *mut c_void,
-    _mode: napi_threadsafe_function_call_mode,
+    mode: napi_threadsafe_function_call_mode,
 ) -> napi_status {
     if tsfn.is_null() {
         return napi_invalid_arg;
     }
     let tsfn_ref = &*tsfn;
+    if tsfn_ref.closing.load(std::sync::atomic::Ordering::SeqCst) {
+        return 16;
+    }
     if !tsfn_ref.active.load(std::sync::atomic::Ordering::SeqCst) {
         return napi_generic_failure;
     }
+    if tsfn_ref.max_queue_size > 0 {
+        let (lock, cv) = &*tsfn_ref.queue;
+        let mut queued = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *queued >= tsfn_ref.max_queue_size {
+            if matches!(
+                mode,
+                napi_threadsafe_function_call_mode::napi_tsfn_nonblocking
+            ) {
+                return 15;
+            }
+            if tsfn_ref.closing.load(std::sync::atomic::Ordering::SeqCst)
+                || !tsfn_ref.active.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return 16;
+            }
+            queued = cv
+                .wait_timeout(queued, std::time::Duration::from_millis(50))
+                .map(|r| r.0)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+        *queued += 1;
+    }
+    let queue_slot = (tsfn_ref.max_queue_size > 0).then(|| tsfn_ref.queue.clone());
     let env_send = tsfn_ref.env;
     let env_ref = &mut *env_send.0;
     let rt = &*env_ref.rt;
-    let inbox = rt.host_completion_inbox.clone();
+    let inbox = rt.host_completion_inbox_handle();
     let wake = rt.agent_wake_handle();
     let func_slot = tsfn_ref.func_ref_slot;
     let has_func = tsfn_ref.has_func;
@@ -4281,6 +5020,13 @@ unsafe fn napi_call_threadsafe_function__impl(
     let data_for_job = data_send;
     let call_js_for_job = call_js;
     let job: NapiMainJob = Box::new(move |_rt: &mut Runtime| {
+        if let Some(q) = &queue_slot {
+            let (lock, cv) = &**q;
+            if let Ok(mut queued) = lock.lock() {
+                *queued = queued.saturating_sub(1);
+            }
+            cv.notify_all();
+        }
         let env_local = env_for_job;
         let ctx_local = context_for_job;
         let data_local = data_for_job;
@@ -4298,6 +5044,21 @@ unsafe fn napi_call_threadsafe_function__impl(
         if let Some(cb) = cb_local {
             unsafe {
                 (cb.0)(env_local.0, func_handle, ctx_local.0, data_local.0);
+            }
+        } else if !func_handle.is_null() {
+
+            unsafe {
+                let mut undefined = std::ptr::null_mut();
+                napi_get_undefined(env_local.0, &mut undefined);
+                let mut ignored = std::ptr::null_mut();
+                napi_call_function__impl(
+                    env_local.0,
+                    undefined,
+                    func_handle,
+                    0,
+                    std::ptr::null(),
+                    &mut ignored,
+                );
             }
         }
     });
@@ -4331,12 +5092,22 @@ unsafe fn napi_acquire_threadsafe_function__impl(tsfn: napi_threadsafe_function)
 
 unsafe fn napi_release_threadsafe_function__impl(
     tsfn: napi_threadsafe_function,
-    _mode: napi_threadsafe_function_release_mode,
+    mode: napi_threadsafe_function_release_mode,
 ) -> napi_status {
     if tsfn.is_null() {
         return napi_invalid_arg;
     }
     let t = &*tsfn;
+    if t.finalized.load(std::sync::atomic::Ordering::SeqCst) {
+        return napi_ok;
+    }
+    let abort = matches!(mode, napi_threadsafe_function_release_mode::napi_tsfn_abort);
+    if abort {
+
+        t.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.queue.1.notify_all();
+        t.ref_count.store(1, std::sync::atomic::Ordering::SeqCst);
+    }
     let prev = t
         .ref_count
         .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -4351,6 +5122,45 @@ unsafe fn napi_release_threadsafe_function__impl(
     if prev == 1 {
 
         t.active.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(fin) = t.finalize_cb {
+            if t.finalized.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return napi_ok;
+            }
+            let had_keepalive = t
+                .keepalive_active
+                .compare_exchange(
+                    true,
+                    false,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok();
+            if !had_keepalive {
+
+                t.keepalive_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let env_send = t.env;
+            let data = t.finalize_data;
+            let ctx = t.context;
+            let fin = SendFn(fin);
+            let ka = t.keepalive_counter.clone();
+            let rt = &*(*env_send.0).rt;
+            let inbox = rt.host_completion_inbox_handle();
+            let wake = rt.agent_wake_handle();
+            let job: NapiMainJob = Box::new(move |_rt: &mut Runtime| {
+                let (env_send, data, ctx, fin) = (env_send, data, ctx, fin);
+                unsafe { (fin.0)(env_send.0, data.0, ctx.0) };
+                ka.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            Runtime::enqueue_host_completion_to(&inbox, job);
+            let (lock, cv) = &*wake;
+            if let Ok(mut g) = lock.lock() {
+                *g = g.wrapping_add(1);
+                cv.notify_all();
+            }
+            return napi_ok;
+        }
         if t.keepalive_active
             .compare_exchange(
                 true,
@@ -4464,10 +5274,10 @@ pub fn drain_main_inbox(rt: &mut Runtime) -> usize {
 }
 
 pub fn has_pending(rt: &Runtime) -> bool {
-    let keepalive = rt.napi_keepalive.load(std::sync::atomic::Ordering::SeqCst);
+    let keepalive = rt.napi_state.keepalive_count();
     if std::env::var_os("CRUFT_NAPI_TRACE_KEEPALIVE").is_some() && keepalive > 0 {
         let inbox_len = rt
-            .host_completion_inbox
+            .host_completion_inbox_handle()
             .lock()
             .map(|q| q.len())
             .unwrap_or(0);
@@ -4551,6 +5361,7 @@ fn napi_typedarray_kind(kind: &str) -> Option<napi_typedarray_type> {
         "Float64Array" => Some(napi_float64_array),
         "BigInt64Array" => Some(napi_bigint64_array),
         "BigUint64Array" => Some(napi_biguint64_array),
+        "Float16Array" => Some(napi_float16_array),
         _ => None,
     }
 }
@@ -4583,8 +5394,13 @@ unsafe fn napi_get_typedarray_info__impl(
         let Some(buf) = rt.array_buffers.get(&view.buffer) else {
             return napi_invalid_arg;
         };
-        let ptr = if buf.detached || buf.shared.is_some() || view.byte_offset > buf.data.len() {
+        let ptr = if buf.detached || view.byte_offset > buf.byte_len() {
             std::ptr::null_mut()
+        } else if let Some(shared) = &buf.shared {
+            shared
+                .lock()
+                .map(|mut v| v.as_mut_ptr().add(view.byte_offset) as *mut c_void)
+                .unwrap_or(std::ptr::null_mut())
         } else {
             buf.data.as_ptr().add(view.byte_offset) as *mut c_void
         };
@@ -4697,6 +5513,9 @@ unsafe fn napi_create_string_utf16__impl(
     result: *mut napi_value,
 ) -> napi_status {
     check_arg!(result);
+    if (str.is_null() && length != 0) || (length != usize::MAX && length > i32::MAX as usize) {
+        return napi_invalid_arg;
+    }
     let env = env_mut!(env);
     let s = if str.is_null() {
         String::new()
@@ -4768,9 +5587,20 @@ unsafe fn napi_check_object_type_tag__impl(
 
 pub fn load_napi_module(rt: &mut Runtime, path: &str) -> Result<Value, crate::RuntimeError> {
 
-    let lib = unsafe { rusty_host_dylib::Library::open(path) }.map_err(|e| {
-        crate::RuntimeError::TypeError(format_native_addon_dlopen_error(path, &e.to_string()))
-    })?;
+    let lib = match unsafe { rusty_host_dylib::Library::open(path) } {
+        Ok(lib) => lib,
+        Err(e) => {
+            let message = format_native_addon_dlopen_error(path, &e.to_string());
+            let error = crate::intrinsics::make_error_instance(rt, "Error", &message)
+                .ok_or_else(|| crate::RuntimeError::TypeError(message.clone()))?;
+            rt.object_set(
+                error,
+                "code".into(),
+                Value::String(Rc::new(crate::value::JsString::from("ERR_DLOPEN_FAILED"))),
+            );
+            return Err(crate::RuntimeError::Thrown(Value::Object(error)));
+        }
+    };
 
     let init_addr: usize = match unsafe { lib.symbol(b"napi_register_module_v1") } {
         Ok(sym) => sym as usize,
@@ -4792,23 +5622,52 @@ pub fn load_napi_module(rt: &mut Runtime, path: &str) -> Result<Value, crate::Ru
             }
         },
     };
-    rt.napi_libs.push(lib);
+    rt.napi_state.push_library(lib);
+    if init_addr == 0 {
+
+        return Err(napi_load_error(rt, "Module has no declared entry point."));
+    }
     let init: unsafe extern "C" fn(napi_env, napi_value) -> napi_value =
         unsafe { std::mem::transmute(init_addr) };
 
     let exports_id = rt.alloc_object(Object::new_ordinary());
     let exports_v = Value::Object(exports_id);
+    uv_record_queue_target(rt);
     let mut env_box = NapiEnv::new(rt);
+    if let Some(version) = unsafe {
+        rt.napi_state
+            .last_library_symbol(b"node_api_module_get_api_version_v1")
+    } {
+        let get_version: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(version) };
+        env_box.module_api_version = unsafe { get_version() };
+    }
+
+    const NAPI_SUPPORTED_VERSION: i32 = 10;
+    if env_box.module_api_version > NAPI_SUPPORTED_VERSION && env_box.module_api_version != i32::MAX
+    {
+        let msg = format!(
+            "{path}: Module requires Node-API version {}, but this version of Node.js only supports version {NAPI_SUPPORTED_VERSION} add-ons.",
+            env_box.module_api_version
+        );
+        return Err(napi_load_error(rt, &msg));
+    }
+    let abs = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    env_box.module_file_name =
+        std::ffi::CString::new(napi_path_to_file_url(&abs)).unwrap_or_default();
     let env_ptr = &mut *env_box as *mut NapiEnv;
     let exports_handle = env_box.push_handle(exports_v.clone());
     let ret_handle = unsafe { init(env_ptr, exports_handle) };
     if let Some(exc) = env_box.pending_exception.take() {
+
+        rt.napi_state.push_env(env_box);
         return Err(crate::RuntimeError::Thrown(exc));
     }
     let final_exports = env_box.get_handle(ret_handle).cloned().unwrap_or(exports_v);
     let final_exports = canonicalize_napi_return_buffer_like(rt, final_exports);
 
-    rt.napi_envs.push(env_box);
+    rt.napi_state.push_env(env_box);
     Ok(final_exports)
 }
 
@@ -4818,7 +5677,7 @@ fn load_old_v8_module_from_symbol(
     lib: rusty_host_dylib::Library,
     init_addr: usize,
 ) -> Result<Value, crate::RuntimeError> {
-    rt.napi_libs.push(lib);
+    rt.napi_state.push_library(lib);
     let exports_id = rt.alloc_object(Object::new_ordinary());
     let exports_v = Value::Object(exports_id);
     let module_id = rt.alloc_object(Object::new_ordinary());
@@ -4848,6 +5707,26 @@ fn load_old_v8_module_from_symbol(
     };
     OLD_V8_STATE_PTR.store(0, Ordering::SeqCst);
     result
+}
+
+fn napi_path_to_file_url(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        let keep = b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b);
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn napi_load_error(rt: &mut Runtime, message: &str) -> crate::RuntimeError {
+    match crate::intrinsics::make_error_instance(rt, "Error", message) {
+        Some(e) => crate::RuntimeError::Thrown(Value::Object(e)),
+        None => crate::RuntimeError::TypeError(message.to_string()),
+    }
 }
 
 fn format_native_addon_dlopen_error(path: &str, err: &str) -> String {
@@ -5047,6 +5926,31 @@ pub static NAPI_KEEPALIVE: &[NapiSymPtr] = &[
     NapiSymPtr(napi_create_external as *const _),
     NapiSymPtr(napi_get_value_external as *const _),
     NapiSymPtr(napi_add_finalizer as *const _),
+    NapiSymPtr(node_api_post_finalizer as *const _),
+    NapiSymPtr(node_api_symbol_for as *const _),
+    NapiSymPtr(node_api_create_property_key_utf8 as *const _),
+    NapiSymPtr(node_api_create_property_key_latin1 as *const _),
+    NapiSymPtr(node_api_create_property_key_utf16 as *const _),
+    NapiSymPtr(node_api_create_external_string_latin1 as *const _),
+    NapiSymPtr(node_api_create_external_string_utf16 as *const _),
+    NapiSymPtr(node_api_create_syntax_error as *const _),
+    NapiSymPtr(node_api_throw_syntax_error as *const _),
+    NapiSymPtr(node_api_set_prototype as *const _),
+    NapiSymPtr(node_api_create_object_with_properties as *const _),
+    NapiSymPtr(napi_get_all_property_names as *const _),
+    NapiSymPtr(napi_create_external_arraybuffer as *const _),
+    NapiSymPtr(napi_is_detached_arraybuffer as *const _),
+    NapiSymPtr(napi_get_dataview_info as *const _),
+    NapiSymPtr(node_api_is_sharedarraybuffer as *const _),
+    NapiSymPtr(node_api_create_sharedarraybuffer as *const _),
+    NapiSymPtr(node_api_create_external_sharedarraybuffer as *const _),
+    NapiSymPtr(node_api_create_buffer_from_arraybuffer as *const _),
+    NapiSymPtr(node_api_get_module_file_name as *const _),
+    NapiSymPtr(napi_add_async_cleanup_hook as *const _),
+    NapiSymPtr(napi_remove_async_cleanup_hook as *const _),
+    NapiSymPtr(uv_sleep as *const _),
+    NapiSymPtr(uv_queue_work as *const _),
+    NapiSymPtr(uv_hrtime as *const _),
     NapiSymPtr(napi_adjust_external_memory as *const _),
     NapiSymPtr(napi_coerce_to_string as *const _),
     NapiSymPtr(napi_coerce_to_number as *const _),
@@ -5091,7 +5995,7 @@ mod tests {
     unsafe fn install_test_env(rt: &mut Runtime) -> napi_env {
         let mut env_box = NapiEnv::new(rt);
         let env_ptr = &mut *env_box as *mut NapiEnv;
-        rt.napi_envs.push(env_box);
+        rt.napi_state.push_env(env_box);
         env_ptr
     }
 
@@ -5585,16 +6489,14 @@ mod tests {
         let mut rt_a = Runtime::new_with_agent_id(AgentId::from_raw(1301));
         let mut rt_b = Runtime::new_with_agent_id(AgentId::from_raw(1302));
 
-        rt_b.napi_keepalive
-            .store(1, std::sync::atomic::Ordering::SeqCst);
+        rt_b.napi_state.set_keepalive_count_for_test(1);
         assert!(!has_pending(&rt_a));
         assert!(has_pending(&rt_b));
-        rt_b.napi_keepalive
-            .store(0, std::sync::atomic::Ordering::SeqCst);
+        rt_b.napi_state.set_keepalive_count_for_test(0);
 
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ran_for_job = ran.clone();
-        rt_b.napi_main_inbox
+        rt_b.napi_main_inbox_handle()
             .lock()
             .expect("rt_b N-API inbox lock")
             .push_back(Box::new(move |_rt: &mut Runtime| {
@@ -5806,7 +6708,7 @@ mod tests {
         assert!(env_box.pending_exception.is_none());
 
         let returned = env_box.get_handle(ret_handle).cloned().unwrap_or(exports_v);
-        rt.napi_envs.push(env_box);
+        rt.napi_state.push_env(env_box);
 
         let buffer_id = match returned {
             Value::Object(id) => id,
@@ -6024,10 +6926,7 @@ mod tests {
 
         assert!(state.completed, "complete callback did not run");
         assert_eq!(state.delete_status, napi_ok);
-        assert_eq!(
-            rt.napi_keepalive.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
+        assert_eq!(rt.napi_state.keepalive_count(), 0);
     }
 
     #[test]
@@ -6551,7 +7450,7 @@ mod tests {
         let object_id = rt.alloc_object(Object::new_ordinary());
         let object_h = unsafe { (&mut *env).push_handle(Value::Object(object_id)) };
         let raw_wrapped = 0x5678usize as *mut c_void;
-        let mut reference = std::ptr::null_mut();
+
         assert_eq!(
             unsafe {
                 napi_wrap__impl(
@@ -6560,12 +7459,11 @@ mod tests {
                     raw_wrapped,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &mut reference,
+                    std::ptr::null_mut(),
                 )
             },
             napi_ok
         );
-        assert!(!reference.is_null());
         let mut unwrapped = std::ptr::null_mut();
         assert_eq!(
             unsafe { napi_unwrap__impl(env, object_h, &mut unwrapped) },
@@ -6631,7 +7529,7 @@ mod tests {
     }
 
     #[test]
-    fn napi_wrap_finalizer_runs_once_on_remove_wrap() {
+    fn napi_remove_wrap_returns_native_without_finalizing() {
         let _guard = NAPI_WRAP_FINALIZER_TEST_LOCK.lock().unwrap();
         NAPI_WRAP_FINALIZER_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
         NAPI_WRAP_FINALIZER_DATA.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -6663,30 +7561,23 @@ mod tests {
             napi_ok
         );
         assert_eq!(removed, native);
+
         assert_eq!(
             NAPI_WRAP_FINALIZER_CALLS.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            NAPI_WRAP_FINALIZER_DATA.load(std::sync::atomic::Ordering::SeqCst),
-            native as usize
-        );
-        assert_eq!(
-            NAPI_WRAP_FINALIZER_HINT.load(std::sync::atomic::Ordering::SeqCst),
-            hint as usize
+            0
         );
 
         let mut unwrapped = std::ptr::null_mut();
         assert_eq!(
             unsafe { napi_unwrap__impl(env, object_h, &mut unwrapped) },
-            napi_ok
+            napi_invalid_arg
         );
         assert!(unwrapped.is_null());
 
         drop(rt);
         assert_eq!(
             NAPI_WRAP_FINALIZER_CALLS.load(std::sync::atomic::Ordering::SeqCst),
-            1
+            0
         );
     }
 
@@ -6765,6 +7656,12 @@ mod tests {
             (&mut *env).handles.clear();
         }
         assert_eq!(rt.collect(), 1);
+
+        assert_eq!(
+            NAPI_WRAP_FINALIZER_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        rt.drain_host_completion_inbox();
         assert_eq!(
             NAPI_WRAP_FINALIZER_CALLS.load(std::sync::atomic::Ordering::SeqCst),
             1
@@ -7083,27 +7980,27 @@ mod tests {
 
     #[test]
     fn napi_create_typedarray_registers_view_over_existing_arraybuffer() {
+
         let mut rt = Runtime::new();
-        let mut abo = Object::new_ordinary();
-        abo.set_own_internal(
-            "__kind".into(),
-            Value::String(Rc::new("ArrayBuffer".into())),
-        );
-        let backing_id = rt.alloc_object(abo);
-        rt.array_buffers.insert(
-            backing_id,
-            crate::interp::ArrayBufferRecord {
-                byte_length: 8,
-                max_byte_length: 8,
-                backing_epoch: 0,
-                data: vec![0, 0, 11, 0, 0, 44, 0, 0],
-                detached: false,
-                untransferable: false,
-                shared: None,
-            },
-        );
+        rt.install_intrinsics();
         let env = unsafe { install_test_env(&mut rt) };
-        let arraybuffer = unsafe { (&mut *env).push_handle(Value::Object(backing_id)) };
+        let mut data = std::ptr::null_mut();
+        let mut arraybuffer = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { napi_create_arraybuffer__impl(env, 8, &mut data, &mut arraybuffer) },
+            napi_ok
+        );
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                [0u8, 0, 11, 0, 0, 44, 0, 0].as_ptr(),
+                data as *mut u8,
+                8,
+            );
+        }
+        let backing_id = match unsafe { (&*env).get_handle(arraybuffer).cloned() } {
+            Some(Value::Object(id)) => id,
+            other => panic!("arraybuffer did not return object: {other:?}"),
+        };
 
         let mut view = std::ptr::null_mut();
         let status = unsafe {
@@ -7161,31 +8058,24 @@ mod tests {
     #[test]
     fn napi_create_typedarray_rejects_out_of_bounds_or_misaligned_view() {
         let mut rt = Runtime::new();
-        let backing_id = rt.alloc_object(Object::new_ordinary());
-        rt.array_buffers.insert(
-            backing_id,
-            crate::interp::ArrayBufferRecord {
-                byte_length: 8,
-                max_byte_length: 8,
-                backing_epoch: 0,
-                data: vec![0; 8],
-                detached: false,
-                untransferable: false,
-                shared: None,
-            },
-        );
+        rt.install_intrinsics();
         let env = unsafe { install_test_env(&mut rt) };
-        let arraybuffer = unsafe { (&mut *env).push_handle(Value::Object(backing_id)) };
+        let mut data = std::ptr::null_mut();
+        let mut arraybuffer = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { napi_create_arraybuffer__impl(env, 8, &mut data, &mut arraybuffer) },
+            napi_ok
+        );
 
         let mut view = std::ptr::null_mut();
         let status = unsafe {
             napi_create_typedarray__impl(env, napi_uint32_array, 2, arraybuffer, 2, &mut view)
         };
-        assert_eq!(status, napi_invalid_arg);
+        assert_eq!(status, napi_pending_exception);
         let status = unsafe {
             napi_create_typedarray__impl(env, napi_uint32_array, 3, arraybuffer, 0, &mut view)
         };
-        assert_eq!(status, napi_invalid_arg);
+        assert_eq!(status, napi_pending_exception);
     }
 
     #[test]

@@ -485,6 +485,8 @@ pub struct HpackDecoder {
     size: usize,
 
     max_size: usize,
+
+    pub last_never_indexed: Vec<String>,
 }
 
 fn entry_size(name: &str, value: &str) -> usize {
@@ -497,6 +499,7 @@ impl HpackDecoder {
             dynamic: std::collections::VecDeque::new(),
             size: 0,
             max_size: 4096,
+            last_never_indexed: Vec::new(),
         }
     }
 
@@ -545,6 +548,7 @@ impl HpackDecoder {
     }
 
     pub fn decode(&mut self, input: &[u8]) -> Result<Vec<(String, String)>, String> {
+        self.last_never_indexed.clear();
         let mut out = Vec::new();
         let mut pos = 0usize;
         while pos < input.len() {
@@ -565,7 +569,11 @@ impl HpackDecoder {
                 self.set_max_size(new_max);
             } else {
 
+                let never_indexed = first & 0x10 != 0;
                 let (name, value) = self.decode_literal(input, &mut pos, 4)?;
+                if never_indexed && !self.last_never_indexed.contains(&name) {
+                    self.last_never_indexed.push(name.clone());
+                }
                 out.push((name, value));
             }
         }
@@ -606,16 +614,32 @@ impl HpackEncoder {
     }
 
     pub fn encode(&mut self, headers: &[(String, String)]) -> Vec<u8> {
+        self.encode_with_sensitive(headers, &[])
+    }
+
+    pub fn encode_with_sensitive(
+        &mut self,
+        headers: &[(String, String)],
+        sensitive: &[String],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         for (name, value) in headers {
+            let never_indexed = hpack_never_indexed(name, value, sensitive);
 
-            out.push(0x00);
+            out.push(if never_indexed { 0x10 } else { 0x00 });
             let lname = name.to_ascii_lowercase();
             encode_string_raw(&mut out, lname.as_bytes());
             encode_string_raw(&mut out, value.as_bytes());
         }
         out
     }
+}
+
+pub fn hpack_never_indexed(name: &str, value: &str, sensitive: &[String]) -> bool {
+    (name.eq_ignore_ascii_case("cookie") && value.len() < 20)
+        || sensitive
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(name))
 }
 
 impl Default for HpackEncoder {
@@ -640,8 +664,7 @@ fn encode_integer(out: &mut Vec<u8>, value: usize, prefix_bits: u8, prefix: u8) 
 }
 
 fn encode_string_raw(out: &mut Vec<u8>, s: &[u8]) {
-    encode_integer(out, s.len(), 7, 0x00);
-    out.extend_from_slice(s);
+    out.extend_from_slice(&rusty_http2_hpack::encode_string(s));
 }
 
 #[cfg(test)]

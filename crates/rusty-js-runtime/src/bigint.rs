@@ -139,6 +139,13 @@ impl JsBigInt {
     }
 
     pub fn from_decimal(s: &str) -> Option<Self> {
+        Self::from_decimal_interruptible(s, || true)
+    }
+
+    pub fn from_decimal_interruptible(
+        s: &str,
+        mut continue_parsing: impl FnMut() -> bool,
+    ) -> Option<Self> {
         let s = s.trim();
         if s.is_empty() {
             return Some(Self::zero());
@@ -176,6 +183,9 @@ impl JsBigInt {
             }
             let mut i = 0;
             while i < bytes.len() {
+                if !continue_parsing() {
+                    return None;
+                }
                 let take = (bytes.len() - i).min(9);
                 let chunk: u32 = std::str::from_utf8(&bytes[i..i + take])
                     .ok()?
@@ -188,6 +198,9 @@ impl JsBigInt {
             }
         } else {
             for c in digits.bytes() {
+                if !continue_parsing() {
+                    return None;
+                }
                 let d = match (c, radix) {
                     (b'0'..=b'9', _) => (c - b'0') as u32,
                     (b'a'..=b'f', 16) => (c - b'a' + 10) as u32,
@@ -229,16 +242,50 @@ impl JsBigInt {
     }
 
     pub fn to_radix(&self, radix: u32) -> String {
+        self.to_radix_interruptible(radix, || true)
+            .expect("non-interruptible BigInt formatting")
+    }
+
+    pub fn to_radix_interruptible(
+        &self,
+        radix: u32,
+        mut continue_formatting: impl FnMut() -> bool,
+    ) -> Option<String> {
         if radix == 10 {
-            return self.to_decimal();
+            if self.is_zero() {
+                return Some("0".into());
+            }
+            let mut limbs = self.mag.clone();
+            let mut chunks: Vec<u32> = Vec::new();
+            while !mag_is_zero(&limbs) {
+                if !continue_formatting() {
+                    return None;
+                }
+                chunks.push(mag_div_small(&mut limbs, 1_000_000_000));
+            }
+            let mut out = String::new();
+            if self.sign < 0 {
+                out.push('-');
+            }
+            out.push_str(&format!("{}", chunks.pop().unwrap()));
+            for c in chunks.iter().rev() {
+                if !continue_formatting() {
+                    return None;
+                }
+                out.push_str(&format!("{:09}", c));
+            }
+            return Some(out);
         }
         assert!((2..=36).contains(&radix));
         if self.is_zero() {
-            return "0".into();
+            return Some("0".into());
         }
         let mut limbs = self.mag.clone();
         let mut digits: Vec<u32> = Vec::new();
         while !mag_is_zero(&limbs) {
+            if !continue_formatting() {
+                return None;
+            }
             let rem = mag_div_small(&mut limbs, radix);
             digits.push(rem);
         }
@@ -247,9 +294,12 @@ impl JsBigInt {
             out.push('-');
         }
         for d in digits.iter().rev() {
+            if !continue_formatting() {
+                return None;
+            }
             out.push(std::char::from_digit(*d, radix).unwrap());
         }
-        out
+        Some(out)
     }
 
     pub fn to_f64(&self) -> f64 {

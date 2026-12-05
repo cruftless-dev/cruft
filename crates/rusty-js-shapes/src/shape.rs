@@ -51,6 +51,14 @@ impl SmallOrLargeSlotMap {
         }
     }
 
+    fn get_index(&self, index: usize) -> Option<(&str, SlotIndex)> {
+        match self {
+            Self::Small(v) => v.iter().nth(index),
+            Self::Large(v, _) => v.get(index),
+        }
+        .map(|(name, slot)| (name.as_str(), *slot))
+    }
+
     fn push(&mut self, name: String) -> SlotIndex {
         let new_slot = self.len() as SlotIndex;
         match self {
@@ -205,6 +213,10 @@ impl Shape {
         self.slots.iter()
     }
 
+    pub fn slot_at(&self, index: usize) -> Option<(&str, SlotIndex)> {
+        self.slots.get_index(index)
+    }
+
     pub fn parent(self: &Rc<Shape>) -> Option<Rc<Shape>> {
         self.parent.as_ref().map(Rc::clone)
     }
@@ -292,6 +304,10 @@ mod tests {
         assert_eq!(path_a.slot_of("z"), Some(2));
         let names: Vec<&str> = path_a.iter_slots().map(|(n, _)| n).collect();
         assert_eq!(names, vec!["x", "y", "z"]);
+        assert_eq!(path_a.slot_at(0), Some(("x", 0)));
+        assert_eq!(path_a.slot_at(1), Some(("y", 1)));
+        assert_eq!(path_a.slot_at(2), Some(("z", 2)));
+        assert_eq!(path_a.slot_at(3), None);
     }
 
     #[test]
@@ -322,6 +338,13 @@ mod tests {
         let expected: Vec<String> = (0..(SLOTS_INLINE_CAP + 2))
             .map(|i| format!("p{}", i))
             .collect();
+        for (index, expected_name) in expected.iter().enumerate() {
+            assert_eq!(
+                cur.slot_at(index),
+                Some((expected_name.as_str(), index as SlotIndex))
+            );
+        }
+        assert_eq!(cur.slot_at(expected.len()), None);
         assert_eq!(names, expected);
     }
 

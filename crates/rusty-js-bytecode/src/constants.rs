@@ -81,10 +81,90 @@ const NARROW_OPERAND_SEED_STRINGS: &[&str] = &[
 pub struct FunctionConstantMetadata {
     pub display_name: String,
     pub function_length: u16,
+
+    pub parameter_count: u16,
+
+    pub source_fingerprint: u64,
+
+    pub source_byte_len: u32,
+
+    pub recipe_fingerprint: u64,
     pub is_async: bool,
     pub is_generator: bool,
     pub is_method: bool,
     pub strict: bool,
+}
+
+fn fnv1a_update(mut fingerprint: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        fingerprint ^= u64::from(*byte);
+        fingerprint = fingerprint.wrapping_mul(0x100000001b3);
+    }
+    fingerprint
+}
+
+fn eager_function_proto_structure_fingerprint(proto: &crate::compiler::FunctionProto) -> u64 {
+    let mut fingerprint = 0xcbf29ce484222325_u64;
+    fingerprint = fnv1a_update(fingerprint, b"eager-function-proto-v1");
+    fingerprint = fnv1a_update(fingerprint, &proto.params.to_le_bytes());
+    fingerprint = fnv1a_update(fingerprint, &proto.function_length.to_le_bytes());
+    fingerprint = fnv1a_update(fingerprint, proto.display_name.as_bytes());
+    fingerprint = fnv1a_update(fingerprint, &proto.bytecode);
+    for upvalue in &proto.upvalues {
+        match upvalue.source {
+            crate::compiler::UpvalueSource::Local(slot) => {
+                fingerprint = fnv1a_update(fingerprint, &[0]);
+                fingerprint = fnv1a_update(fingerprint, &slot.to_le_bytes());
+            }
+            crate::compiler::UpvalueSource::Upvalue(slot) => {
+                fingerprint = fnv1a_update(fingerprint, &[1]);
+                fingerprint = fnv1a_update(fingerprint, &slot.to_le_bytes());
+            }
+        }
+        fingerprint = fnv1a_update(fingerprint, upvalue.name.as_bytes());
+        fingerprint = fnv1a_update(fingerprint, &[u8::from(upvalue.is_fn_self_name)]);
+    }
+    for constant in proto.constants.entries() {
+        match constant {
+            Constant::Number(value) => {
+                fingerprint = fnv1a_update(fingerprint, &[2]);
+                fingerprint = fnv1a_update(fingerprint, &value.to_bits().to_le_bytes());
+            }
+            Constant::BigInt(value) => {
+                fingerprint = fnv1a_update(fingerprint, &[3]);
+                fingerprint = fnv1a_update(fingerprint, value.as_bytes());
+            }
+            Constant::String(value) => {
+                fingerprint = fnv1a_update(fingerprint, &[4]);
+                fingerprint = fnv1a_update(fingerprint, value.as_bytes());
+            }
+            Constant::WtfString(value) => {
+                fingerprint = fnv1a_update(fingerprint, &[5]);
+                for code_unit in value {
+                    fingerprint = fnv1a_update(fingerprint, &code_unit.to_le_bytes());
+                }
+            }
+            Constant::Regex { body, flags } => {
+                fingerprint = fnv1a_update(fingerprint, &[6]);
+                fingerprint = fnv1a_update(fingerprint, body.as_bytes());
+                fingerprint = fnv1a_update(fingerprint, flags.as_bytes());
+            }
+            Constant::Function(inner) => {
+                fingerprint = fnv1a_update(fingerprint, &[7]);
+                fingerprint = fnv1a_update(fingerprint, &inner.params.to_le_bytes());
+                fingerprint = fnv1a_update(fingerprint, inner.display_name.as_bytes());
+                fingerprint = fnv1a_update(fingerprint, &inner.bytecode);
+            }
+            Constant::LazyFunction(inner) => {
+                let metadata = inner.metadata();
+                fingerprint = fnv1a_update(fingerprint, &[8]);
+                fingerprint = fnv1a_update(fingerprint, &metadata.parameter_count.to_le_bytes());
+                fingerprint = fnv1a_update(fingerprint, metadata.display_name.as_bytes());
+                fingerprint = fnv1a_update(fingerprint, &metadata.recipe_fingerprint.to_le_bytes());
+            }
+        }
+    }
+    fingerprint
 }
 
 impl FunctionConstantMetadata {
@@ -92,6 +172,10 @@ impl FunctionConstantMetadata {
         Self {
             display_name: proto.display_name.clone(),
             function_length: proto.function_length,
+            parameter_count: proto.params,
+            source_fingerprint: 0,
+            source_byte_len: 0,
+            recipe_fingerprint: eager_function_proto_structure_fingerprint(proto),
             is_async: proto.is_async,
             is_generator: proto.is_generator,
             is_method: proto.is_method,
@@ -115,6 +199,10 @@ impl Default for FunctionConstantMetadata {
         Self {
             display_name: String::new(),
             function_length: 0,
+            parameter_count: 0,
+            source_fingerprint: 0,
+            source_byte_len: 0,
+            recipe_fingerprint: 0,
             is_async: false,
             is_generator: false,
             is_method: false,
@@ -126,6 +214,8 @@ impl Default for FunctionConstantMetadata {
 pub struct LazyFunctionConstant {
     metadata: FunctionConstantMetadata,
     captures: Vec<crate::compiler::UpvalueDescriptor>,
+
+    capture_binding_origins: Vec<Option<crate::compiler::BindingOrigin>>,
     cache: Rc<
         RefCell<Option<Result<Rc<crate::compiler::FunctionProto>, crate::compiler::CompileError>>>,
     >,
@@ -160,9 +250,31 @@ impl LazyFunctionConstant {
         materialize: impl Fn() -> Result<Rc<crate::compiler::FunctionProto>, crate::compiler::CompileError>
             + 'static,
     ) -> Self {
+        let capture_binding_origins = vec![None; captures.len()];
+        Self::new_fallible_with_metadata_and_captures_and_origins(
+            metadata,
+            captures,
+            capture_binding_origins,
+            materialize,
+        )
+    }
+
+    pub fn new_fallible_with_metadata_and_captures_and_origins(
+        metadata: FunctionConstantMetadata,
+        captures: Vec<crate::compiler::UpvalueDescriptor>,
+        capture_binding_origins: Vec<Option<crate::compiler::BindingOrigin>>,
+        materialize: impl Fn() -> Result<Rc<crate::compiler::FunctionProto>, crate::compiler::CompileError>
+            + 'static,
+    ) -> Self {
+        assert_eq!(
+            captures.len(),
+            capture_binding_origins.len(),
+            "lazy capture provenance must remain aligned with capture descriptors"
+        );
         Self {
             metadata,
             captures,
+            capture_binding_origins,
             cache: Rc::new(RefCell::new(None)),
             materialize: Rc::new(materialize),
             materialization_count: Rc::new(Cell::new(0)),
@@ -175,6 +287,10 @@ impl LazyFunctionConstant {
 
     pub fn captures(&self) -> &[crate::compiler::UpvalueDescriptor] {
         &self.captures
+    }
+
+    pub fn capture_binding_origins(&self) -> &[Option<crate::compiler::BindingOrigin>] {
+        &self.capture_binding_origins
     }
 
     pub fn proto_result(
@@ -205,6 +321,7 @@ impl Clone for LazyFunctionConstant {
         Self {
             metadata: self.metadata.clone(),
             captures: self.captures.clone(),
+            capture_binding_origins: self.capture_binding_origins.clone(),
             cache: self.cache.clone(),
             materialize: self.materialize.clone(),
             materialization_count: self.materialization_count.clone(),
@@ -217,6 +334,7 @@ impl fmt::Debug for LazyFunctionConstant {
         f.debug_struct("LazyFunctionConstant")
             .field("metadata", &self.metadata)
             .field("captures", &self.captures)
+            .field("capture_binding_origins", &self.capture_binding_origins)
             .field("cached", &self.cache.borrow().is_some())
             .field("materialization_count", &self.materialization_count.get())
             .finish()
@@ -443,6 +561,8 @@ mod tests {
             locals: Vec::new(),
             catch_param_names: Vec::new(),
             upvalues: Vec::new(),
+            upvalue_binding_origins: None,
+            declaration_binding_origin: None,
             rest_param_slot: None,
             arguments_slot: None,
             self_name_slot: None,
@@ -451,6 +571,7 @@ mod tests {
             is_generator: false,
             line_starts: Vec::new().into(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             construct_tags: Vec::new(),
             source_url: String::new(),
             source_text: None,
@@ -485,12 +606,38 @@ mod tests {
     }
 
     #[test]
+    fn eager_proto_metadata_has_stable_structural_identity() {
+        let mut first = empty_proto("get");
+        first.params = 2;
+        first.function_length = 2;
+        first.bytecode = vec![1, 2, 3];
+        let same = first.clone();
+        let mut changed = first.clone();
+        changed.bytecode.push(4);
+
+        let first_metadata = FunctionConstantMetadata::from_proto(&first);
+        assert_ne!(first_metadata.recipe_fingerprint, 0);
+        assert_eq!(
+            first_metadata.recipe_fingerprint,
+            FunctionConstantMetadata::from_proto(&same).recipe_fingerprint
+        );
+        assert_ne!(
+            first_metadata.recipe_fingerprint,
+            FunctionConstantMetadata::from_proto(&changed).recipe_fingerprint
+        );
+    }
+
+    #[test]
     fn lazy_function_constant_materializes_once_and_is_not_deduped() {
         let calls = Rc::new(std::cell::Cell::new(0_u32));
         let materializer_calls = calls.clone();
         let metadata = FunctionConstantMetadata {
             display_name: "lazy-meta-test".to_string(),
             function_length: 2,
+            parameter_count: 2,
+            source_fingerprint: 0,
+            source_byte_len: 0,
+            recipe_fingerprint: 0,
             is_async: false,
             is_generator: false,
             is_method: false,
