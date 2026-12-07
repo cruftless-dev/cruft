@@ -43,6 +43,15 @@ fn string_concat_counter_report_every() -> u64 {
     })
 }
 
+fn number_to_string_integer_fast_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("CRUFT_NUMBER_TO_STRING_INTEGER_FAST_DISABLE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
 fn record_string_concat(lhs_bytes: usize, rhs_bytes: usize) {
     if !string_concat_counters_enabled() {
         return;
@@ -195,6 +204,12 @@ pub fn number_to_string(n: f64) -> String {
     }
     if n == 0.0 {
         return "0".to_string();
+    }
+    if !number_to_string_integer_fast_disabled()
+        && n.fract() == 0.0
+        && n.abs() < 1_000_000_000_000_000.0
+    {
+        return (n as i64).to_string();
     }
 
     let neg = n < 0.0;
@@ -407,13 +422,19 @@ pub fn to_bigint(
         } else {
             JsBigInt::zero()
         }))),
-        Value::String(s) => match JsBigInt::from_decimal(s.trim()) {
-            Some(b) => Ok(Value::BigInt(Rc::new(b))),
-            None => Err(RuntimeError::SyntaxError(format!(
-                "Cannot convert {:?} to a BigInt",
-                s.as_str()
-            ))),
-        },
+        Value::String(s) => {
+            let parsed = JsBigInt::from_decimal_interruptible(s.trim(), || {
+                rt.native_loop_safepoint().is_ok()
+            });
+            rt.native_loop_safepoint()?;
+            match parsed {
+                Some(b) => Ok(Value::BigInt(Rc::new(b))),
+                None => Err(RuntimeError::SyntaxError(format!(
+                    "Cannot convert {:?} to a BigInt",
+                    s.as_str()
+                ))),
+            }
+        }
 
         Value::Number(n) => {
             if !n.is_finite() || n.fract() != 0.0 {
@@ -457,13 +478,19 @@ pub fn to_bigint_value(
         } else {
             JsBigInt::zero()
         }))),
-        Value::String(s) => match JsBigInt::from_decimal(s.trim()) {
-            Some(b) => Ok(Value::BigInt(Rc::new(b))),
-            None => Err(RuntimeError::SyntaxError(format!(
-                "Cannot convert {:?} to a BigInt",
-                s.as_str()
-            ))),
-        },
+        Value::String(s) => {
+            let parsed = JsBigInt::from_decimal_interruptible(s.trim(), || {
+                rt.native_loop_safepoint().is_ok()
+            });
+            rt.native_loop_safepoint()?;
+            match parsed {
+                Some(b) => Ok(Value::BigInt(Rc::new(b))),
+                None => Err(RuntimeError::SyntaxError(format!(
+                    "Cannot convert {:?} to a BigInt",
+                    s.as_str()
+                ))),
+            }
+        }
         Value::Number(_) => Err(RuntimeError::TypeError(
             "Cannot convert a Number value to a BigInt".into(),
         )),
@@ -744,6 +771,7 @@ pub fn op_add(x: &Value, y: &Value) -> Value {
                         left: xs.clone(),
                         right: ys.clone(),
                         byte_len: lhs_len + rhs_len,
+                        is_ascii: xs.is_ascii() && ys.is_ascii(),
                         flat: std::cell::OnceCell::new(),
                     }));
                 }
@@ -756,23 +784,53 @@ pub fn op_add(x: &Value, y: &Value) -> Value {
             (Value::String(xs), other)
                 if xs.is_well_formed() && !matches!(other, Value::String(_)) =>
             {
-                let ys = to_string(other);
+                let ys = match other {
+                    Value::Number(n) => number_to_string(*n),
+                    _ => (*to_string(other)).clone(),
+                };
+                let lhs_len = xs.len();
+                let rhs_len = ys.len();
+                let is_ascii = xs.is_ascii() && ys.is_ascii();
+                record_string_concat(lhs_len, rhs_len);
+                if lhs_len + rhs_len >= lazy_string_concat_min_bytes() {
+                    return Value::String(Rc::new(crate::value::JsString::Concat {
+                        left: xs.clone(),
+                        right: Rc::new(crate::value::JsString::from(ys)),
+                        byte_len: lhs_len + rhs_len,
+                        is_ascii,
+                        flat: std::cell::OnceCell::new(),
+                    }));
+                }
                 let xs = xs.as_str();
-                let mut concat = String::with_capacity(xs.len() + ys.len());
+                let mut concat = String::with_capacity(lhs_len + rhs_len);
                 concat.push_str(xs);
                 concat.push_str(&ys);
-                record_string_concat(xs.len(), ys.len());
                 return Value::String(Rc::new(crate::value::JsString::wellformed(concat)));
             }
             (other, Value::String(ys))
                 if ys.is_well_formed() && !matches!(other, Value::String(_)) =>
             {
-                let xs = to_string(other);
+                let xs = match other {
+                    Value::Number(n) => number_to_string(*n),
+                    _ => (*to_string(other)).clone(),
+                };
+                let lhs_len = xs.len();
+                let rhs_len = ys.len();
+                let is_ascii = xs.is_ascii() && ys.is_ascii();
+                record_string_concat(lhs_len, rhs_len);
+                if lhs_len + rhs_len >= lazy_string_concat_min_bytes() {
+                    return Value::String(Rc::new(crate::value::JsString::Concat {
+                        left: Rc::new(crate::value::JsString::from(xs)),
+                        right: ys.clone(),
+                        byte_len: lhs_len + rhs_len,
+                        is_ascii,
+                        flat: std::cell::OnceCell::new(),
+                    }));
+                }
                 let ys = ys.as_str();
-                let mut concat = String::with_capacity(xs.len() + ys.len());
+                let mut concat = String::with_capacity(lhs_len + rhs_len);
                 concat.push_str(&xs);
                 concat.push_str(ys);
-                record_string_concat(xs.len(), ys.len());
                 return Value::String(Rc::new(crate::value::JsString::wellformed(concat)));
             }
             _ => {}

@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "cruft"
-version = "0.0.9"
+version = "0.1.0"
 dependencies = [
  "crizzle-core",
  "cruftscript-type-checker",
@@ -207,9 +207,12 @@ dependencies = [
  "postcrust",
  "rusty-asn1-der",
  "rusty-compression",
+ "rusty-dtls",
  "rusty-form-urlencoded",
  "rusty-http-codec",
+ "rusty-http2-codec",
  "rusty-http2-conn",
+ "rusty-http2-hpack",
  "rusty-js-ast",
  "rusty-js-basen",
  "rusty-js-bytecode",
@@ -387,6 +390,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-dtls"
+version = "0.1.0"
+dependencies = [
+ "rusty-tls",
+ "rusty-web-crypto",
+ "rusty-x509",
+]
+
+[[package]]
 name = "rusty-form-urlencoded"
 version = "0.1.0"
 dependencies = [
@@ -524,9 +536,9 @@ version = "0.1.0"
 name = "rusty-js-runtime"
 version = "0.1.0"
 dependencies = [
- "cruft",
  "cruftscript-type-checker",
  "rusty-asn1-der",
+ "rusty-compression",
  "rusty-form-urlencoded",
  "rusty-host-dylib",
  "rusty-js-ast",
@@ -539,6 +551,7 @@ dependencies = [
  "rusty-js-indexmap",
  "rusty-js-jit",
  "rusty-js-parser",
+ "rusty-js-percent-encoding",
  "rusty-js-shapes",
  "rusty-js-streams",
  "rusty-js-temporal-calendar",
@@ -609,6 +622,9 @@ version = "0.1.0"
 [[package]]
 name = "rusty-sockets"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "rusty-sqlite"
@@ -627,6 +643,8 @@ name = "rusty-tls"
 version = "0.1.0"
 dependencies = [
  "rusty-asn1-der",
+ "rusty-js-url",
+ "rusty-sockets",
  "rusty-web-crypto",
  "rusty-x509",
 ]

@@ -24,8 +24,8 @@ impl<'src> Parser<'src> {
             let top_profile_start = parse_profile::top_var_init_ident_assign_phase_start();
             let top_arrow_expr_start =
                 parse_profile::top_var_init_ident_arrow_expr_assign_phase_start();
-            let async_start = self.lookahead_span().start;
-            let pos = self.lookahead_span().end;
+            let async_start = self.lookahead_span().start();
+            let pos = self.lookahead_span().end();
             let bytes = self.source().as_bytes();
             let Some(p) = Self::skip_ws_and_comments(bytes, pos, false) else {
                 parse_profile::record_top_var_init_ident_assign_phase(
@@ -207,7 +207,10 @@ impl<'src> Parser<'src> {
             }
 
             if matches!(op, AssignOp::Assign) {
-                if matches!(left, Expr::Array { .. } | Expr::Object { .. }) {
+                if matches!(
+                    left,
+                    Expr::Array { .. } | Expr::Object { .. } | Expr::Parenthesized { .. }
+                ) {
                     if let Some(span) = Self::invalid_destructuring_assignment_pattern_span(&left) {
                         return Err(ParseError {
                             span,
@@ -278,7 +281,7 @@ impl<'src> Parser<'src> {
                 );
                 value
             };
-            let span = Span::new(left.span().start, value.span().end);
+            let span = Span::new(left.span().start(), value.span().end());
             return Ok(Expr::Assign {
                 operator: op,
                 target: Box::new(left),
@@ -509,7 +512,7 @@ impl<'src> Parser<'src> {
                 parse_profile::TopVarInitIdentArrowExprCondPhase::Alternate,
                 cond_alternate_start,
             );
-            let span = Span::new(test.span().start, alternate.span().end);
+            let span = Span::new(test.span().start(), alternate.span().end());
             return Ok(Expr::Conditional {
                 test: Box::new(test),
                 consequent: Box::new(consequent),
@@ -581,7 +584,7 @@ impl<'src> Parser<'src> {
             );
             let assemble_start =
                 parse_profile::top_var_init_ident_arrow_expr_cond_binary_phase_start(min_prec);
-            let span = Span::new(left.span().start, right.span().end);
+            let span = Span::new(left.span().start(), right.span().end());
             if Self::mixes_nullish_with_logical(op, &left, &right) {
                 return Err(ParseError {
                     span,
@@ -606,7 +609,7 @@ impl<'src> Parser<'src> {
     fn is_lowered_private_name(&self, e: &Expr) -> bool {
         if let Expr::StringLiteral { value, span } = e {
             return value.starts_with('#')
-                && self.source().as_bytes().get(span.start) == Some(&b'#');
+                && self.source().as_bytes().get(span.start()) == Some(&b'#');
         }
         false
     }
@@ -655,7 +658,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_yield_expression(&mut self) -> Result<Expr, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
 
         if self.in_function_params {
             return Err(ParseError {
@@ -699,7 +702,7 @@ impl<'src> Parser<'src> {
         } else {
             UnaryOp::Yield
         };
-        let span = Span::new(start, arg.span().end);
+        let span = Span::new(start, arg.span().end());
         Ok(Expr::Unary {
             operator: op,
             argument: Box::new(arg),
@@ -718,7 +721,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_unary_expression(&mut self) -> Result<Expr, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         let unary_profile_phase = match self.current_kind() {
             TokenKind::Punct(Punct::Plus)
             | TokenKind::Punct(Punct::Minus)
@@ -757,7 +760,7 @@ impl<'src> Parser<'src> {
                 let arg = self.parse_unary_expression()?;
                 self.reject_bare_private_unary_operand(&arg)?;
                 self.reject_unary_exponentiation_base()?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Unary {
                     operator: UnaryOp::Plus,
                     argument: Box::new(arg),
@@ -769,7 +772,7 @@ impl<'src> Parser<'src> {
                 let arg = self.parse_unary_expression()?;
                 self.reject_bare_private_unary_operand(&arg)?;
                 self.reject_unary_exponentiation_base()?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Unary {
                     operator: UnaryOp::Minus,
                     argument: Box::new(arg),
@@ -781,7 +784,7 @@ impl<'src> Parser<'src> {
                 let arg = self.parse_unary_expression()?;
                 self.reject_bare_private_unary_operand(&arg)?;
                 self.reject_unary_exponentiation_base()?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Unary {
                     operator: UnaryOp::BitNot,
                     argument: Box::new(arg),
@@ -793,7 +796,7 @@ impl<'src> Parser<'src> {
                 let arg = self.parse_unary_expression()?;
                 self.reject_bare_private_unary_operand(&arg)?;
                 self.reject_unary_exponentiation_base()?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Unary {
                     operator: UnaryOp::LogicalNot,
                     argument: Box::new(arg),
@@ -805,7 +808,7 @@ impl<'src> Parser<'src> {
                 let arg = self.parse_unary_expression()?;
                 self.reject_bare_private_unary_operand(&arg)?;
                 self.reject_unary_exponentiation_base()?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Unary {
                     operator: UnaryOp::Typeof,
                     argument: Box::new(arg),
@@ -817,7 +820,7 @@ impl<'src> Parser<'src> {
                 let arg = self.parse_unary_expression()?;
                 self.reject_bare_private_unary_operand(&arg)?;
                 self.reject_unary_exponentiation_base()?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Unary {
                     operator: UnaryOp::Void,
                     argument: Box::new(arg),
@@ -829,7 +832,7 @@ impl<'src> Parser<'src> {
                 let arg = self.parse_unary_expression()?;
                 self.reject_bare_private_unary_operand(&arg)?;
                 self.reject_unary_exponentiation_base()?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Unary {
                     operator: UnaryOp::Delete,
                     argument: Box::new(arg),
@@ -866,7 +869,7 @@ impl<'src> Parser<'src> {
                 let arg = self.parse_unary_expression()?;
                 self.reject_bare_private_unary_operand(&arg)?;
                 self.reject_unary_exponentiation_base()?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Unary {
                     operator: UnaryOp::Await,
                     argument: Box::new(arg),
@@ -889,7 +892,7 @@ impl<'src> Parser<'src> {
                     });
                 }
                 self.reject_strict_update_target(&arg)?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Update {
                     operator: UpdateOp::Inc,
                     argument: Box::new(arg),
@@ -909,7 +912,7 @@ impl<'src> Parser<'src> {
                     });
                 }
                 self.reject_strict_update_target(&arg)?;
-                let span = Span::new(start, arg.span().end);
+                let span = Span::new(start, arg.span().end());
                 Ok(Expr::Update {
                     operator: UpdateOp::Dec,
                     argument: Box::new(arg),
@@ -951,7 +954,7 @@ impl<'src> Parser<'src> {
 
     pub(crate) fn is_tagged_template_call(&self, e: &Expr) -> bool {
         match e {
-            Expr::Call { span, .. } => self.tagged_template_call_ends.contains(&span.end),
+            Expr::Call { span, .. } => self.tagged_template_call_ends.contains(&span.end()),
             Expr::Parenthesized { expr, .. } => self.is_tagged_template_call(expr),
             _ => false,
         }
@@ -1078,7 +1081,7 @@ impl<'src> Parser<'src> {
     fn strict_eval_arguments_target(e: &Expr) -> Option<(String, Span)> {
         match e {
             Expr::Identifier { name, span } if name == "eval" || name == "arguments" => {
-                Some((name.clone(), *span))
+                Some((name.to_string(), *span))
             }
             Expr::Parenthesized { expr, .. } => Self::strict_eval_arguments_target(expr),
             Expr::Array { elements, .. } => elements.iter().find_map(|element| match element {
@@ -1174,7 +1177,7 @@ impl<'src> Parser<'src> {
         let update_check_start =
             parse_profile::top_var_init_ident_arrow_expr_cond_postfix_phase_start();
         if !self.lookahead_preceded_by_lt() {
-            let start = expr.span().start;
+            let start = expr.span().start();
             if matches!(
                 self.current_kind(),
                 TokenKind::Punct(Punct::Inc) | TokenKind::Punct(Punct::Dec)
@@ -1192,7 +1195,7 @@ impl<'src> Parser<'src> {
                 );
                 let update_emit_start =
                     parse_profile::top_var_init_ident_arrow_expr_cond_postfix_phase_start();
-                let end = self.lookahead_span().end;
+                let end = self.lookahead_span().end();
                 self.bump()?;
                 self.reject_strict_update_target(&expr)?;
                 let parsed = Expr::Update {
@@ -1214,7 +1217,7 @@ impl<'src> Parser<'src> {
                 );
                 let update_emit_start =
                     parse_profile::top_var_init_ident_arrow_expr_cond_postfix_phase_start();
-                let end = self.lookahead_span().end;
+                let end = self.lookahead_span().end();
                 self.bump()?;
                 self.reject_strict_update_target(&expr)?;
                 let parsed = Expr::Update {
@@ -1293,7 +1296,7 @@ impl<'src> Parser<'src> {
 
                     if matches!(self.current_kind(), TokenKind::Punct(Punct::LParen)) {
                         let _profile = parse_profile::Guard::new(parse_profile::Kind::LhsCall);
-                        let start = expr.span().start;
+                        let start = expr.span().start();
                         let arguments = self.parse_arguments()?;
                         let end = self.last_span_end();
                         expr = Expr::Call {
@@ -1316,7 +1319,7 @@ impl<'src> Parser<'src> {
                 }
                 TokenKind::Punct(Punct::LParen) => {
                     let _profile = parse_profile::Guard::new(parse_profile::Kind::LhsCall);
-                    let start = expr.span().start;
+                    let start = expr.span().start();
                     let arguments = self.parse_arguments()?;
                     let end = self.last_span_end();
                     expr = Expr::Call {
@@ -1334,10 +1337,10 @@ impl<'src> Parser<'src> {
                             self.err_here("tagged template cannot follow an optional chain".into())
                         );
                     }
-                    let start = expr.span().start;
+                    let start = expr.span().start();
                     expr = self.parse_tagged_template(expr, start)?;
 
-                    self.tagged_template_call_ends.insert(expr.span().end);
+                    self.tagged_template_call_ends.insert(expr.span().end());
                 }
                 _ => break,
             }
@@ -1347,7 +1350,7 @@ impl<'src> Parser<'src> {
 
     fn parse_new_expression(&mut self) -> Result<Expr, ParseError> {
         let new_span = self.lookahead_span();
-        let start = new_span.start;
+        let start = new_span.start();
         self.expect_keyword("new")?;
 
         if self.ident_source_has_escape(new_span) {
@@ -1370,7 +1373,7 @@ impl<'src> Parser<'src> {
                                 .into(),
                         });
                     }
-                    let end = self.lookahead_span().end;
+                    let end = self.lookahead_span().end();
                     let p_clone = p.to_string();
                     self.bump()?;
                     return Ok(Expr::MetaProperty {
@@ -1412,7 +1415,7 @@ impl<'src> Parser<'src> {
                             self.err_here("tagged template cannot follow an optional chain".into())
                         );
                     }
-                    let tag_start = callee.span().start;
+                    let tag_start = callee.span().start();
                     callee = self.parse_tagged_template(callee, tag_start)?;
                 }
                 _ => break,
@@ -1437,12 +1440,15 @@ impl<'src> Parser<'src> {
         object: Expr,
         optional: bool,
     ) -> Result<Expr, ParseError> {
-        let start = object.span().start;
+        let start = object.span().start();
         let prop = match self.current_kind().clone() {
             TokenKind::Ident(name) => {
                 let span = self.lookahead_span();
                 self.bump()?;
-                MemberProperty::Identifier { name, span }
+                MemberProperty::Identifier {
+                    name: self.intern_identifier(name),
+                    span,
+                }
             }
             TokenKind::PrivateIdent(name) => {
                 let span = self.lookahead_span();
@@ -1459,9 +1465,9 @@ impl<'src> Parser<'src> {
             _ => return Err(self.err_here("expected property name".into())),
         };
         let end = match &prop {
-            MemberProperty::Identifier { span, .. } => span.end,
-            MemberProperty::Private { span, .. } => span.end,
-            MemberProperty::Computed { span, .. } => span.end,
+            MemberProperty::Identifier { span, .. } => span.end(),
+            MemberProperty::Private { span, .. } => span.end(),
+            MemberProperty::Computed { span, .. } => span.end(),
         };
         Ok(Expr::Member {
             object: Box::new(object),
@@ -1476,7 +1482,7 @@ impl<'src> Parser<'src> {
         object: Expr,
         optional: bool,
     ) -> Result<Expr, ParseError> {
-        let start = object.span().start;
+        let start = object.span().start();
         self.expect_punct(Punct::LBracket)?;
         let computed = self.parse_expression()?;
         let computed_span = computed.span();
@@ -1507,10 +1513,10 @@ impl<'src> Parser<'src> {
         let mut out = Vec::new();
         while !matches!(self.current_kind(), TokenKind::Punct(Punct::RParen)) {
             if matches!(self.current_kind(), TokenKind::Punct(Punct::Spread)) {
-                let start = self.lookahead_span().start;
+                let start = self.lookahead_span().start();
                 self.bump()?;
                 let expr = self.parse_assignment_expression()?;
-                let end = expr.span().end;
+                let end = expr.span().end();
                 out.push(Argument::Spread {
                     expr,
                     span: Span::new(start, end),
@@ -1606,13 +1612,13 @@ impl<'src> Parser<'src> {
                         Ok(Expr::Super { span })
                     }
                     "import" => {
-                        if &self.source()[span.start..span.end] != "import" {
+                        if &self.source()[span.start()..span.end()] != "import" {
                             return Err(self.err_here(
                                 "`import` terminal cannot contain escape sequences".into(),
                             ));
                         }
 
-                        let look_end = span.end;
+                        let look_end = span.end();
                         let bytes = self.source().as_bytes();
                         let p = Self::skip_ws_and_comments_allow_lt(bytes, look_end);
                         if bytes.get(p) == Some(&b'.') {
@@ -1622,7 +1628,8 @@ impl<'src> Parser<'src> {
                                 if p == "meta" {
 
                                     let meta_span = self.lookahead_span();
-                                    if &self.source()[meta_span.start..meta_span.end] != "meta" {
+                                    if &self.source()[meta_span.start()..meta_span.end()] != "meta"
+                                    {
                                         return Err(self.err_here(
                                             "`meta` terminal cannot contain escape sequences"
                                                 .into(),
@@ -1636,12 +1643,12 @@ impl<'src> Parser<'src> {
                                         ));
                                     }
                                     let prop = p.clone();
-                                    let end = self.lookahead_span().end;
+                                    let end = self.lookahead_span().end();
                                     self.bump()?;
                                     return Ok(Expr::MetaProperty {
                                         meta: "import".into(),
                                         property: prop,
-                                        span: Span::new(span.start, end),
+                                        span: Span::new(span.start(), end),
                                     });
                                 }
                                 if p == "source" {
@@ -1669,9 +1676,9 @@ impl<'src> Parser<'src> {
                                             self.err_here("expected ')' in import.source()".into())
                                         );
                                     }
-                                    let end = self.lookahead_span().end;
+                                    let end = self.lookahead_span().end();
                                     self.bump()?;
-                                    let span = Span::new(span.start, end);
+                                    let span = Span::new(span.start(), end);
                                     return Ok(Expr::Call {
                                         callee: Box::new(Expr::Identifier {
                                             name: "__source_import".into(),
@@ -1712,9 +1719,9 @@ impl<'src> Parser<'src> {
                                             self.err_here("expected ')' in import.defer()".into())
                                         );
                                     }
-                                    let end = self.lookahead_span().end;
+                                    let end = self.lookahead_span().end();
                                     self.bump()?;
-                                    let span = Span::new(span.start, end);
+                                    let span = Span::new(span.start(), end);
                                     return Ok(Expr::Call {
                                         callee: Box::new(Expr::Identifier {
                                             name: "__dynamic_import".into(),
@@ -1763,9 +1770,9 @@ impl<'src> Parser<'src> {
                         if !matches!(self.current_kind(), TokenKind::Punct(Punct::RParen)) {
                             return Err(self.err_here("expected ')' in dynamic import()".into()));
                         }
-                        let end = self.lookahead_span().end;
+                        let end = self.lookahead_span().end();
                         self.bump()?;
-                        let span = Span::new(span.start, end);
+                        let span = Span::new(span.start(), end);
                         if !has_attrs {
                             arguments.push(rusty_js_ast::Argument::Expr(Expr::Identifier {
                                 name: "undefined".into(),
@@ -1801,17 +1808,21 @@ impl<'src> Parser<'src> {
 
                         let bytes = self.source().as_bytes();
                         let async_function_after_trivia =
-                            Self::skip_ws_and_comments(bytes, span.end, false).map_or(false, |p| {
-                                Self::bytes_at_identifier_keyword(bytes, p, "function")
-                            });
+                            Self::skip_ws_and_comments(bytes, span.end(), false)
+                                .map_or(false, |p| {
+                                    Self::bytes_at_identifier_keyword(bytes, p, "function")
+                                });
                         if async_function_after_trivia {
-                            let async_start = span.start;
+                            let async_start = span.start();
                             self.reject_escaped_contextual_keyword("async")?;
                             self.bump()?;
                             self.parse_function_expression(true, Some(async_start))
                         } else {
                             self.bump()?;
-                            Ok(Expr::Identifier { name, span })
+                            Ok(Expr::Identifier {
+                                name: self.intern_identifier(name),
+                                span,
+                            })
                         }
                     }
                     _ => {
@@ -1829,7 +1840,10 @@ impl<'src> Parser<'src> {
                             });
                         }
                         self.bump()?;
-                        Ok(Expr::Identifier { name, span })
+                        Ok(Expr::Identifier {
+                            name: self.intern_identifier(name),
+                            span,
+                        })
                     }
                 }
             }
@@ -1894,7 +1908,7 @@ impl<'src> Parser<'src> {
                     TemplatePart::Head => {
                         let _profile =
                             parse_profile::Guard::new(parse_profile::Kind::PrimaryTemplate);
-                        self.parse_template_with_substitutions(span.start)
+                        self.parse_template_with_substitutions(span.start())
                     }
                     TemplatePart::Middle | TemplatePart::Tail => Err(self
                         .err_here("unexpected template middle/tail in expression position".into())),
@@ -1934,7 +1948,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_array_literal(&mut self) -> Result<Expr, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_punct(Punct::LBracket)?;
         let mut elements = Vec::new();
 
@@ -1949,10 +1963,10 @@ impl<'src> Parser<'src> {
             }
             let was_spread = matches!(self.current_kind(), TokenKind::Punct(Punct::Spread));
             if was_spread {
-                let sp_start = self.lookahead_span().start;
+                let sp_start = self.lookahead_span().start();
                 self.bump()?;
                 let expr = self.parse_cover_for_head_pattern_assignment_expression()?;
-                let end = expr.span().end;
+                let end = expr.span().end();
                 elements.push(ArrayElement::Spread {
                     expr,
                     span: Span::new(sp_start, end),
@@ -1972,6 +1986,7 @@ impl<'src> Parser<'src> {
         }
         self.expect_punct(Punct::RBracket)?;
         let end = self.last_span_end();
+        elements.shrink_to_fit();
         Ok(Expr::Array {
             elements,
             trailing_comma_after_spread,
@@ -1991,7 +2006,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_object_literal(&mut self) -> Result<Expr, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         self.expect_punct(Punct::LBrace)?;
         let mut properties = Vec::new();
 
@@ -2001,10 +2016,10 @@ impl<'src> Parser<'src> {
             let mut depth3_colon_property = false;
             if matches!(self.current_kind(), TokenKind::Punct(Punct::Spread)) {
                 let prop_profile_start = crate::parser::parse_profile::depth3_object_prop_start();
-                let sp_start = self.lookahead_span().start;
+                let sp_start = self.lookahead_span().start();
                 self.bump()?;
                 let expr = self.parse_cover_for_head_pattern_assignment_expression()?;
-                let end = expr.span().end;
+                let end = expr.span().end();
                 properties.push(ObjectProperty::Spread {
                     expr,
                     span: Span::new(sp_start, end),
@@ -2016,7 +2031,7 @@ impl<'src> Parser<'src> {
             } else if matches!(self.current_kind(), TokenKind::Punct(Punct::Star)) {
                 let prop_profile_start = crate::parser::parse_profile::depth3_object_prop_start();
 
-                let prop_start = self.lookahead_span().start;
+                let prop_start = self.lookahead_span().start();
                 self.bump()?;
                 let key = self.parse_object_key()?;
 
@@ -2050,7 +2065,7 @@ impl<'src> Parser<'src> {
             } else if self.looks_like_async_method_shorthand() {
                 let prop_profile_start = crate::parser::parse_profile::depth3_object_prop_start();
 
-                let prop_start = self.lookahead_span().start;
+                let prop_start = self.lookahead_span().start();
                 self.reject_escaped_contextual_keyword("async")?;
                 self.bump()?;
                 let is_generator = if matches!(self.current_kind(), TokenKind::Punct(Punct::Star)) {
@@ -2091,7 +2106,7 @@ impl<'src> Parser<'src> {
             } else if self.looks_like_accessor_shorthand() {
                 let prop_profile_start = crate::parser::parse_profile::depth3_object_prop_start();
 
-                let prop_start = self.lookahead_span().start;
+                let prop_start = self.lookahead_span().start();
                 let (kind, kw) = match self.current_kind() {
                     TokenKind::Ident(n) if n == "get" => (ObjectPropertyKind::Get, "get"),
                     TokenKind::Ident(n) if n == "set" => (ObjectPropertyKind::Set, "set"),
@@ -2139,7 +2154,7 @@ impl<'src> Parser<'src> {
                     prop_profile_start,
                 );
             } else {
-                let prop_start = self.lookahead_span().start;
+                let prop_start = self.lookahead_span().start();
                 let colon_key_profile_start =
                     crate::parser::parse_profile::depth3_object_prop_start();
                 let key = self.parse_object_key()?;
@@ -2181,7 +2196,7 @@ impl<'src> Parser<'src> {
                         colon_value_kind,
                         colon_value_profile_start,
                     );
-                    let end = value.span().end;
+                    let end = value.span().end();
                     properties.push(ObjectProperty::Property {
                         key,
                         value,
@@ -2256,23 +2271,23 @@ impl<'src> Parser<'src> {
                         });
                     }
                     let ident = Expr::Identifier {
-                        name: name.clone(),
+                        name: self.intern_identifier(name.clone()),
                         span: key_span,
                     };
                     let value = if matches!(self.current_kind(), TokenKind::Punct(Punct::Assign)) {
                         self.bump()?;
                         let default = self.parse_cover_for_head_pattern_assignment_expression()?;
-                        let end = default.span().end;
+                        let end = default.span().end();
                         Expr::Assign {
                             operator: rusty_js_ast::AssignOp::Assign,
                             target: Box::new(ident),
                             value: Box::new(default),
-                            span: Span::new(key_span.start, end),
+                            span: Span::new(key_span.start(), end),
                         }
                     } else {
                         ident
                     };
-                    let val_end = value.span().end;
+                    let val_end = value.span().end();
                     properties.push(ObjectProperty::Property {
                         key,
                         value,
@@ -2304,6 +2319,7 @@ impl<'src> Parser<'src> {
         }
         self.expect_punct(Punct::RBrace)?;
         let end = self.last_span_end();
+        properties.shrink_to_fit();
         Ok(Expr::Object {
             properties,
             trailing_comma_after_spread,
@@ -2351,7 +2367,7 @@ impl<'src> Parser<'src> {
                 let end = self.last_span_end();
                 Ok(ObjectKey::Computed {
                     expr,
-                    span: Span::new(span.start, end),
+                    span: Span::new(span.start(), end),
                 })
             }
             _ => Err(self.err_here("expected object key".into())),
@@ -2396,7 +2412,7 @@ impl<'src> Parser<'src> {
 
     fn parse_parenthesized(&mut self) -> Result<Expr, ParseError> {
         self.enter_parse_depth()?;
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         if let Err(err) = self.expect_punct(Punct::LParen) {
             self.leave_parse_depth();
             return Err(err);
@@ -2456,13 +2472,13 @@ impl<'src> Parser<'src> {
         if !matches!(self.current_kind(), TokenKind::Punct(Punct::Comma)) {
             return Ok(first);
         }
-        let start = first.span().start;
+        let start = first.span().start();
         let mut expressions = vec![first];
         while matches!(self.current_kind(), TokenKind::Punct(Punct::Comma)) {
             self.bump()?;
             expressions.push(self.parse_assignment_expression()?);
         }
-        let end = expressions.last().unwrap().span().end;
+        let end = expressions.last().unwrap().span().end();
         Ok(Expr::Sequence {
             expressions,
             span: Span::new(start, end),
@@ -2481,10 +2497,10 @@ impl<'src> Parser<'src> {
                 match part {
                     TemplatePart::NoSubstitution => {
                         self.bump()?;
-                        (vec![cooked], vec![raw], Vec::new(), tspan.end)
+                        (vec![cooked], vec![raw], Vec::new(), tspan.end())
                     }
                     TemplatePart::Head => {
-                        self.parse_tagged_template_with_substitutions(tspan.start)?
+                        self.parse_tagged_template_with_substitutions(tspan.start())?
                     }
                     _ => return Err(self.err_here("unexpected template part for tag".into())),
                 }
@@ -2606,6 +2622,9 @@ impl<'src> Parser<'src> {
             }
         }
 
+        cooked_quasis.shrink_to_fit();
+        raw_quasis.shrink_to_fit();
+        expressions.shrink_to_fit();
         Ok((
             cooked_quasis,
             raw_quasis,
@@ -2661,7 +2680,7 @@ impl<'src> Parser<'src> {
         let src = self.source().as_bytes();
         let span = self.lookahead_span();
 
-        let Some(mut j) = Self::skip_ws_and_comments(src, span.end, false) else {
+        let Some(mut j) = Self::skip_ws_and_comments(src, span.end(), false) else {
             return false;
         };
 
@@ -2694,7 +2713,7 @@ impl<'src> Parser<'src> {
         let src = self.source().as_bytes();
         let span = self.lookahead_span();
 
-        let Some(j) = Self::skip_ws_and_comments(src, span.end, true) else {
+        let Some(j) = Self::skip_ws_and_comments(src, span.end(), true) else {
             return false;
         };
         match src.get(j) {
@@ -2711,7 +2730,7 @@ impl<'src> Parser<'src> {
     fn looks_like_arrow_function_head(&self) -> bool {
 
         let src = self.source().as_bytes();
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         match self.current_kind() {
             TokenKind::Ident(name) => {
 
@@ -2842,7 +2861,7 @@ impl<'src> Parser<'src> {
     }
 
     fn opaque_until_top_terminator(&mut self) -> Result<Expr, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         let mut depth_paren = 0i32;
         let mut depth_brace = 0i32;
         let mut depth_bracket = 0i32;
@@ -2882,7 +2901,7 @@ impl<'src> Parser<'src> {
                 && depth_brace == 0
                 && depth_bracket == 0
                 && self.lookahead_preceded_by_lt()
-                && self.lookahead_span().start != start
+                && self.lookahead_span().start() != start
             {
                 break;
             }
@@ -2895,7 +2914,7 @@ impl<'src> Parser<'src> {
     }
 
     fn opaque_until_top_terminator_within_braces(&mut self) -> Result<Expr, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         if matches!(self.current_kind(), TokenKind::Punct(Punct::LParen)) {
             self.skip_balanced_public(Punct::LParen, Punct::RParen)?;
         }
@@ -2913,7 +2932,7 @@ impl<'src> Parser<'src> {
         is_async: bool,
         async_start: Option<usize>,
     ) -> Result<Expr, ParseError> {
-        let start = async_start.unwrap_or_else(|| self.lookahead_span().start);
+        let start = async_start.unwrap_or_else(|| self.lookahead_span().start());
         let fn_head_start = parse_profile::top_var_init_ident_arrow_expr_cond_fnclass_phase_start();
         self.expect_keyword("function")?;
         let is_generator = if matches!(self.current_kind(), TokenKind::Punct(Punct::Star)) {
@@ -3015,7 +3034,7 @@ impl<'src> Parser<'src> {
         }
         let end = self.last_span_end();
         Ok(Expr::Function {
-            name,
+            name: name.map(Box::new),
             is_async,
             is_generator,
             is_method: false,
@@ -3033,7 +3052,7 @@ impl<'src> Parser<'src> {
         &mut self,
         decorators: Vec<String>,
     ) -> Result<Expr, ParseError> {
-        let start = self.lookahead_span().start;
+        let start = self.lookahead_span().start();
         let class_head_start =
             parse_profile::top_var_init_ident_arrow_expr_cond_fnclass_phase_start();
         self.expect_keyword("class")?;
@@ -3112,7 +3131,7 @@ impl<'src> Parser<'src> {
         let end = self.last_span_end();
         Ok(Expr::Class {
             decorators,
-            name,
+            name: name.map(Box::new),
             super_class,
             members,
             span: Span::new(start, end),
@@ -3191,7 +3210,7 @@ impl<'src> Parser<'src> {
         is_async: bool,
         start_override: Option<usize>,
     ) -> Result<Expr, ParseError> {
-        let start = start_override.unwrap_or_else(|| self.lookahead_span().start);
+        let start = start_override.unwrap_or_else(|| self.lookahead_span().start());
 
         let top_arrow_head_start = parse_profile::top_var_init_ident_arrow_phase_start();
         let params: Vec<rusty_js_ast::Parameter> =
@@ -3310,7 +3329,7 @@ impl<'src> Parser<'src> {
                 parse_profile::TopVarInitIdentArrowPhase::ExprBody,
                 top_arrow_body_start,
             );
-            let end = e.span().end;
+            let end = e.span().end();
             self.in_generator = prior_gen;
             self.in_async = prior_async;
             self.in_function_params = prior_in_params;

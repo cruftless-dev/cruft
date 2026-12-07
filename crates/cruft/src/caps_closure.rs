@@ -1,5 +1,5 @@
 
-use rusty_js_pm::lockfile::{Lockfile, LEGACY_LOCKFILE_NAME, LOCKFILE_NAME};
+use rusty_js_pm::lockfile::{Lockfile, LOCKFILE_NAME};
 use rusty_js_runtime::caps::CapMode;
 use rusty_js_runtime::Runtime;
 use std::path::{Path, PathBuf};
@@ -59,11 +59,9 @@ fn is_module_file(name: &str) -> bool {
 fn find_lockfile(start_dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut dir = Some(start_dir);
     while let Some(d) = dir {
-        for name in [LOCKFILE_NAME, LEGACY_LOCKFILE_NAME] {
-            let candidate = d.join(name);
-            if candidate.is_file() {
-                return Some((candidate, d.to_path_buf()));
-            }
+        let candidate = d.join(LOCKFILE_NAME);
+        if candidate.is_file() {
+            return Some((candidate, d.to_path_buf()));
         }
         dir = d.parent();
     }
@@ -181,6 +179,15 @@ fn file_urls(base: &Path, rel: &[String]) -> Vec<String> {
     urls
 }
 
+pub(crate) fn entry_path_from_url(entry_url: &str) -> &str {
+    entry_url
+        .strip_prefix("file://")
+        .unwrap_or(entry_url)
+        .split("#cruft-cjs-prefix=")
+        .next()
+        .unwrap_or(entry_url)
+}
+
 pub fn wire_import_closure_from_lockfile(
     rt: &mut Runtime,
     entry_url: &str,
@@ -193,7 +200,7 @@ pub fn wire_import_closure_from_lockfile(
         }
         return None;
     }
-    let entry_path = entry_url.strip_prefix("file://").unwrap_or(entry_url);
+    let entry_path = entry_path_from_url(entry_url);
     let start_dir = Path::new(entry_path).parent()?;
     if dbg {
         eprintln!(
@@ -276,4 +283,21 @@ pub fn wire_import_closure_from_lockfile(
         modules_registered,
         integrity_registered
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::entry_path_from_url;
+
+    #[test]
+    fn entry_path_projects_cjs_diagnostic_metadata() {
+        assert_eq!(
+            entry_path_from_url("file:///project/app.cjs#cruft-cjs-prefix=36"),
+            "/project/app.cjs"
+        );
+        assert_eq!(
+            entry_path_from_url("file:///project/app.mjs"),
+            "/project/app.mjs"
+        );
+    }
 }

@@ -2,18 +2,136 @@
 (function () {
   'use strict';
 
+  var builtinCache = Object.create(null);
+  var require = function (id) {
+    if (builtinCache[id] !== undefined) return builtinCache[id];
+    var getBuiltin = globalThis.process && globalThis.process.getBuiltinModule;
+    var builtin = getBuiltin ? getBuiltin.call(globalThis.process, id) : undefined;
+    if (builtin !== undefined) {
+      builtinCache[id] = builtin;
+      return builtin;
+    }
+    var moduleBuiltin = builtinCache.module || (getBuiltin && getBuiltin.call(globalThis.process, 'module'));
+    if (moduleBuiltin) builtinCache.module = moduleBuiltin;
+    return moduleBuiltin.createRequire(id)(id);
+  };
+
+  (function adoptRunChildArgv() {
+    var proc = globalThis.process;
+    var env = proc && proc.env;
+    if (!env || env.NODE_TEST_CONTEXT !== 'child-v8' || !env.CRUFT_NODE_TEST_CHILD_ARGV) return;
+    try {
+      var extra = JSON.parse(env.CRUFT_NODE_TEST_CHILD_ARGV);
+      if (Array.isArray(extra)) proc.argv.push.apply(proc.argv, extra.map(String));
+    } catch (_) {}
+    delete env.CRUFT_NODE_TEST_CHILD_ARGV;
+  })();
+
   var performance = globalThis.performance;
   function now() {
     return performance && performance.now ? performance.now() : 0;
   }
 
+  function createSeededGenerator(seed) {
+    var state = Number(seed) >>> 0;
+    return function () {
+      state = (state + 0x6D2B79F5) | 0;
+      var value = Math.imul(state ^ (state >>> 15), 1 | state);
+      value ^= value + Math.imul(value ^ (value >>> 7), 61 | value);
+      return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  var rerunState = null;
+  function rerunInit() {
+    if (rerunState !== null) return rerunState;
+    var file = globalThis.__cruft_test_rerun_file ||
+      (globalThis.process && process.env && process.env.CRUFT_NODE_TEST_RERUN_FILE) || undefined;
+    if (!file) return (rerunState = false);
+    var path = require('node:path');
+    var abs = path.resolve(String(file));
+    var prev = [];
+    try {
+      var parsed = JSON.parse(require('node:fs').readFileSync(abs, 'utf8'));
+      if (Array.isArray(parsed)) prev = parsed;
+    } catch (_) {}
+    rerunState = { file: abs, prev: prev, attempt: prev.length, last: prev[prev.length - 1] || {}, counters: Object.create(null) };
+    return rerunState;
+  }
+  function rerunBase(site) {
+    var m = /^(.*):(\d+):(\d+)$/.exec(String(site));
+    if (!m) return undefined;
+    var rel = m[1];
+    try {
+      rel = require('node:path').relative(globalThis.process.cwd(), m[1]);
+    } catch (_) {}
+    return rel.split('\\').join('/') + ':' + m[2] + ':' + m[3];
+  }
+  function rerunAssign(node) {
+    var st = rerunInit();
+    if (!st || !node.parent) return;
+    var base = node.options.__rerunBase || rerunBase(node.options.__site);
+    if (!base) return;
+    var n = st.counters[base] || 0;
+    st.counters[base] = n + 1;
+    node._rerunKey = n ? base + ':(' + n + ')' : base;
+    var record = st.last[node._rerunKey];
+    if (!record) return;
+    node._replay = record;
+    if (node.fn) {
+
+      var children = Array.isArray(record.children) ? record.children : [];
+      node.fn = async function (t) {
+        for (var i = 0; i < children.length; i++) {
+          var childRecord = st.last[children[i]];
+          if (!childRecord) continue;
+          await t.test(childRecord.name, { __rerunBase: String(children[i]).replace(/:\(\d+\)$/, '') }, function () {});
+        }
+      };
+    }
+  }
+  function rerunPassed(node) {
+    var r = node.result;
+    if (!r || r.error || r.cancelled) return false;
+    if (!(r.passed || r.skipped || r.todo)) return false;
+    return node.children.every(function (c) { return c._omitted || rerunPassed(c); });
+  }
+  function rerunWrite() {
+    var st = rerunInit();
+    if (!st) return;
+    var attempt = {};
+    (function walk(node) {
+      node.children.forEach(function (c) {
+        if (c._omitted) return;
+        if (c._rerunKey && rerunPassed(c)) {
+          attempt[c._rerunKey] = {
+            passed_on_attempt: c._replay ? c._replay.passed_on_attempt : st.attempt,
+            name: c.name,
+            duration_ms: c._replay && c._replay.duration_ms !== undefined ? c._replay.duration_ms : c.result.duration_ms,
+            children: c.children.map(function (k) { return k._rerunKey; }).filter(Boolean),
+          };
+        }
+        walk(c);
+      });
+    })(root);
+    try {
+      require('node:fs').writeFileSync(st.file, JSON.stringify(st.prev.concat([attempt]), null, 2));
+    } catch (_) {}
+  }
+
   function TestNode(name, options, fn, parent) {
     this.name = name == null ? '<anonymous>' : String(name);
-    this.options = options || {};
+
+    this.options = Object.getPrototypeOf(options || {}) === null ? options : Object.assign(Object.create(null), options);
     this.fn = fn || null;
     this.parent = parent || null;
+    this.testId = ++nextTestId;
     this.depth = parent ? parent.depth + 1 : 0;
     this.children = [];
+
+    this._childRandom = globalThis.__cruft_test_randomize
+      ? createSeededGenerator(Number(globalThis.__cruft_test_random_seed) >>> 0)
+      : null;
 
     this.hooks = { before: [], after: [], beforeEach: [], afterEach: [] };
     this.result = {
@@ -70,21 +188,17 @@
     return chain;
   }
 
-  var currentTestContext = undefined;
-  var originalSetImmediateForContext = null;
+  var testContextStore;
 
   function getTestContext() {
-    return currentTestContext;
+    return testContextStore && testContextStore.getStore();
   }
 
   function withTestContext(ctx, fn) {
-    var prev = currentTestContext;
-    currentTestContext = ctx;
-    try {
-      return fn();
-    } finally {
-      currentTestContext = prev;
+    if (!testContextStore) {
+      testContextStore = new (require('node:async_hooks').AsyncLocalStorage)();
     }
+    return testContextStore.run(ctx, fn);
   }
   function sourceFileFromLocation(loc) {
     if (!loc) return null;
@@ -113,51 +227,25 @@
     }
   }
 
-  function installContextImmediateCapture() {
-    var g = globalThis;
-    if (!g || typeof g.setImmediate !== 'function') return;
-    if (originalSetImmediateForContext) return;
-    originalSetImmediateForContext = g.setImmediate;
-    g.setImmediate = function (cb) {
-      var captured = currentTestContext;
-      var rest = Array.prototype.slice.call(arguments, 1);
-      return originalSetImmediateForContext(function () {
-        var args = arguments.length ? Array.prototype.slice.call(arguments) : rest;
-        return withTestContext(captured, function () {
-          return cb.apply(null, args);
-        });
-      });
-    };
-  }
-
   function runMaybeAsync(fn, args, thisArg, ctx) {
 
-    installContextImmediateCapture();
     return new Promise(function (resolve, reject) {
       var settled = false;
-      var contextRestored = false;
-      var prevContext = currentTestContext;
-      if (ctx !== undefined) currentTestContext = ctx;
-      function restoreContext() {
-        if (contextRestored) return;
-        contextRestored = true;
-        if (ctx !== undefined) currentTestContext = prevContext;
-      }
       function done(err) {
         if (settled) return;
         settled = true;
-        restoreContext();
         if (err) reject(err);
         else resolve();
       }
       var usesCallback = fn.length >= args.length + 1;
       var ret;
       try {
-        ret = usesCallback ? fn.apply(thisArg || null, args.concat([done])) : fn.apply(thisArg || null, args);
+        ret = withTestContext(ctx === undefined ? getTestContext() : ctx, function () {
+          return usesCallback ? fn.apply(thisArg || null, args.concat([done])) : fn.apply(thisArg || null, args);
+        });
       } catch (e) {
         if (!settled) {
           settled = true;
-          restoreContext();
           reject(e);
         }
         return;
@@ -167,14 +255,12 @@
           function () {
             if (!settled) {
               settled = true;
-              restoreContext();
               resolve();
             }
           },
           function (e) {
             if (!settled) {
               settled = true;
-              restoreContext();
               reject(e);
             }
           }
@@ -182,7 +268,6 @@
       } else if (!usesCallback) {
         if (!settled) {
           settled = true;
-          restoreContext();
           resolve();
         }
       }
@@ -205,7 +290,17 @@
     var opts = node.options;
     inheritExpectedFailure(node);
     var skip = !!opts.skip;
-    var todo = !!opts.todo;
+    var todo = isTodoOption(opts.todo);
+    if (node._building && node._buildPromise) {
+      return node._buildPromise.then(function () {
+        if (!shouldRunChild(node)) {
+          node._omitted = true;
+          node.markDone();
+          return undefined;
+        }
+        return runNode(node, ctxFactory, onResult, onStart);
+      });
+    }
     var start = now();
 
     if (onStart) onStart(node);
@@ -229,9 +324,16 @@
     if (node.isDescribe) {
 
       return runHooks(node.hooks.before, node, ctxFactory)
-        .then(function () {
-          return runChildrenSequential(node, ctxFactory, onResult, onStart);
-        })
+        .then(
+          function () {
+            return runChildrenSequential(node, ctxFactory, onResult, onStart);
+          },
+          function (e) {
+
+            node.result.error = e;
+            cancelChildrenByParent(node, onResult, onStart);
+          }
+        )
         .then(function () {
           return runHooks(node.hooks.after, node, ctxFactory);
         })
@@ -251,11 +353,13 @@
     var ctx = ctxFactory(node);
     var hasSubtestsMarker = { any: false };
 
-    return runHooks(beforeEach, node, ctxFactory)
+    return runHooks(beforeEach, node, ctxFactory, true)
       .then(function () {
         if (!node.fn) return undefined;
         return withNodeFileGlobals(node, function () {
-          var result = runMaybeAsync(node.fn, [ctx], ctx, ctx);
+          var result = withDiagnosticsContext(node._diagnosticContext, function () {
+            return runMaybeAsync(node.fn, [ctx], ctx, ctx);
+          });
           var timeout = node.options && node.options.timeout;
           if (
             typeof timeout === 'number' &&
@@ -297,6 +401,9 @@
 
         if (node.children.length) {
           hasSubtestsMarker.any = true;
+          if (node._childRandom) {
+            return runChildrenSequential(node, ctxFactory, onResult, onStart);
+          }
           return Promise.all(
             node.children.map(function (c) {
               return c.donePromise();
@@ -306,7 +413,7 @@
         return undefined;
       })
       .then(function () {
-        return runHooks(afterEach, node, ctxFactory);
+        return runHooks(afterEach, node, ctxFactory, true);
       })
       .then(function () {
         return runHooks(node.hooks.after, node, ctxFactory);
@@ -335,6 +442,36 @@
           finishLeaf(node, todo, start, onResult, hasSubtestsMarker.any);
         }
       );
+  }
+
+  function cancelChildrenByParent(node, onResult, onStart) {
+    var parentOnly = node._inOnly || (node.options && node.options.only) || false;
+    var parentMatch = node._inMatch || nameMatches(node);
+    for (var i = 0; i < node.children.length; i++) {
+      var child = node.children[i];
+      if (child._omitted) continue;
+      child._inOnly = parentOnly;
+      child._inMatch = parentMatch;
+      if (!shouldRunChild(child)) {
+        child._omitted = true;
+        continue;
+      }
+      inheritTodo(child);
+      var err = new Error('test did not finish before its parent and was cancelled');
+      err.code = 'ERR_TEST_FAILURE';
+      err.failureType = 'cancelledByParent';
+      child._cancelledByParent = true;
+      child.result.passed = false;
+      child.result.cancelled = true;
+      child.result.todo = !!child.options.__todo;
+      child.result.error = err;
+      child.result.duration_ms = 0;
+      if (onStart) onStart(child);
+      if (child.isDescribe || child.children.length) cancelChildrenByParent(child, onResult, onStart);
+      child.result.isSuite = !!child.isDescribe;
+      onResult(child);
+      child.markDone();
+    }
   }
 
   function finishLeaf(node, todo, start, onResult, hadSubtests) {
@@ -373,13 +510,16 @@
     node.markDone();
   }
 
-  function runHooks(hooks, fallbackNode, ctxFactory) {
+  function runHooks(hooks, fallbackNode, ctxFactory, eachTest) {
     var p = Promise.resolve();
     hooks.forEach(function (h) {
       p = p.then(function () {
         var owner = hookNode(h, fallbackNode);
         var ctx = owner && ctxFactory ? ctxFactory(owner) : undefined;
-        return ctx ? runMaybeAsync(hookFn(h), [ctx], ctx, ctx) : runMaybeAsync(hookFn(h), []);
+        if (!ctx) return runMaybeAsync(hookFn(h), []);
+
+        var argCtx = eachTest && fallbackNode !== owner ? ctxFactory(fallbackNode) : ctx;
+        return runMaybeAsync(hookFn(h), [argCtx], argCtx, ctx);
       });
     });
     return p;
@@ -389,18 +529,69 @@
     var p = Promise.resolve();
     var parentOnly = node._inOnly || (node.options && node.options.only) || false;
     var parentMatch = node._inMatch || nameMatches(node);
-    node.children.forEach(function (child) {
+    var pending = node.children.slice();
+    var scheduled = [];
+    while (pending.length) {
+      var child;
+      if (node._childRandom && pending.length > 1) {
+        child = pending.splice(Math.floor(node._childRandom() * pending.length), 1)[0];
+      } else {
+        child = pending.shift();
+      }
+
+      if (child._omitted) continue;
       child._inOnly = parentOnly;
       child._inMatch = parentMatch;
       if (!shouldRunChild(child)) {
         child._omitted = true;
-        return;
+        continue;
       }
-      p = p.then(function () {
-        return runNode(child, ctxFactory, onResult, onStart);
+      scheduled.push(child);
+    }
+    var limit = effectiveConcurrency(node);
+    if (limit <= 1) {
+      scheduled.forEach(function (scheduledChild) {
+        p = p.then(function () {
+          return runNode(scheduledChild, ctxFactory, onResult, onStart);
+        });
       });
+      return p;
+    }
+
+    return new Promise(function (resolve, reject) {
+      var next = 0;
+      var running = 0;
+      var failed = false;
+      function pump() {
+        if (failed) return;
+        if (next >= scheduled.length && running === 0) {
+          resolve();
+          return;
+        }
+        while (running < limit && next < scheduled.length) {
+          var c = scheduled[next++];
+          running++;
+          Promise.resolve()
+            .then(function (cc) { return function () { return runNode(cc, ctxFactory, onResult, onStart); }; }(c))
+            .then(
+              function () { running--; pump(); },
+              function (e) { failed = true; reject(e); }
+            );
+        }
+      }
+      pump();
     });
-    return p;
+  }
+
+  function effectiveConcurrency(node) {
+    for (var n = node; n; n = n.parent) {
+      var c = n.options && n.options.concurrency;
+      if (c === true) return Infinity;
+      if (c === false) return 1;
+      if (typeof c === 'number' && isFinite(c) && c >= 1) return Math.floor(c);
+      if (typeof c === 'number' && c === Infinity) return Infinity;
+    }
+    return 1;
   }
 
   var kernel = {
@@ -410,6 +601,16 @@
 
   var activeRegistrationFile = null;
 
+  function captureCallSite() {
+    var stack = String(new Error().stack || '').split('\n');
+    for (var i = 2; i < stack.length; i++) {
+      var line = stack[i];
+      if (!line || line.indexOf('test_runner') !== -1 || line.indexOf('cruft-test-driver-') !== -1) continue;
+      var m = line.match(/\(?([^()\s]+:\d+:\d+)\)?\s*$/);
+      if (m) return m[1].indexOf('file://') === 0 ? m[1].slice('file://'.length) : m[1];
+    }
+    return undefined;
+  }
   function captureLocation() {
 
     if (globalThis.__cruft_current_test_file) {
@@ -451,14 +652,21 @@
       fn = options;
       options = undefined;
     }
-    options = options || {};
+
+    options = Object.assign(Object.create(null), options || {});
+
+    if (Object.prototype.hasOwnProperty.call(options, 'name')) name = options.name;
+    if (Object.prototype.hasOwnProperty.call(options, 'fn')) fn = options.fn;
     return { name: name, options: options, fn: fn };
   }
 
-  function outOfRange(name, value) {
-    var e = new RangeError('The value of "' + name + '" is out of range. Received ' + String(value));
-    e.code = 'ERR_OUT_OF_RANGE';
-    return e;
+  function outOfRange(name, value, range) {
+    if (range === undefined) {
+      var e = new RangeError('The value of "' + name + '" is out of range. Received ' + String(value));
+      e.code = 'ERR_OUT_OF_RANGE';
+      return e;
+    }
+    return globalThis.__cruft_node_out_of_range(name, range, value);
   }
 
   function invalidArgValue(name, value) {
@@ -510,10 +718,13 @@
     return { active: true, label: '', matcher: null };
   }
 
+  function isTodoOption(v) {
+    return v !== undefined && v !== false && v !== null;
+  }
   function inheritTodo(node) {
     if (!node || !node.options) return;
     if (node.options.__todoNormalized) return;
-    var t = !!node.options.todo;
+    var t = isTodoOption(node.options.todo);
     if (!t && node.parent && node.parent.options && node.parent.options.__todo) t = true;
     node.options.__todo = t;
     node.options.__todoNormalized = true;
@@ -594,23 +805,23 @@
     if (Object.prototype.hasOwnProperty.call(options, 'timeout')) {
       var timeout = options.timeout;
       if (timeout !== null && timeout !== undefined && timeout !== Infinity) {
-        if (typeof timeout !== 'number') throw invalidArgType('timeout', 'number', timeout);
-        if (Number.isNaN(timeout) || timeout < 0 || timeout > 0xffffffff) {
-          throw outOfRange('timeout', timeout);
+        if (typeof timeout !== 'number') throw invalidArgType('options.timeout', 'number', timeout);
+
+        if (Number.isNaN(timeout) || timeout < 0 || timeout > 2147483647) {
+          throw outOfRange('options.timeout', timeout, '>= 0 && <= 2147483647');
         }
       }
     }
     if (Object.prototype.hasOwnProperty.call(options, 'concurrency')) {
       var concurrency = options.concurrency;
       if (concurrency !== null && concurrency !== undefined && concurrency !== true && concurrency !== false) {
-        if (typeof concurrency !== 'number') throw invalidArgType('concurrency', 'number', concurrency);
-        if (
-          !Number.isFinite(concurrency) ||
-          Math.floor(concurrency) !== concurrency ||
-          concurrency < 1 ||
-          concurrency > 0x80000000
-        ) {
-          throw outOfRange('concurrency', concurrency);
+        if (typeof concurrency !== 'number') throw invalidArgType('options.concurrency', ['boolean', 'number'], concurrency);
+
+        if (!Number.isInteger(concurrency)) {
+          throw outOfRange('options.concurrency', concurrency, 'an integer');
+        }
+        if (concurrency < 1 || concurrency > 4294967295) {
+          throw outOfRange('options.concurrency', concurrency, '>= 1 && <= 4294967295');
         }
       }
     }
@@ -654,13 +865,201 @@
       var tag = tags[i];
       if (typeof tag !== 'string') throw invalidArgType('options.tags', 'string', tag);
       if (tag === '') throw invalidArgValue('options.tags', tag);
+
+      if (/[\s&|!()*]/.test(tag)) throw invalidArgValue('options.tags', tag);
       var canonical = tag.toLowerCase();
+      if (canonical === 'and' || canonical === 'or' || canonical === 'not') {
+        var reserved = new TypeError("The property 'options.tags[" + i + "]' must not be the reserved word '" + canonical + "'");
+        reserved.code = 'ERR_INVALID_ARG_VALUE';
+        throw withCodeInStack(reserved);
+      }
       if (!seen[canonical]) {
         seen[canonical] = true;
         out.push(canonical);
       }
     }
     return out;
+  }
+
+  function normalizeTestTagFilters(filters) {
+    if (filters == null) return null;
+    if (!Array.isArray(filters)) filters = [filters];
+    if (filters.length === 0) return null;
+    var out = [];
+    for (var i = 0; i < filters.length; i++) {
+      var filter = filters[i];
+      if (typeof filter !== 'string') {
+        throw invalidArgType('options.testTagFilters[' + i + ']', 'string', filter);
+      }
+      if (filter === '') {
+        throw invalidArgValue('options.testTagFilters[' + i + ']', filter);
+      }
+      out.push(filter.toLowerCase());
+    }
+    return out;
+  }
+
+  function withCodeInStack(error) {
+    if (typeof error.stack === 'string') {
+      error.stack = error.stack.replace(/^([A-Za-z]*Error): /, '$1 [' + error.code + ']: ');
+    }
+    return error;
+  }
+
+  function tagFilterSyntaxError(name, detail) {
+    var error = new TypeError("The argument '" + String(name) + "' " + detail);
+    error.code = 'ERR_INVALID_ARG_VALUE';
+    return withCodeInStack(error);
+  }
+
+  function tagFilterInvalidValue(name, value) {
+    var error = new TypeError(
+      "The argument '" + String(name) + "' is invalid. Received '" + String(value) + "'"
+    );
+    error.code = 'ERR_INVALID_ARG_VALUE';
+    return error;
+  }
+
+  function tokenizeTagFilterExpression(expression, name) {
+    var tokens = [];
+    var index = 0;
+    while (index < expression.length) {
+      var ch = expression[index];
+      if (/\s/.test(ch)) {
+        index++;
+        continue;
+      }
+      if (ch === '(' || ch === ')' || ch === '!') {
+        tokens.push({ type: ch, text: ch, pos: index });
+        index++;
+        continue;
+      }
+      if (ch === '&' || ch === '|') {
+        if (expression[index + 1] !== ch) throw tagFilterSyntaxError(name, "unexpected token '" + ch + "' at position " + index);
+        tokens.push({ type: ch === '&' ? 'and' : 'or', text: ch + ch, pos: index });
+        index += 2;
+        continue;
+      }
+      var start = index;
+      while (index < expression.length && !/\s/.test(expression[index]) &&
+             expression[index] !== '(' && expression[index] !== ')' &&
+             expression[index] !== '!' && expression[index] !== '&' && expression[index] !== '|') {
+        index++;
+      }
+      var value = expression.slice(start, index);
+      var word = value.toLowerCase();
+      tokens.push({ type: word === 'and' || word === 'or' || word === 'not' ? word : 'tag', value: word, text: value, pos: start });
+    }
+    return tokens;
+  }
+
+  function parseTagFilterExpression(expression, name) {
+    if (typeof expression !== 'string') {
+      throw invalidArgType(name || 'expression', 'string', expression);
+    }
+    var tokens = tokenizeTagFilterExpression(expression, name || 'expression');
+    var position = 0;
+    var argName = name || 'expression';
+
+    var invalid = function () {
+      var token = tokens[position];
+      throw tagFilterSyntaxError(argName, token
+        ? "unexpected token '" + token.text + "' at position " + token.pos
+        : "unexpected token 'EOF' at position " + expression.length);
+    };
+    var peek = function () { return tokens[position]; };
+    var consume = function () { return tokens[position++]; };
+    var parsePrimary = function () {
+      var token = peek();
+      if (!token) return invalid();
+      if (token.type === 'tag') {
+        consume();
+        return { type: 'tag', value: token.value };
+      }
+      if (token.type === '(') {
+        consume();
+        var nested = parseOr();
+        var close = peek();
+        if (!close || close.type !== ')') {
+          throw tagFilterSyntaxError(argName, "expected ')' at position " + (close ? close.pos : expression.length));
+        }
+        consume();
+        return nested;
+      }
+      return invalid();
+    };
+    var parseNot = function () {
+      if (peek() && (peek().type === 'not' || peek().type === '!')) {
+        consume();
+        return { type: 'not', value: parseNot() };
+      }
+      return parsePrimary();
+    };
+    var parseAnd = function () {
+      var left = parseNot();
+      while (peek() && peek().type === 'and') {
+        consume();
+        left = { type: 'and', left: left, right: parseNot() };
+      }
+      return left;
+    };
+    var parseOr = function () {
+      var left = parseAnd();
+      while (peek() && peek().type === 'or') {
+        consume();
+        left = { type: 'or', left: left, right: parseAnd() };
+      }
+      return left;
+    };
+    if (tokens.length === 0) return invalid();
+    var parsed = parseOr();
+    if (position !== tokens.length) return invalid();
+    return parsed;
+  }
+
+  function tagFilterPatternMatches(pattern, tag) {
+    var patternIndex = 0;
+    var tagIndex = 0;
+    var star = -1;
+    var restart = 0;
+    while (tagIndex < tag.length) {
+      if (patternIndex < pattern.length && pattern[patternIndex] !== '*' && pattern[patternIndex] === tag[tagIndex]) {
+        patternIndex++;
+        tagIndex++;
+      } else if (patternIndex < pattern.length && pattern[patternIndex] === '*') {
+        star = patternIndex++;
+        restart = tagIndex;
+      } else if (star !== -1) {
+        patternIndex = star + 1;
+        tagIndex = ++restart;
+      } else {
+        return false;
+      }
+    }
+    while (patternIndex < pattern.length && pattern[patternIndex] === '*') patternIndex++;
+    return patternIndex === pattern.length;
+  }
+
+  function evaluateTagFilterExpression(expression, tags) {
+    if (expression.type === 'tag') {
+      var iterator = tags.values();
+      for (var next = iterator.next(); !next.done; next = iterator.next()) {
+        if (tagFilterPatternMatches(expression.value, next.value)) return true;
+      }
+      return false;
+    }
+    if (expression.type === 'not') return !evaluateTagFilterExpression(expression.value, tags);
+    if (expression.type === 'and') {
+      return evaluateTagFilterExpression(expression.left, tags) && evaluateTagFilterExpression(expression.right, tags);
+    }
+    return evaluateTagFilterExpression(expression.left, tags) || evaluateTagFilterExpression(expression.right, tags);
+  }
+
+  function evaluateTagFilters(filters, tags) {
+    for (var i = 0; i < filters.length; i++) {
+      if (!evaluateTagFilterExpression(filters[i], tags)) return false;
+    }
+    return true;
   }
 
   function ownTags(node) {
@@ -695,6 +1094,7 @@
     return Object.freeze(out);
   }
 
+  var nextTestId = 0;
   var root = new TestNode('<root>', {}, null, null);
   root.isDescribe = true;
   var currentSuite = root;
@@ -718,7 +1118,52 @@
     if (nameMatches(node)) return true;
     return node.children.some(nodeMatchesTree);
   }
+
+  function parseTestPattern(pattern) {
+    var m = /^\/([\s\S]*)\/([a-z]*)$/.exec(pattern);
+    return m ? new RegExp(m[1], m[2]) : new RegExp(pattern);
+  }
+
+  var cliTagFilters = null;
+  var cliSkipPatterns = null;
+  var cliFiltersPrepared = false;
+  function prepareCliFilters() {
+    if (cliFiltersPrepared) return;
+    cliFiltersPrepared = true;
+    var tags = globalThis.__cruft_test_tag_filters;
+    if (Array.isArray(tags) && tags.length) {
+      cliTagFilters = tags.map(function (f, i) {
+        return parseTagFilterExpression(String(f).toLowerCase(), '--experimental-test-tag-filter[' + i + ']');
+      });
+    }
+    var skips = globalThis.__cruft_test_skip_patterns;
+    if (Array.isArray(skips) && skips.length) cliSkipPatterns = skips.map(function (p) { return parseTestPattern(String(p)); });
+  }
+
+  function inheritedTagSet(node) {
+    var set = new Set();
+    for (var n = node; n; n = n.parent) {
+      var own = ownTags(n);
+      for (var i = 0; i < own.length; i++) set.add(own[i]);
+    }
+    return set;
+  }
+
+  function nodeMatchesTagTree(node) {
+    if (node.isDescribe || node.children.length) return node.children.some(nodeMatchesTagTree);
+    return evaluateTagFilters(cliTagFilters, inheritedTagSet(node));
+  }
+  function nodeSkippedByPattern(node) {
+    if (!cliSkipPatterns) return false;
+    for (var i = 0; i < cliSkipPatterns.length; i++) if (cliSkipPatterns[i].test(node.name)) return true;
+    return false;
+  }
+
   function shouldRunChild(child) {
+
+    if (child._buildPromise && child._building) return true;
+    if (nodeSkippedByPattern(child)) return false;
+    if (cliTagFilters && !nodeMatchesTagTree(child)) return false;
     var onlyOk = !hasOnly || child._inOnly || nodeContainsOnly(child);
     var matchOk = !namePattern || child._inMatch || nodeMatchesTree(child);
     return onlyOk && matchOk;
@@ -738,6 +1183,10 @@
       outputBuffer += s;
       return;
     }
+    if (globalThis.__cruft_test_reporter_destination === 'stderr' && globalThis.process && process.stderr && process.stderr.write) {
+      process.stderr.write(s);
+      return;
+    }
     if (globalThis.process && process.stdout && process.stdout.write) {
       process.stdout.write(s);
     } else {
@@ -752,11 +1201,24 @@
     return s;
   }
 
+  function tapIndent(depth) {
+    return indent(depth * 2);
+  }
+
+  function directiveReason(r, options) {
+    var reason;
+    if (r.skipped) reason = r.skipMessage !== undefined ? r.skipMessage : options && options.skip;
+    else reason = r.todoMessage !== undefined ? r.todoMessage : options && options.todo;
+    return typeof reason === 'string' && reason !== '' ? ' ' + reason : '';
+  }
+
   function fmtDuration(ms) {
     return '(' + ms.toFixed(6).replace(/0+$/, '').replace(/\.$/, '') + 'ms)';
   }
 
   var diagnosticsChannel = null;
+  var diagnosticsAsyncContext = null;
+  var diagnosticsStartCaptureInstalled = false;
   function dc() {
     if (diagnosticsChannel !== null) return diagnosticsChannel;
     try {
@@ -767,6 +1229,30 @@
     return diagnosticsChannel;
   }
 
+  function installDiagnosticsStartCapture() {
+    if (diagnosticsStartCaptureInstalled) return;
+    var mod = dc();
+    if (!mod || typeof mod.channel !== 'function') return;
+    try {
+      diagnosticsAsyncContext = require('node:async_hooks');
+      if (!diagnosticsAsyncContext || typeof diagnosticsAsyncContext.AsyncLocalStorage !== 'function') return;
+      var start = mod.channel('tracing:node.test:start');
+      if (!start || typeof start.subscribe !== 'function') return;
+      start.subscribe(function (data) {
+        if (!data || typeof data !== 'object') return;
+        try {
+          data.__cruftTestDiagnosticSnapshot = diagnosticsAsyncContext.AsyncLocalStorage.snapshot();
+        } catch (_) {}
+      });
+      diagnosticsStartCaptureInstalled = true;
+    } catch (_) {}
+  }
+
+  function withDiagnosticsContext(snapshot, fn) {
+    if (typeof snapshot !== 'function') return fn();
+    return snapshot(fn);
+  }
+
   function testEventType(node) {
     return node.isDescribe || node.name === '<root>' ? 'suite' : 'test';
   }
@@ -775,10 +1261,12 @@
     var mod = dc();
     if (!mod || typeof mod.channel !== 'function') return;
     try {
-      mod.channel('tracing:node.test:' + kind).publish({
+      var data = {
         name: node.name,
         type: testEventType(node),
-      });
+      };
+      mod.channel('tracing:node.test:' + kind).publish(data);
+      return data.__cruftTestDiagnosticSnapshot;
     } catch (_) {}
   }
 
@@ -786,7 +1274,8 @@
   function reporter() {
     if (reporterName === null) {
       var r = globalThis.__cruft_test_reporter;
-      reporterName = r === 'tap' || r === 'junit' ? r : 'spec';
+      reporterName = r === 'tap' || r === 'junit' || r === 'dot' ? r
+        : typeof r === 'string' && r !== '' && r !== 'spec' && r !== 'lcov' ? 'custom' : 'spec';
     }
     return reporterName;
   }
@@ -798,7 +1287,8 @@
     }
   }
   function finishRunTap(total) {
-    out('1..' + root.children.length + '\n');
+    tapDrain(root);
+    out('1..' + reportedChildren(root).length + '\n');
     out('# tests ' + counts.tests + '\n');
     out('# suites ' + counts.suites + '\n');
     out('# pass ' + counts.pass + '\n');
@@ -825,22 +1315,37 @@
   }
 
   function onStart(node) {
-    publishTestDiagnostic('start', node);
+    installDiagnosticsStartCapture();
+    var snapshot = publishTestDiagnostic('start', node);
+    if (snapshot) node._diagnosticContext = snapshot;
     if (node === root) return;
-    if (reporter() === 'junit') return;
+    if (reporter() === 'custom') {
+      customEvent('test:enqueue', customData(node));
+      customEvent('test:dequeue', customData(node));
+      return snapshot;
+    }
+    if (reporter() === 'junit') return snapshot;
     if (reporter() === 'tap') {
       ensureTapHeader();
       if (!node._announced) {
         node._announced = true;
-        out(indent(node.depth - 1) + '# Subtest: ' + node.name + '\n');
+        if (node.parent && node._tapStartSeq === undefined) {
+          node._tapStartSeq = node.parent._tapStarted = (node.parent._tapStarted || 0) + 1;
+        }
+        tapOut(node, tapIndent(node.depth - 1) + '# Subtest: ' + node.name + '\n');
       }
-      return;
+      return snapshot;
     }
-    if (node.isDescribe) announceSpec(node);
+    if (node.isDescribe && reporter() === 'spec') announceSpec(node);
+    return snapshot;
   }
 
+  function isStreamOwned(node) {
+    for (var n = node; n; n = n.parent) if (n._streamOwned) return true;
+    return false;
+  }
   function announceSpec(node) {
-    if (node === root || node._announced) return;
+    if (node === root || node._announced || isStreamOwned(node)) return;
     node._announced = true;
     out(indent(node.depth - 1) + '▶ ' + node.name + '\n');
   }
@@ -850,18 +1355,25 @@
   }
 
   function onResult(node) {
-    if (node === root) publishTestDiagnostic('start', node);
-    if (
-      node !== root &&
-      !node.isDescribe &&
-      !node.result.passed &&
-      !node.result.skipped &&
-      !node.result.todo &&
-      !node.result.cancelled
-    ) {
-      publishTestDiagnostic('error', node);
+    if (node._replay && node.result) {
+
+      if (node._replay.duration_ms !== undefined) node.result.duration_ms = node._replay.duration_ms;
+      node.result.passed_on_attempt = node._replay.passed_on_attempt;
     }
-    publishTestDiagnostic('end', node);
+    withDiagnosticsContext(node._diagnosticContext, function () {
+      if (node === root) publishTestDiagnostic('start', node);
+      if (
+        node !== root &&
+        !node.isDescribe &&
+        !node.result.passed &&
+        !node.result.skipped &&
+        !node.result.todo &&
+        !node.result.cancelled
+      ) {
+        publishTestDiagnostic('error', node);
+      }
+      publishTestDiagnostic('end', node);
+    });
 
     if (node !== root) {
       var rc = node.result;
@@ -872,9 +1384,11 @@
         if (rc.cancelled) counts.cancelled++;
       } else {
         counts.tests++;
-        if (rc.cancelled) counts.cancelled++;
-        else if (rc.skipped) counts.skipped++;
+
+        if (rc.cancelled && !(node._cancelledByParent && rc.todo)) counts.cancelled++;
+        if (rc.skipped) counts.skipped++;
         else if (rc.todo) counts.todo++;
+        else if (node._cancelledByParent) {}
         else if (rc.passed) counts.pass++;
         else counts.fail++;
       }
@@ -889,8 +1403,306 @@
     ) {
       failures.push(node);
     }
-    if (reporter() === 'tap') emitTapResult(node);
+    if (reporter() === 'custom') emitCustomResult(node);
+    else if (reporter() === 'tap') emitTapResult(node);
     else if (reporter() === 'spec') emitSpecResult(node);
+    else if (reporter() === 'dot') emitDotResult(node);
+  }
+
+  var custom = null;
+  var BUILTIN_STREAM_REPORTERS = {
+    get tap() { return tapReporter; },
+    get spec() { return specReporter; },
+    get dot() { return dotReporter; },
+    get junit() { return junitReporter; },
+    get lcov() { return lcovReporter; },
+  };
+  function customEvent(type, data) {
+    if (!custom || custom.ended) return;
+    custom.sinks.forEach(function (sink) {
+      sink.queue.push({ type: type, data: data });
+      var w = sink.waiters.shift();
+      if (w) w();
+    });
+  }
+  function customFile(node) {
+    for (var n = node; n; n = n.parent) {
+      if (n.result && n.result.location) return sourceFileFromLocation(n.result.location) || n.result.location;
+    }
+    return undefined;
+  }
+  function customData(node) {
+    var site = /^(.*):(\d+):(\d+)$/.exec(String(node.options && node.options.__site || ''));
+    return {
+      name: node.name,
+      nesting: Math.max(0, node.depth - 1),
+      testNumber: node.parent ? reportedChildren(node.parent).indexOf(node) + 1 : 1,
+      file: customFile(node),
+      line: site ? Number(site[2]) : undefined,
+      column: site ? Number(site[3]) : undefined,
+    };
+  }
+  function emitCustomResult(node) {
+    if (node === root || isStreamOwned(node)) return;
+    var r = node.result;
+    var data = customData(node);
+    var kids = reportedChildren(node).length;
+    var failed = r.todo && !r.skipped ? false : !(r.passed || r.skipped);
+    data.details = { duration_ms: r.duration_ms, type: node.isDescribe ? 'suite' : 'test' };
+    if (r.error) data.details.error = r.error;
+    else if (failed && kids) {
+
+      var failedKids = reportedChildren(node).filter(function (c) {
+        var cr = c.result;
+        return cr && !cr.passed && !cr.skipped && !(cr.todo && !cr.error);
+      }).length;
+      var cause = failedKids + (failedKids === 1 ? ' subtest failed' : ' subtests failed');
+      var wrapped = new Error(cause);
+      wrapped.code = 'ERR_TEST_FAILURE';
+      wrapped.failureType = 'subtestsFailed';
+      wrapped.cause = cause;
+      data.details.error = wrapped;
+    }
+    if (r.skipped) data.skip = true;
+    if (r.todo) data.todo = true;
+
+    customEvent('test:complete', Object.assign({ passed: !failed }, data));
+    node._customReport = { data: data, failed: failed, kids: kids };
+    if (node.depth === 1) customReportTree(node);
+  }
+  function customReportTree(node) {
+    var rep = node._customReport;
+    if (!rep) return;
+    customEvent('test:start', customData(node));
+    tapReportOrder(node).forEach(customReportTree);
+    if (rep.kids) customEvent('test:plan', { nesting: rep.data.nesting + 1, count: rep.kids, file: rep.data.file });
+    customEvent(rep.failed ? 'test:fail' : 'test:pass', rep.data);
+  }
+  function customFail(error, aborted) {
+    var stderr = globalThis.process && process.stderr;
+    var text;
+    if (aborted) {
+      text = 'AbortError: The operation was aborted\nEmitted \'error\' event on Duplex instance at:\n' +
+        '{\n  code: \'ABORT_ERR\'\n}\n';
+    } else {
+      try {
+        text = require('node:util').inspect(error) + '\n';
+      } catch (_) {
+        text = String(error && error.stack || error) + '\n';
+      }
+    }
+    if (stderr && stderr.write) stderr.write(text);
+    if (globalThis.process) process.exit(7);
+  }
+  function sinkWrite(sink, chunk) {
+    var text = typeof chunk === 'string' ? chunk : String(chunk);
+    var dest = sink.destination;
+    if (dest && dest !== 'stdout' && dest !== 'stderr') {
+      sink.fileOut += text;
+      return;
+    }
+    (dest === 'stderr' ? process.stderr : process.stdout).write(text);
+  }
+  function resolveReporterSpecifier(spec) {
+    var path = require('node:path');
+    var url = require('node:url');
+    if (spec.indexOf('file:') === 0) return spec;
+    if (spec.charAt(0) === '.' || spec.charAt(0) === '/') return url.pathToFileURL(path.resolve(spec)).href;
+
+    try {
+      var cwdRequire = require('node:module').createRequire(path.join(process.cwd(), 'noop.js'));
+      return url.pathToFileURL(cwdRequire.resolve(spec)).href;
+    } catch (_) {}
+    try {
+      var pkgDir = path.join(process.cwd(), 'node_modules', spec);
+      var pkg = JSON.parse(require('node:fs').readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+      var entry = typeof pkg.exports === 'string' ? pkg.exports : (pkg.exports && (pkg.exports.import || pkg.exports.default)) || pkg.main || 'index.js';
+      return url.pathToFileURL(path.join(pkgDir, entry)).href;
+    } catch (_) {}
+    return spec;
+  }
+  function sinkSource(sink) {
+    var source = {};
+    source[Symbol.asyncIterator] = function () {
+      return {
+        next: function () {
+          if (sink.queue.length) return Promise.resolve({ value: sink.queue.shift(), done: false });
+          if (custom.ended) return Promise.resolve({ value: undefined, done: true });
+          return new Promise(function (resolve) {
+            sink.waiters.push(function () {
+              if (sink.queue.length) resolve({ value: sink.queue.shift(), done: false });
+              else resolve({ value: undefined, done: true });
+            });
+          });
+        },
+        return: function () { return Promise.resolve({ value: undefined, done: true }); },
+      };
+    };
+    return source;
+  }
+  async function loadReporter(spec) {
+    var builtin = BUILTIN_STREAM_REPORTERS[spec];
+    if (builtin) return { fn: builtin };
+    var mod;
+    try {
+      mod = await import(resolveReporterSpecifier(spec));
+    } catch (e) {
+      return customFail(e);
+    }
+    var fn = mod && (typeof mod.default === 'function' ? mod.default : typeof mod === 'function' ? mod : null);
+    if (!fn && mod && mod.default && typeof mod.default.default === 'function') fn = mod.default.default;
+    var transform = !fn && mod && mod.default && typeof mod.default.write === 'function' && typeof mod.default.on === 'function' ? mod.default : null;
+    if (!fn && !transform) {
+      var bad = new TypeError('The "reporter" argument must be of type function or an instance of Transform. Received an instance of Object');
+      bad.code = 'ERR_INVALID_ARG_TYPE';
+      return customFail(bad);
+    }
+    return { fn: fn, transform: transform };
+  }
+  function startSink(sink, loaded) {
+    var source = sinkSource(sink);
+    if (loaded.transform) {
+
+      var transform = loaded.transform;
+      transform.on('data', function (chunk) { sinkWrite(sink, chunk); });
+      sink.done = new Promise(function (resolve) {
+        transform.on('end', resolve);
+        transform.on('error', function (e) { customFail(e); });
+      });
+      (async function () {
+        for await (var event of source) transform.write(event);
+        transform.end();
+      })();
+      return;
+    }
+    sink.done = (async function () {
+      var output = loaded.fn(source);
+      for await (var chunk of output) sinkWrite(sink, chunk);
+    })().then(function () {
+
+      if (!custom.ended) customFail(null, true);
+    }, function (e) {
+      customFail(e);
+    });
+  }
+  Object.defineProperty(globalThis, '__cruft_test_prepare_reporter', {
+    value: async function () {
+      var list = globalThis.__cruft_test_cli_reporters;
+      var dests = globalThis.__cruft_test_cli_reporter_destinations || [];
+      var specs;
+      if (Array.isArray(list) && list.length > 1) {
+        specs = list.map(function (r, i) { return { spec: String(r), destination: dests[i] }; });
+        reporterName = 'custom';
+      } else {
+
+        if (reporter() !== 'custom' && reporter() !== 'junit') return;
+        specs = [{ spec: String(globalThis.__cruft_test_reporter), destination: globalThis.__cruft_test_reporter_destination }];
+        reporterName = 'custom';
+      }
+      custom = { sinks: [], ended: false, files: [] };
+      for (var i = 0; i < specs.length; i++) {
+        var loaded = await loadReporter(specs[i].spec);
+        if (!loaded) return;
+        var sink = { queue: [], waiters: [], fileOut: '', destination: specs[i].destination };
+        custom.sinks.push(sink);
+        startSink(sink, loaded);
+      }
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, '__cruft_test_custom_file_begin', {
+    value: function (file) {
+      if (!custom) return;
+      custom.files.push(file);
+      var data = { name: file, nesting: 0, file: file };
+      customEvent('test:enqueue', data);
+      customEvent('test:dequeue', data);
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  function finishRunCustom(total) {
+    var success = counts.fail === 0 && counts.cancelled === 0;
+    custom.files.forEach(function (file) {
+      var top = reportedChildren(root).filter(function (c) { return customFile(c) === file; });
+      var failed = top.some(function (c) { var r = c.result; return !(r.passed || r.skipped || (r.todo && !r.error)); });
+      customEvent('test:plan', { nesting: 0, count: top.length, file: file });
+      customEvent('test:complete', { name: file, nesting: 0, file: file, passed: !failed, details: { duration_ms: total, type: 'test' } });
+      customEvent('test:summary', { file: file, success: !failed, counts: summaryCounts(), duration_ms: total });
+    });
+    ['tests ' + counts.tests, 'suites ' + counts.suites, 'pass ' + counts.pass, 'fail ' + counts.fail,
+      'cancelled ' + counts.cancelled, 'skipped ' + counts.skipped, 'todo ' + counts.todo,
+      'duration_ms ' + total.toFixed(6)].forEach(function (message) {
+      customEvent('test:diagnostic', { nesting: 0, message: message });
+    });
+    customEvent('test:summary', { success: success, counts: summaryCounts(), duration_ms: total });
+    custom.ended = true;
+    custom.sinks.forEach(function (sink) {
+      while (sink.waiters.length) sink.waiters.shift()();
+    });
+  }
+  function summaryCounts() {
+    return {
+      tests: counts.tests, suites: counts.suites, passed: counts.pass, failed: counts.fail,
+      cancelled: counts.cancelled, skipped: counts.skipped, todo: counts.todo,
+      topLevel: reportedChildren(root).length,
+    };
+  }
+  Object.defineProperty(globalThis, '__cruft_test_reporter_finish', {
+    value: function () {
+      if (!custom) return undefined;
+      return Promise.all(custom.sinks.map(function (sink) {
+        return Promise.resolve(sink.done).then(function () {
+          var dest = sink.destination;
+          if (dest && dest !== 'stdout' && dest !== 'stderr') {
+            try { require('node:fs').writeFileSync(dest, sink.fileOut); } catch (_) {}
+          }
+        });
+      }));
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  var dotFailures = [];
+  var dotColumn = 0;
+  function emitDotResult(node) {
+    if (node === root || isStreamOwned(node)) return;
+    var r = node.result;
+    var failed = r.todo && !r.skipped ? false : !(r.passed || r.skipped);
+    if (r.cancelled) failed = true;
+    out(failed ? 'X' : '.');
+    if (failed) dotFailures.push(node);
+    var columns = Math.max((globalThis.process && process.stdout && process.stdout.columns) || 20, 20);
+    if (++dotColumn === columns) {
+      out('\n');
+      dotColumn = 0;
+    }
+  }
+  function finishRunDot() {
+    out('\n');
+    if (!dotFailures.length) return;
+    out('\nFailed tests:\n\n');
+    dotFailures.forEach(function (node) {
+      var r = node.result;
+      out('✖ ' + node.name + ' ' + fmtDuration(r.duration_ms) + '\n');
+      var err = r.error;
+      var body;
+      if (err && err.stack) body = String(err.stack);
+      else if (err) body = String(err.message || err);
+      else {
+        var failedKids = reportedChildren(node).filter(function (c) {
+          var cr = c.result;
+          return cr && !cr.passed && !cr.skipped && !cr.todo;
+        }).length;
+        body = "'" + failedKids + (failedKids === 1 ? ' subtest failed' : ' subtests failed') + "'";
+      }
+      out(body.split('\n').map(function (l) { return '  ' + l; }).join('\n') + '\n');
+    });
   }
 
   function emitSpecResult(node) {
@@ -901,45 +1713,140 @@
       : '';
     var suffix = r.skipped ? ' # SKIP' : r.todo ? ' # TODO' : expectedFailureDirective;
     var symbol = r.skipped ? '﹣' : r.cancelled ? '✖' : r.passed ? '✔' : '✖';
-    out(pad + symbol + ' ' + node.name + ' ' + fmtDuration(r.duration_ms) + suffix + '\n');
+    var replayed = r.passed_on_attempt !== undefined ? ' (passed on attempt ' + r.passed_on_attempt + ')' : '';
+    out(pad + symbol + ' ' + node.name + ' ' + fmtDuration(r.duration_ms) + suffix + replayed + '\n');
   }
 
+  function reportedChildren(node) {
+    return node.children.filter(function (c) { return !c._omitted; });
+  }
+
+  function tapOut(node, text) {
+    if (!node || node === root) return out(text);
+    (node._tapBuf || (node._tapBuf = [])).push(text);
+  }
+  function tapFlushInto(parent, text) {
+    if (!parent || parent === root) out(text);
+    else (parent._tapBuf || (parent._tapBuf = [])).push(text);
+  }
+
+  function tapReportOrder(parent) {
+    return reportedChildren(parent).slice().sort(function (x, y) {
+      var a = x._tapStartSeq === undefined ? Infinity : x._tapStartSeq;
+      var b = y._tapStartSeq === undefined ? Infinity : y._tapStartSeq;
+      return a - b;
+    });
+  }
+  function tapAdvance(parent) {
+    var kids = tapReportOrder(parent);
+    var next = parent._tapNext || 0;
+    while (next < kids.length && kids[next]._tapDone) {
+      var buf = kids[next]._tapBuf;
+      if (buf && buf.length) tapFlushInto(parent, buf.join(''));
+      kids[next]._tapBuf = null;
+      next++;
+    }
+    parent._tapNext = next;
+  }
+
+  function tapDrain(node) {
+    node.children.forEach(function (c) {
+      tapDrain(c);
+      if (c._tapBuf && c._tapBuf.length) tapFlushInto(node, c._tapBuf.join(''));
+      c._tapBuf = null;
+    });
+  }
+  function yamlQuote(value) {
+    return "'" + String(value).replace(/'/g, "''").replace(/\n/g, ' ') + "'";
+  }
+  function stackFrames(err) {
+    var stack = err && typeof err.stack === 'string' ? err.stack.split('\n') : [];
+    var frames = [];
+    for (var i = 0; i < stack.length; i++) {
+      var m = stack[i].match(/^\s+at (.*)$/);
+      if (m) frames.push(m[1]);
+    }
+    return frames;
+  }
   function emitTapResult(node) {
     ensureTapHeader();
+    var out = function (text) { tapOut(node, text); };
     var r = node.result;
-    var pad = indent(node.depth - 1 < 0 ? 0 : node.depth - 1);
+    var pad = tapIndent(node.depth - 1 < 0 ? 0 : node.depth - 1);
 
-    var num = node.parent ? node.parent.children.indexOf(node) + 1 : 1;
+    var num = node.parent ? reportedChildren(node.parent).indexOf(node) + 1 : 1;
 
-    if (node.children.length) {
-      out(pad + '  1..' + node.children.length + '\n');
+    var reported = reportedChildren(node).length;
+    if (reported) {
+      out(pad + '    1..' + reported + '\n');
     }
-    var status = r.passed || r.skipped || r.todo ? 'ok' : 'not ok';
+
+    var status = (r.todo && !r.skipped ? !r.error : r.passed || r.skipped) ? 'ok' : 'not ok';
     var expectedFailureDirective = r.expectFailure
       ? ' # EXPECTED FAILURE' + (r.expectFailureLabel ? ' ' + r.expectFailureLabel : '')
       : '';
-    var directive = r.skipped ? ' # SKIP' : r.todo ? ' # TODO' : expectedFailureDirective;
+    var directive = r.skipped
+      ? ' # SKIP' + directiveReason(r, node.options)
+      : r.todo
+        ? ' # TODO' + directiveReason(r, node.options)
+        : expectedFailureDirective;
+    var rst = rerunInit();
+    if (rst && globalThis.process && process.env && process.env.NODE_TEST_CONTEXT === 'child-v8') {
+      out(pad + '# ' + TEST_ATTEMPT_MARKER + JSON.stringify({ attempt: rst.attempt, passed_on_attempt: r.passed_on_attempt }) + '\n');
+    }
     out(pad + status + ' ' + num + ' - ' + node.name + directive + '\n');
     out(pad + '  ---\n');
     out(pad + '  duration_ms: ' + r.duration_ms.toFixed(6) + '\n');
     out(pad + "  type: '" + (node.isDescribe ? 'suite' : 'test') + "'\n");
     if (r.expectFailure) out(pad + '  expected_failure: true\n');
     if (r.cancelled) out(pad + "  cancelled: true\n");
+
+    var failedKids = reportedChildren(node).filter(function (c) {
+      var cr = c.result;
+      return cr && !cr.passed && !cr.skipped && !cr.todo;
+    }).length;
+    if (!r.passed && !r.skipped && !r.todo && !r.cancelled && !r.error && failedKids) {
+      if (node.options && node.options.__site) out(pad + '  location: ' + yamlQuote(node.options.__site) + '\n');
+      out(pad + "  failureType: 'subtestsFailed'\n");
+      out(pad + '  error: ' + yamlQuote(failedKids + (failedKids === 1 ? ' subtest failed' : ' subtests failed')) + '\n');
+      out(pad + "  code: 'ERR_TEST_FAILURE'\n");
+    }
     if (!r.passed && !r.skipped && !r.todo && !r.cancelled && r.error) {
       var err = r.error;
       var emsg = err && err.message ? String(err.message) : String(err);
-      out(pad + "  error: '" + emsg.replace(/\n/g, ' ') + "'\n");
-      if (err && err.code) out(pad + "  code: '" + err.code + "'\n");
+
+      if (node.options && node.options.__site) out(pad + '  location: ' + yamlQuote(node.options.__site) + '\n');
+      var failureType = (err && err.failureType) || 'testCodeFailure';
+      out(pad + '  failureType: ' + yamlQuote(failureType) + '\n');
+      out(pad + '  error: ' + yamlQuote(emsg) + '\n');
+      out(pad + '  code: ' + yamlQuote((err && err.code) || 'ERR_TEST_FAILURE') + '\n');
+      var frames = stackFrames(err);
+      if (frames.length) {
+        out(pad + '  stack: |-\n');
+        frames.forEach(function (f) { out(pad + '    ' + f + '\n'); });
+      }
     }
     out(pad + '  ...\n');
+
+    (node._tapDiagnostics || []).forEach(function (d) { out(pad + '# ' + d + '\n'); });
+    node._tapDone = true;
+    if (node.parent) tapAdvance(node.parent);
   }
 
   function ctxFactory(node) {
-    return new TestContext(node);
+    return new TestContext(node, onResult, onStart);
   }
 
-  function TestContext(node) {
+  function ctxFactoryForProjection(resultSink, startSink) {
+    return function (node) {
+      return new TestContext(node, resultSink, startSink);
+    };
+  }
+
+  function TestContext(node, resultSink, startSink) {
     this._node = node;
+    this._resultSink = resultSink || onResult;
+    this._startSink = startSink || onStart;
   }
   Object.defineProperty(TestContext.prototype, 'name', {
     get: function () {
@@ -955,6 +1862,8 @@
     get: function () {
       var names = [];
       var n = this._node;
+
+      if (n && !n.parent) return n.name;
       while (n && n.parent) {
         names.push(n.name);
         n = n.parent;
@@ -969,7 +1878,8 @@
   });
   Object.defineProperty(TestContext.prototype, 'attempt', {
     get: function () {
-      return 0;
+      var st = rerunInit();
+      return st ? st.attempt : 0;
     },
   });
   function makeTestSignal() {
@@ -1000,9 +1910,11 @@
       return this._signal;
     },
   });
+
   Object.defineProperty(TestContext.prototype, 'workerId', {
     get: function () {
-      return 0;
+      var id = globalThis.process && process.env.NODE_TEST_WORKER_ID;
+      return id === undefined ? undefined : Number(id);
     },
   });
   Object.defineProperty(TestContext.prototype, 'tags', {
@@ -1027,13 +1939,8 @@
   var customAssertions = {};
 
   function invalidArgType(name, expected, value) {
-    var actual = typeof value;
-    var e = new TypeError(
-      'The "' + name + '" argument must be of type ' + expected +
-        '. Received type ' + actual + ' (' + String(value) + ')'
-    );
-    e.code = 'ERR_INVALID_ARG_TYPE';
-    return e;
+    var list = Array.isArray(expected) ? expected : String(expected).split(' or ');
+    return globalThis.__cruft_node_invalid_arg_type(name, list, value);
   }
 
   var testAssertions = {
@@ -1043,6 +1950,75 @@
       customAssertions[name] = fn;
     },
   };
+
+  function sourceCallFromAssertionStack(error, marker) {
+    var stack = String(error && error.stack || '');
+    var frames = stack.split('\n');
+    var file = null;
+    var lineNumber = 0;
+    for (var i = 1; i < frames.length; i++) {
+      var match = /\bat (?:.* \()?(.+):(\d+):(\d+)\)?$/.exec(frames[i]);
+      if (match && match[1].indexOf('cruft:internal/test_runner.js') === -1) {
+        file = match[1];
+        lineNumber = Number(match[2]);
+        break;
+      }
+    }
+    if (!file || !lineNumber) return null;
+    try {
+      var fs = require('node:fs');
+      var lines = String(fs.readFileSync(file, 'utf8')).split('\n');
+
+      var line = '';
+      for (var offset = 0; offset <= 2 && !line; offset++) {
+        var candidates = offset === 0 ? [lineNumber - 1] : [lineNumber - 1 - offset, lineNumber - 1 + offset];
+        for (var c = 0; c < candidates.length; c++) {
+          var candidate = lines[candidates[c]] || '';
+          if (candidate.indexOf(marker) !== -1) {
+            line = candidate;
+            break;
+          }
+        }
+      }
+      var start = line.indexOf(marker);
+      if (start === -1) return null;
+      var depth = 0;
+      var quote = '';
+      var escaped = false;
+      for (var j = start + marker.length - 1; j < line.length; j++) {
+        var ch = line[j];
+        if (quote) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+          quote = ch;
+        } else if (ch === '(') {
+          depth++;
+        } else if (ch === ')' && --depth === 0) {
+          return line.slice(start, j + 1).trim();
+        }
+      }
+    } catch (_) {
+
+    }
+    return null;
+  }
+
+  function enrichContextAssertionFailure(name, error) {
+    if (name !== 'ok' || !error || error.name !== 'AssertionError') return;
+    if (String(error.message) !== 'assertion failed') return;
+    var call = sourceCallFromAssertionStack(error, 't.assert.ok(');
+    if (!call) return;
+    var message = 'The expression evaluated to a falsy value:\n\n  ' + call + '\n';
+    error.message = message;
+    if (typeof error.stack === 'string') {
+      var newline = error.stack.indexOf('\n');
+      error.stack = 'AssertionError: ' + message + (newline === -1 ? '' : error.stack.slice(newline));
+    }
+  }
 
   function makeContextAssert(ctx) {
     var nodeAssert = null;
@@ -1059,7 +2035,12 @@
           return customAssertions[name].apply(ctx, arguments);
         }
         if (nodeAssert && typeof nodeAssert[name] === 'function') {
-          return nodeAssert[name].apply(nodeAssert, arguments);
+          try {
+            return nodeAssert[name].apply(nodeAssert, arguments);
+          } catch (error) {
+            enrichContextAssertionFailure(name, error);
+            throw error;
+          }
         }
         throw new Error('t.assert.' + name + ' is unavailable');
       };
@@ -1082,6 +2063,78 @@
       }
       return assertFileSnapshot(ctx, value, path, options);
     };
+
+    function mockCalls(fn) {
+      if (typeof fn !== 'function' || !fn.mock || !Array.isArray(fn.mock.calls)) {
+        throw invalidArgType('fn', 'function', fn);
+      }
+      return fn.mock.calls;
+    }
+    function matcherFailure(message, actual, expected) {
+      var error = new Error(message);
+      error.name = 'AssertionError';
+      error.code = 'ERR_ASSERTION';
+      error.actual = actual;
+      error.expected = expected;
+      return error;
+    }
+    function argumentsMatch(actual, expected, message) {
+      try {
+        nodeAssert.deepStrictEqual(actual, expected);
+      } catch (error) {
+        error.message = message + '\n' + error.message;
+        throw error;
+      }
+    }
+    out.called = function (fn) {
+      ctx._planCount = (ctx._planCount || 0) + 1;
+      var calls = mockCalls(fn);
+      if (calls.length === 0) {
+        throw matcherFailure('Expected mock function to have been called', [], undefined);
+      }
+    };
+    out.callCount = function (fn, expected) {
+      ctx._planCount = (ctx._planCount || 0) + 1;
+      var calls = mockCalls(fn);
+      if (typeof expected !== 'number' || !Number.isInteger(expected) || expected < 0) {
+        throw outOfRange('count', expected);
+      }
+      if (calls.length !== expected) {
+        throw matcherFailure(
+          'Expected mock function to have been called ' + expected +
+            ' times, but it was called ' + calls.length + ' times',
+          calls.length,
+          expected
+        );
+      }
+    };
+    out.nthCalledWith = function (fn, nth) {
+      ctx._planCount = (ctx._planCount || 0) + 1;
+      var calls = mockCalls(fn);
+      if (typeof nth !== 'number' || !Number.isInteger(nth) || nth < 1) {
+        throw outOfRange('nth', nth);
+      }
+      var expected = Array.prototype.slice.call(arguments, 2);
+      if (calls.length < nth) {
+        throw matcherFailure(
+          'Expected call ' + nth + ' of mock function to have been called at least ' + nth + ' times',
+          calls.length,
+          nth
+        );
+      }
+      argumentsMatch(calls[nth - 1].arguments, expected,
+        'Expected call ' + nth + ' of mock function to have been called with:');
+    };
+    out.lastCalledWith = function (fn) {
+      ctx._planCount = (ctx._planCount || 0) + 1;
+      var calls = mockCalls(fn);
+      var expected = Array.prototype.slice.call(arguments, 1);
+      if (calls.length === 0) {
+        throw matcherFailure('Expected mock function to have been called', [], expected);
+      }
+      argumentsMatch(calls[calls.length - 1].arguments, expected,
+        'Expected last call of mock function to have been called with:');
+    };
     return out;
   }
   Object.defineProperty(TestContext.prototype, 'assert', {
@@ -1091,27 +2144,75 @@
     },
   });
 
-  TestContext.prototype.plan = function (count) {
+  TestContext.prototype.plan = function (count, options) {
+    if (typeof count !== 'number') {
+      throw invalidArgType('count', 'number', count);
+    }
+    if (options !== undefined &&
+        (options === null || typeof options !== 'object')) {
+      throw invalidArgType('options', 'object', options);
+    }
+    if (options && options.wait !== undefined &&
+        typeof options.wait !== 'boolean' && typeof options.wait !== 'number') {
+      var waitError = new TypeError(
+        'The "options.wait" property must be one of type boolean or number. ' +
+        'Received type ' + typeof options.wait
+      );
+      waitError.code = 'ERR_INVALID_ARG_TYPE';
+      throw waitError;
+    }
     this._planExpected = count;
   };
   TestContext.prototype.test = function (name, options, fn) {
     var a = normalizeArgs(name, options, fn);
     validateTestOptions(a.options);
     a.options.__loc = captureLocation();
+    a.options.__site = captureCallSite();
 
     this._planCount = (this._planCount || 0) + 1;
     var child = new TestNode(a.name, a.options, a.fn, this._node);
+    rerunAssign(child);
     this._node.children.push(child);
 
     announceSubtestParent(this._node);
+    var parent = this._node;
+    var ctxFactory = ctxFactoryForProjection(this._resultSink, this._startSink);
 
-    var p = runNode(child, ctxFactory, onResult, onStart);
+    if (parent._childRandom) {
+      return child.donePromise().then(function () { return undefined; });
+    }
+
+    var p = runNode(child, ctxFactory, this._resultSink, this._startSink);
     return p.then(function () {
       return undefined;
     });
   };
   TestContext.prototype.diagnostic = function (msg) {
+    if (reporter() === 'tap') {
+      (this._node._tapDiagnostics || (this._node._tapDiagnostics = [])).push(String(msg));
+      return;
+    }
+    if (reporter() === 'custom') {
+      customEvent('test:diagnostic', { nesting: this._node.depth, message: String(msg), file: customFile(this._node) });
+      return;
+    }
+    if (reporter() === 'dot') return;
     out(indent(this._node.depth) + 'ℹ ' + msg + '\n');
+  };
+
+  var TEST_LOG_MARKER = '__cruft_test_log__ ';
+  TestContext.prototype.log = function () {
+    var util = require('node:util');
+    var message = util.format.apply(util, arguments);
+    var node = this._node;
+    var env = globalThis.process && process.env;
+    if (reporter() === 'tap') {
+      ensureTapHeader();
+      var marker = env && env.NODE_TEST_CONTEXT === 'child-v8' ? TEST_LOG_MARKER + JSON.stringify(message) : message;
+      tapOut(node, tapIndent(Math.max(0, node.depth - 1)) + '# ' + marker + '\n');
+    } else if (reporter() !== 'junit' && reporter() !== 'dot') {
+      out(indent(Math.max(0, node.depth - 1)) + 'ℹ ' + message + '\n');
+    }
   };
   TestContext.prototype.skip = function (msg) {
     this._node.result.skipped = true;
@@ -1168,10 +2269,10 @@
     if (code) e.code = code;
     return e;
   }
-  function snapshotInvalidArg(name, expected, value) {
+  function snapshotInvalidArg(name, expected, value, isProperty) {
     var actual = value === null ? 'null' : typeof value;
     var e = new TypeError(
-      'The "' + name + '" argument must be of type ' + expected +
+      'The "' + name + '" ' + (isProperty ? 'property' : 'argument') + ' must be of type ' + expected +
         '. Received ' + actual
     );
     e.code = 'ERR_INVALID_ARG_TYPE';
@@ -1191,7 +2292,7 @@
       if (!Array.isArray(options.serializers)) throw snapshotInvalidArray('options.serializers');
       for (var i = 0; i < options.serializers.length; i++) {
         if (typeof options.serializers[i] !== 'function') {
-          throw snapshotInvalidArg('options.serializers[' + i + ']', 'function', options.serializers[i]);
+          throw snapshotInvalidArg('options.serializers[' + i + ']', 'function', options.serializers[i], true);
         }
       }
     }
@@ -1269,6 +2370,8 @@
     fs.writeFileSync(filename, body);
   }
   function assertSnapshot(ctx, value, options) {
+
+    validateSnapshotOptions(options);
     var file = snapshotSourceFile(ctx._node);
     if (!file) throw snapshotError('Cannot determine snapshot file', 'ERR_INVALID_STATE');
     var filename = String(snapshotResolvePath(file));
@@ -1360,7 +2463,7 @@
       var next = [];
       for (var i = 0; i < serializers.length; i++) {
         if (typeof serializers[i] !== 'function') {
-          throw snapshotInvalidArg('serializers[' + i + ']', 'function', serializers[i]);
+          throw snapshotInvalidArg('serializers[' + i + ']', 'function', serializers[i], true);
         }
         next.push(serializers[i]);
       }
@@ -1423,14 +2526,14 @@
   SnapshotFile.prototype.writeFile = function () {
     var fs = require('node:fs');
     var path = require('node:path');
-    var body = '';
-    var keys = Object.keys(this.snapshots);
-    keys.forEach(function (key) {
-      body += 'exports[`' + key + '`] = `\n';
-      body += String(this.snapshots[key]);
-      body += '\n`;\n';
-    }, this);
     try {
+      var body = '';
+      var keys = Object.keys(this.snapshots);
+      keys.forEach(function (key) {
+        body += 'exports[`' + key + '`] = `\n';
+        body += String(this.snapshots[key]);
+        body += '\n`;\n';
+      }, this);
       fs.mkdirSync(path.dirname(this.snapshotFile), { recursive: true });
       fs.writeFileSync(this.snapshotFile, body);
     } catch (e) {
@@ -1511,17 +2614,28 @@
   };
 
   function runAll() {
+
+    if (root._streamClaimed) return Promise.resolve(counts.fail);
+    prepareCliFilters();
     runStart = now();
     if (namePattern === null && globalThis.__cruft_test_name_pattern) {
       try {
-        namePattern = new RegExp(globalThis.__cruft_test_name_pattern);
+        namePattern = parseTestPattern(String(globalThis.__cruft_test_name_pattern));
       } catch (e) {
         namePattern = null;
       }
     }
+    if (globalThis.__cruft_test_randomize && reporter() === 'tap') {
+      ensureTapHeader();
+      out('# Randomized test order seed: ' + (Number(globalThis.__cruft_test_random_seed) >>> 0) + '\n');
+    }
     return runNode(root, ctxFactory, onResult, onStart).then(
       function () {
         finishRun();
+
+        if (globalThis.__cruft_test_force_exit === true && globalThis.process && !cliGlobalSetup.active) {
+          process.exit(process.exitCode === undefined ? 0 : process.exitCode);
+        }
         return counts.fail;
       },
       function (e) {
@@ -1547,7 +2661,21 @@
   }
 
   function finishRun() {
+    rerunWrite();
     var total = now() - runStart;
+
+    if (root._streamClaimed || (root.children.length > 0 && root.children.every(function (c) { return c._streamOwned; }))) return;
+    if (reporter() === 'custom') {
+      if (custom) finishRunCustom(total);
+      if ((counts.fail > 0 || counts.cancelled > 0) && globalThis.process) process.exitCode = 1;
+      return;
+    }
+    if (reporter() === 'dot') {
+      finishRunDot();
+      flushReporterDestination();
+      if ((counts.fail > 0 || counts.cancelled > 0) && globalThis.process) process.exitCode = 1;
+      return;
+    }
     if (reporter() === 'junit') {
       finishRunJunit(total);
       flushReporterDestination();
@@ -1606,13 +2734,14 @@
     if (this._enabled) throw invalidState('Mock timers are already enabled');
     var apis = (options && options.apis) || ['setTimeout', 'setInterval', 'setImmediate', 'Date'];
     for (var ai = 0; ai < apis.length; ai++) {
-      if (typeof apis[ai] !== 'string') throw invalidArgType('apis', 'string', apis[ai]);
+      if (typeof apis[ai] !== 'string') throw invalidArgType('options.apis[' + ai + ']', 'string', apis[ai]);
       if (
         apis[ai] !== 'setTimeout' &&
         apis[ai] !== 'setInterval' &&
         apis[ai] !== 'setImmediate' &&
         apis[ai] !== 'Date' &&
-        apis[ai] !== 'scheduler.wait'
+        apis[ai] !== 'scheduler.wait' &&
+        apis[ai] !== 'AbortSignal.timeout'
       ) {
         throw invalidArgValue('apis', apis[ai]);
       }
@@ -1978,6 +3107,18 @@
         };
       }
     }
+    if (apis.indexOf('AbortSignal.timeout') !== -1) {
+      if (g.AbortSignal && typeof g.AbortSignal.timeout === 'function' && typeof g.AbortController === 'function') {
+        this._orig.abortSignalTimeout = g.AbortSignal.timeout;
+        g.AbortSignal.timeout = function (delay) {
+          var controller = new g.AbortController();
+          schedule(function () {
+            controller.abort();
+          }, delay, [], 0, 'timeout');
+          return controller.signal;
+        };
+      }
+    }
   };
   MockTimers.prototype._fireDue = function (upTo) {
 
@@ -2033,6 +3174,9 @@
     if (this._orig.schedulerWait && g.timers_promises && g.timers_promises.scheduler) {
       g.timers_promises.scheduler.wait = this._orig.schedulerWait;
     }
+    if (this._orig.abortSignalTimeout && g.AbortSignal) {
+      g.AbortSignal.timeout = this._orig.abortSignalTimeout;
+    }
     if (this._orig.timersSetTimeout && g.timers) g.timers.setTimeout = this._orig.timersSetTimeout;
     if (this._orig.timersClearTimeout && g.timers) g.timers.clearTimeout = this._orig.timersClearTimeout;
     if (this._orig.timersSetInterval && g.timers) g.timers.setInterval = this._orig.timersSetInterval;
@@ -2045,6 +3189,7 @@
     for (var k in this._orig) {
       if (
         k !== 'schedulerWait' &&
+        k !== 'abortSignalTimeout' &&
         k !== 'timersSetTimeout' &&
         k !== 'timersClearTimeout' &&
         k !== 'timersSetInterval' &&
@@ -2228,11 +3373,24 @@
     configurable: true,
   });
 
+  Object.defineProperty(globalThis, '__cruft_test_module_mock_active', {
+    value: function (specifier) {
+      return findModuleMock(specifier) !== null;
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
   function validateMockOptions(options) {
     var times = options && options.times;
     if (times === undefined) return Infinity;
+
     if (typeof times !== 'number') throw invalidArgType('options.times', 'number', times);
-    if (!Number.isInteger(times) || times < 1) throw outOfRange('options.times', times);
+    if (!Number.isInteger(times)) throw outOfRange('options.times', times, 'an integer');
+    if (times < 1 || times > 9007199254740991) {
+      throw outOfRange('options.times', times, '>= 1 && <= 9007199254740991');
+    }
     return times;
   }
   MockTracker.prototype.fn = function (original, implementation, options) {
@@ -2287,7 +3445,9 @@
         ctx.impl = fn;
       },
       mockImplementationOnce: function (fn, onCall) {
-        if (onCall !== undefined && onCall < ctx.calls.length) throw outOfRange('onCall', onCall);
+        if (onCall !== undefined && onCall < ctx.calls.length) {
+          throw new RangeError('The value of "onCall" is out of range. It must be >= ' + ctx.calls.length);
+        }
         ctx.once[onCall === undefined ? ctx.calls.length : onCall] = fn;
       },
       resetCalls: function () {
@@ -2308,16 +3468,23 @@
       implementation = undefined;
     }
     if (object === null || object === undefined) throw invalidArgType('object', 'Object', object);
-    if (typeof methodName !== 'string' && typeof methodName !== 'symbol') throw invalidArgType('methodName', 'string or symbol', methodName);
+    if (typeof methodName !== 'string' && typeof methodName !== 'symbol') {
+      throw new TypeError('The "methodName" argument must be one of type string or symbol');
+    }
     options = options || {};
-    if (options.getter && options.setter) throw invalidArgValue('options.setter', options.setter);
+    if (options.getter && options.setter) {
+      throw new TypeError("The property 'options.setter' cannot be used with 'options.getter'");
+    }
     if (options.getter) return this.getter(object, methodName, implementation, options);
     if (options.setter) return this.setter(object, methodName, implementation, options);
     var found = findOwnOrInheritedDescriptor(object, methodName);
     if (!found) throw invalidArgValue('methodName', methodName);
     var desc = found.descriptor;
     var original = desc && desc.value;
-    if (typeof original !== 'function') throw invalidArgValue('methodName', methodName);
+    if (typeof original !== 'function') throw new TypeError("The argument 'methodName' must be a method");
+    if (found.owner === object && desc.configurable === false) {
+      throw new TypeError('Cannot redefine property: ' + String(methodName));
+    }
     var mockFn = this.fn(original, implementation, options);
     Object.defineProperty(object, methodName, {
       configurable: desc.configurable,
@@ -2354,6 +3521,11 @@
       options = implementation;
       implementation = undefined;
     }
+    options = options || {};
+    if (options.getter === false) throw new TypeError("The property 'options.getter' cannot be false");
+    if (options.setter === true) {
+      throw new TypeError("The property 'options.setter' cannot be used with 'options.getter'");
+    }
     var found = findOwnOrInheritedDescriptor(object, methodName);
     var desc = found && found.descriptor;
     var original = desc && typeof desc.get === 'function' ? desc.get : undefined;
@@ -2379,6 +3551,11 @@
     if (implementation && typeof implementation === 'object') {
       options = implementation;
       implementation = undefined;
+    }
+    options = options || {};
+    if (options.setter === false) throw new TypeError("The property 'options.setter' cannot be false");
+    if (options.getter === true) {
+      throw new TypeError("The property 'options.setter' cannot be used with 'options.getter'");
     }
     var found = findOwnOrInheritedDescriptor(object, methodName);
     var desc = found && found.descriptor;
@@ -2428,7 +3605,9 @@
         accesses.push({ type: 'get', value: v });
       },
       mockImplementationOnce: function (v, onAccess) {
-        if (onAccess !== undefined && onAccess < accesses.length) throw outOfRange('onAccess', onAccess);
+        if (onAccess !== undefined && onAccess < accesses.length) {
+          throw new RangeError('The value of "onAccess" is out of range. It must be >= ' + accesses.length);
+        }
         once[String(onAccess === undefined ? accesses.length : onAccess)] = v;
       },
       restore: function () {
@@ -2519,12 +3698,14 @@
   function makeTest(defaultOptions) {
     function test(name, options, fn) {
       var a = normalizeArgs(name, options, fn);
-      for (var k in defaultOptions) if (a.options[k] === undefined) a.options[k] = defaultOptions[k];
+      Object.keys(defaultOptions).forEach(function (k) { if (a.options[k] === undefined) a.options[k] = defaultOptions[k]; });
       validateTestOptions(a.options);
       a.options.__loc = captureLocation();
+      a.options.__site = captureCallSite();
       if (a.options.only) hasOnly = true;
-      var parent = currentSuite;
+      var parent = registrationParent();
       var node = new TestNode(a.name, a.options, a.fn, parent);
+      rerunAssign(node);
       parent.children.push(node);
       scheduleDrain();
       return node.donePromise ? node.donePromise() : Promise.resolve();
@@ -2532,14 +3713,38 @@
     return test;
   }
 
+  var suiteBuildStore = null;
+  function suiteBuildALS() {
+    if (suiteBuildStore === null) {
+      try {
+        suiteBuildStore = new (require('node:async_hooks').AsyncLocalStorage)();
+      } catch (_) {
+        suiteBuildStore = false;
+      }
+    }
+    return suiteBuildStore;
+  }
+  function withSuiteBuild(suite, fn) {
+    var als = suiteBuildALS();
+    return als ? als.run(suite, fn) : fn();
+  }
+  function registrationParent() {
+    if (currentSuite !== root) return currentSuite;
+    var als = suiteBuildStore || null;
+    var building = als && als.getStore();
+    return building && building._building ? building : currentSuite;
+  }
+
   function makeDescribe(defaultOptions) {
     function describe(name, options, fn) {
       var a = normalizeArgs(name, options, fn);
-      for (var k in defaultOptions) if (a.options[k] === undefined) a.options[k] = defaultOptions[k];
+      Object.keys(defaultOptions).forEach(function (k) { if (a.options[k] === undefined) a.options[k] = defaultOptions[k]; });
       validateTestOptions(a.options);
       a.options.__loc = captureLocation();
-      var parent = currentSuite;
+      a.options.__site = captureCallSite();
+      var parent = registrationParent();
       var suite = new TestNode(a.name, a.options, null, parent);
+      rerunAssign(suite);
       suite.isDescribe = true;
       parent.children.push(suite);
 
@@ -2548,7 +3753,15 @@
       try {
         if (a.fn && !a.options.skip) {
           var ctx = new TestContext(suite);
-          a.fn.call(ctx, ctx);
+          var built = withSuiteBuild(suite, function () { return a.fn.call(ctx, ctx); });
+
+          if (built && typeof built.then === 'function') {
+            suite._building = true;
+            suite._buildPromise = Promise.resolve(built).then(
+              function () { suite._building = false; },
+              function (e) { suite._building = false; suite.result.error = e; }
+            );
+          }
         }
       } finally {
         currentSuite = prev;
@@ -2571,7 +3784,23 @@
 
   var it = test;
 
+  var rootEagerBefore = null;
+  var cliEagerBeforeDone = false;
+
+  function cliEagerBefore() {
+    if (rootEagerBefore || cliEagerBeforeDone || !globalThis.__cruft_test_cli_mode) return rootEagerBefore;
+    var env = globalThis.process && process.env;
+    if (!env || env.CRUFT_NODE_TEST_ISOLATION !== 'none') return null;
+    rootEagerBefore = { queue: [], ctxFactory: ctxFactory, cli: true };
+    return rootEagerBefore;
+  }
   function before(fn) {
+    if ((rootEagerBefore || cliEagerBefore()) && currentSuite === root) {
+      var rootCtx = rootEagerBefore.ctxFactory(root);
+
+      rootEagerBefore.queue.push(runMaybeAsync(fn, [rootCtx], rootCtx, rootCtx));
+      return;
+    }
     currentSuite.hooks.before.push(makeHookEntry(fn, currentSuite));
   }
   function after(fn) {
@@ -2590,14 +3819,37 @@
     stream._buffer = [];
     stream._waiters = [];
     stream._ended = false;
+    stream._tally = { tests: 0, suites: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 };
+    stream._startedAt = now();
     stream._event = function (type, data) {
+      if ((type === 'test:pass' || type === 'test:fail') && data) {
+        var t = this._tally;
+        var details = data.details || {};
+        if (details.type === 'suite') t.suites++;
+        else {
+          t.tests++;
+          var err = details.error;
+          if (err && err.failureType === 'cancelledByParent') t.cancelled++;
+          else if (data.skip) t.skipped++;
+          else if (data.todo) t.todo++;
+          else if (type === 'test:pass') t.pass++;
+          else t.fail++;
+        }
+      }
       this.emit(type, data);
       var rec = { type: type, data: data };
       if (this._waiters.length) this._waiters.shift()({ value: rec, done: false });
       else this._buffer.push(rec);
     };
     stream._finish = function (failed) {
-      this.emit('test:complete', { passed: !failed });
+
+      var t = this._tally;
+      var self = this;
+      ['tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo'].forEach(function (k) {
+        self._event('test:diagnostic', { nesting: 0, message: k + ' ' + t[k] });
+      });
+      this._event('test:diagnostic', { nesting: 0, message: 'duration_ms ' + (now() - this._startedAt).toFixed(6) });
+      this.emit('test:complete', { passed: !failed, testId: 0 });
       this._ended = true;
       while (this._waiters.length) this._waiters.shift()({ value: undefined, done: true });
     };
@@ -2607,6 +3859,13 @@
     stream.compose = function (transform) {
       var source = this;
       var iterable = typeof transform === 'function' ? transform(source) : source;
+
+      try {
+        var Readable = require('node:stream').Readable;
+        if (Readable && typeof Readable.from === 'function') {
+          return Readable.from(iterable && iterable[Symbol.asyncIterator] ? iterable : source, { objectMode: true });
+        }
+      } catch (_) {}
       return {
         on: function () {
           return this;
@@ -2658,7 +3917,14 @@
     }
     return v;
   }
+  var TEST_ATTEMPT_MARKER = '__cruft_test_attempt__ ';
   function parseTapLine(line, stream, file, parser) {
+
+    var am = line.trim().match(/^# __cruft_test_attempt__ (.*)$/);
+    if (am) {
+      try { parser.pendingAttempt = JSON.parse(am[1]); } catch (_) {}
+      return;
+    }
     var m = line.match(/^(\s*)(ok|not ok)\s+(\d+)\s+-\s+(.*?)(\s+#\s+(SKIP|TODO|EXPECTED FAILURE).*)?$/);
     if (m) {
       flushPendingTapFailure(stream, parser);
@@ -2672,12 +3938,18 @@
         nesting: nesting,
         testNumber: parser.counter.n,
         testId: testId,
-        skip: directive === 'SKIP',
-        todo: directive === 'TODO',
-        expectFailure: directive === 'EXPECTED FAILURE',
+
+        skip: directive === 'SKIP' ? true : undefined,
+        todo: directive === 'TODO' ? true : undefined,
+        expectFailure: directive === 'EXPECTED FAILURE' ? true : undefined,
         file: file,
         details: { duration_ms: 0 },
       };
+      if (parser.pendingAttempt) {
+        data.details.attempt = parser.pendingAttempt.attempt;
+        if (parser.pendingAttempt.passed_on_attempt !== undefined) data.details.passed_on_attempt = parser.pendingAttempt.passed_on_attempt;
+        parser.pendingAttempt = null;
+      }
       stream._event('test:start', {
         name: data.name,
         nesting: data.nesting,
@@ -2733,17 +4005,158 @@
       }
     }
     var d = line.match(/^\s*# (.*)$/);
+    if (d && d[1].indexOf(TEST_LOG_MARKER) === 0) {
+      var logMessage;
+      try {
+        logMessage = JSON.parse(d[1].slice(TEST_LOG_MARKER.length));
+      } catch (_) {
+        logMessage = d[1].slice(TEST_LOG_MARKER.length);
+      }
+      stream._event('test:log', { message: logMessage, file: file });
+      return;
+    }
     if (d && !/^(Subtest|tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/.test(d[1])) {
       flushPendingTapFailure(stream, parser);
       stream._event('test:diagnostic', { message: d[1], file: file });
     }
   }
+
   function run(options) {
+    if (options && typeof options === 'object' && options.globalSetupPath != null) {
+      if (typeof options.globalSetupPath !== 'string') {
+        throw invalidArgType('options.globalSetupPath', ['string', 'Buffer', 'URL'], options.globalSetupPath);
+      }
+      return runWithGlobalSetup(options);
+    }
+    return runCore(options);
+  }
+  function loadGlobalSetupModule(file) {
+    if (/\.(?:cjs|js)$/i.test(file) && file.indexOf('file://') !== 0) {
+      try {
+        return Promise.resolve(require(file));
+      } catch (e) {
+        if (!e || e.code !== 'ERR_REQUIRE_ESM') return Promise.reject(e);
+      }
+    }
+    return import(file.indexOf('file://') === 0 ? file : 'file://' + file);
+  }
+
+  var cliGlobalSetup = { active: false, mod: null };
+  function cliGlobalHook(mod, name) {
+    return mod && (mod[name] || (mod.default && mod.default[name]));
+  }
+  Object.defineProperty(globalThis, '__cruft_test_global_setup_begin', {
+    value: function (file) {
+      cliGlobalSetup.active = true;
+      return loadGlobalSetupModule(file).then(function (m) {
+        cliGlobalSetup.mod = m;
+        var setup = cliGlobalHook(m, 'globalSetup');
+        return typeof setup === 'function' ? setup() : undefined;
+      });
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, '__cruft_test_global_setup_end', {
+    value: function () {
+      var teardown = cliGlobalHook(cliGlobalSetup.mod, 'globalTeardown');
+      return Promise.resolve(typeof teardown === 'function' ? teardown() : undefined).then(function () {
+        if (globalThis.__cruft_test_force_exit === true && globalThis.process) {
+          process.exit(process.exitCode === undefined ? 0 : process.exitCode);
+        }
+      });
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  function runWithGlobalSetup(options) {
+
+    ['child_process', 'node:path', 'node:fs', 'node:module'].forEach(function (id) {
+      try { require(id); } catch (_) {}
+    });
+    var outer = makeTestsStream();
+    var rest = Object.assign({}, options);
+    delete rest.globalSetupPath;
+    var mod = null;
+    loadGlobalSetupModule(require('node:path').resolve(options.globalSetupPath))
+      .then(function (m) {
+        mod = m;
+        var setup = m && (m.globalSetup || (m.default && m.default.globalSetup));
+        return typeof setup === 'function' ? setup() : undefined;
+      })
+      .then(
+        function () {
+          var inner = runCore(rest);
+          inner._event = function (type, data) { outer._event(type, data); };
+          inner._finish = function (failed) {
+            var teardown = mod && (mod.globalTeardown || (mod.default && mod.default.globalTeardown));
+            Promise.resolve(typeof teardown === 'function' ? teardown() : undefined).then(
+              function () { outer._finish(failed); },
+              function (e) {
+                if (globalThis.process) process.exitCode = 1;
+                outer._event('test:diagnostic', { message: String(e && e.stack ? e.stack : e), nesting: 0 });
+                outer._finish(true);
+              }
+            );
+          };
+        },
+        function (e) {
+          if (globalThis.process) process.exitCode = 1;
+          outer._event('test:diagnostic', { message: String(e && e.stack ? e.stack : e), nesting: 0 });
+          outer._finish(true);
+        }
+      );
+    return outer;
+  }
+
+  var TEST_FILE_EXTS = { js: 1, cjs: 1, mjs: 1, ts: 1, cts: 1, mts: 1 };
+  function isRunTestFile(name, underTestDir) {
+    var dot = name.lastIndexOf('.');
+    if (dot <= 0) return false;
+    var ext = name.slice(dot + 1);
+    if (!TEST_FILE_EXTS[ext]) return false;
+    var stem = name.slice(0, dot);
+    if (stem === 'test' || /\.test$|-test$|_test$/.test(stem) || stem.indexOf('test-') === 0) return true;
+    return underTestDir && (ext === 'js' || ext === 'cjs' || ext === 'mjs');
+  }
+  function discoverRunFiles(cwd) {
+    var fs = require('node:fs');
+    var path = require('node:path');
+    var base = path.resolve(typeof cwd === 'string' ? cwd : process.cwd());
+    var out = [];
+    (function walk(dir, underTestDir) {
+      var entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch (_) {
+        return;
+      }
+      for (var i = 0; i < entries.length; i++) {
+        var e = entries[i];
+        if (e.name === 'node_modules' || e.name.charAt(0) === '.') continue;
+        var full = path.join(dir, e.name);
+        if (e.isDirectory()) walk(full, underTestDir || e.name === 'test');
+        else if (isRunTestFile(e.name, underTestDir)) out.push(full);
+      }
+    })(base, false);
+    return out.sort();
+  }
+  function runCore(options) {
     options = options || {};
-    if (Array.isArray(options.testTagFilters) && options.testTagFilters.length) {
+    options.testTagFilters = normalizeTestTagFilters(options.testTagFilters);
+    if (options.testTagFilters && options.testTagFilters.length) {
       emitTagsExperimentalWarning();
     }
-    var files = (options.files || []).slice();
+    var files = options.files === undefined ? discoverRunFiles(options.cwd) : (options.files || []).slice();
+
+    if (files.length && globalThis.process && process.env && process.env.NODE_TEST_CONTEXT) {
+      if (typeof process.emitWarning === 'function') {
+        process.emitWarning('node:test run() is being called recursively within a test file. skipping running files.');
+      }
+      files = [];
+    }
     var stream = makeTestsStream();
     var counter = { n: 0 };
     var cp;
@@ -2762,24 +4175,101 @@
     if (options.isolation === 'none') {
       queueMicrotask(async function () {
         var anyImportFail = false;
+        function eventData(node, file) {
+          var location = node && node.result && node.result.location;
+          return {
+            name: node && node.name,
+            nesting: node ? Math.max(0, node.depth - 1) : 0,
+            testNumber: node && node.testId,
+            testId: node && node.testId,
+            file: sourceFileFromLocation(location) || file,
+          };
+        }
+        function publishStart(node, file) {
+          var data = eventData(node, file);
+          stream._event('test:enqueue', data);
+          stream._event('test:dequeue', data);
+          stream._event('test:start', data);
+        }
+        function publishResult(node, file) {
+          var data = eventData(node, file);
+          var result = node.result || {};
+          data.passed = !!result.passed;
+          data.skip = !!result.skipped;
+          data.todo = !!result.todo;
+          data.details = { duration_ms: Number(result.duration_ms) || 0 };
+          if (result.error) data.details.error = result.error;
+          stream._event(data.passed ? 'test:pass' : 'test:fail', data);
+          stream._event('test:complete', {
+            name: data.name,
+            nesting: data.nesting,
+            testNumber: data.testNumber,
+            testId: data.testId,
+            file: data.file,
+            passed: data.passed,
+            details: data.details,
+          });
+          if (!data.passed && !data.skip && !data.todo) anyImportFail = true;
+        }
+
+        var isolatedFactory = ctxFactoryForProjection(
+          function (node) { if (node !== root) publishResult(node); },
+          function (node) { if (node !== root) publishStart(node); }
+        );
+        var preexisting = root.children.slice();
+        for (var pi = 0; pi < preexisting.length; pi++) {
+          if (!preexisting[pi]._omitted) {
+            preexisting[pi]._omitted = true;
+            preexisting[pi]._streamPreexisting = true;
+          }
+        }
+        root._streamClaimed = true;
+        rootEagerBefore = { queue: [], ctxFactory: isolatedFactory };
         for (var i = 0; i < files.length; i++) {
           var file = String(files[i]);
-          stream._event('test:enqueue', { file: file });
+          var importTestId = ++nextTestId;
+          stream._event('test:enqueue', { file: file, testId: importTestId, testNumber: importTestId });
           try {
-            await import(file.indexOf('file://') === 0 ? file : 'file://' + file);
+
+            if (/\.(?:cjs|js)$/i.test(file) && file.indexOf('file://') !== 0) {
+              require(file);
+            } else {
+              await import(file.indexOf('file://') === 0 ? file : 'file://' + file);
+            }
+            while (rootEagerBefore.queue.length) await rootEagerBefore.queue.shift();
           } catch (e) {
             anyImportFail = true;
-            counter.n++;
             stream._event('test:fail', {
               name: file,
               nesting: 0,
-              testNumber: counter.n,
+              testNumber: importTestId,
+              testId: importTestId,
               file: file,
               details: {
                 duration_ms: 0,
                 error: e,
               },
             });
+          }
+        }
+        rootEagerBefore = null;
+        for (var ri = 0; ri < root.children.length; ri++) {
+          if (!root.children[ri]._streamPreexisting) root.children[ri]._streamOwned = true;
+        }
+        try {
+          await runNode(
+            root,
+            isolatedFactory,
+            function (node) { if (node !== root) publishResult(node); },
+            function (node) { if (node !== root) publishStart(node); }
+          );
+        } catch (e) {
+          anyImportFail = true;
+        }
+        for (var qi = 0; qi < preexisting.length; qi++) {
+          if (preexisting[qi]._streamPreexisting) {
+            preexisting[qi]._omitted = false;
+            preexisting[qi]._streamPreexisting = false;
           }
         }
         stream._finish(anyImportFail);
@@ -2789,6 +4279,14 @@
     var pending = files.length;
     var anyFail = false;
     var extraArgs = [];
+
+    if (typeof options.randomSeed === 'number' && isFinite(options.randomSeed)) {
+      extraArgs.push('--test-random-seed=' + options.randomSeed);
+    }
+
+    if (typeof options.rerunFailuresFilePath === 'string') {
+      extraArgs.push('--test-rerun-failures', require('node:path').resolve(options.rerunFailuresFilePath));
+    }
     if (options.testNamePatterns) {
       var pats = [].concat(options.testNamePatterns);
       if (pats[0]) extraArgs.push('--test-name-pattern=' + pats[0]);
@@ -2900,9 +4398,32 @@
     };
     var nextFile = 0;
     var active = 0;
+
+    var EXECUTION_ORDERED = { 'test:complete': true, 'test:log': true, 'test:enqueue': true, 'test:dequeue': true };
+    var order = { head: 0, queues: [], done: [] };
+    function orderedEvent(idx, type, data) {
+      if (EXECUTION_ORDERED[type] || idx === order.head) {
+        stream._event(type, data);
+        return;
+      }
+      (order.queues[idx] || (order.queues[idx] = [])).push([type, data]);
+    }
+    function orderFileDone(idx) {
+      order.done[idx] = true;
+      while (order.done[order.head]) {
+        order.head++;
+        var q = order.queues[order.head];
+        if (q) {
+          order.queues[order.head] = null;
+          for (var qi = 0; qi < q.length; qi++) stream._event(q[qi][0], q[qi][1]);
+        }
+      }
+    }
     function launchMore() {
       while (!aborted && nextFile < files.length && active < concurrency) {
-        spawnFile(files[nextFile++]);
+        if (nextFile === 0) order = { head: 0, queues: [], done: [] };
+        spawnFile(files[nextFile], nextFile);
+        nextFile++;
       }
     }
     if (signal) {
@@ -2910,10 +4431,21 @@
       else if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort);
       else if ('onabort' in signal && !signal.onabort) signal.onabort = onAbort;
     }
-    function spawnFile(file) {
+    function spawnFile(file, fileIndex) {
+      var fileStream = {
+        _event: function (type, data) { orderedEvent(fileIndex, type, data); },
+      };
       active++;
       var args = ['--test', '--test-reporter=tap'].concat(extraArgs, [file]);
-      var child = cp.spawn(process.execPath, args, {});
+
+      var childEnv = Object.assign({}, process.env, { NODE_TEST_CONTEXT: 'child-v8' });
+
+      if (Array.isArray(options.argv) && options.argv.length) {
+        childEnv.CRUFT_NODE_TEST_CHILD_ARGV = JSON.stringify(options.argv.map(String));
+      }
+      var spawnOptions = { env: childEnv };
+      if (typeof options.cwd === 'string') spawnOptions.cwd = options.cwd;
+      var child = cp.spawn(process.execPath, args, spawnOptions);
       var state = { file: file, child: child, sawEvent: false, aborted: false };
       children.push(state);
       var buf = '';
@@ -2927,7 +4459,7 @@
           if (!state.sawEvent) {
             counter.n++;
             state.sawEvent = true;
-            stream._event('test:fail', {
+            fileStream._event('test:fail', {
               name: file,
               nesting: 0,
               testNumber: counter.n,
@@ -2950,7 +4482,7 @@
         buf = lines.pop();
         lines.forEach(function (line) {
           var before = counter.n;
-          parseTapLine(line, stream, file, tapParser);
+          parseTapLine(line, fileStream, file, tapParser);
           if (counter.n !== before) state.sawEvent = true;
         });
       });
@@ -2958,10 +4490,33 @@
         if (timeoutId !== null && globalThis.clearTimeout) clearTimeout(timeoutId);
         if (buf) {
           var before = counter.n;
-          parseTapLine(buf, stream, file, tapParser);
+          parseTapLine(buf, fileStream, file, tapParser);
           if (counter.n !== before) state.sawEvent = true;
         }
-        flushPendingTapFailure(stream, tapParser);
+        flushPendingTapFailure(fileStream, tapParser);
+        if (code && !state.sawEvent && !timedOut && !state.aborted) {
+
+          state.sawEvent = true;
+          counter.n++;
+          var failure = new Error('test failed');
+          failure.code = 'ERR_TEST_FAILURE';
+          failure.failureType = 'testCodeFailure';
+          failure.exitCode = code;
+          var absolute = file;
+          try {
+            absolute = require('node:path').resolve(typeof options.cwd === 'string' ? options.cwd : process.cwd(), file);
+          } catch (_) {}
+          fileStream._event('test:fail', {
+            name: file,
+            nesting: 0,
+            testNumber: counter.n,
+            line: 1,
+            column: 1,
+            file: absolute,
+            details: { duration_ms: 0, type: 'test', error: failure },
+          });
+        }
+        orderFileDone(fileIndex);
         if (code || timedOut || state.aborted) anyFail = true;
         active--;
         pending--;
@@ -3017,34 +4572,140 @@
     }
     yield '1..' + n + '\n';
   }
+
+  function streamFailureText(data, pad) {
+    var d = data.details || {};
+    var head = pad + '✖ ' + data.name + ' ' + fmtDuration(Number(d.duration_ms) || 0) + '\n';
+    var err = d.error;
+    if (!err) return head;
+    var cause = err.cause !== undefined ? err.cause : err;
+    var body = typeof cause === 'string' ? "'" + cause + "'" : String(cause && cause.stack ? cause.stack : cause && cause.message ? cause.message : cause);
+    return head + body.split('\n').map(function (l) { return pad + '  ' + l; }).join('\n') + '\n';
+  }
+  function streamDirective(data) {
+    return data.skip ? ' # SKIP' : data.todo ? ' # TODO' : '';
+  }
   async function* specReporter(source) {
+
+    var stack = [];
+    var failures = [];
     for await (var ev of source) {
-      if (ev.type === 'test:pass') yield (ev.data.skip ? '﹣' : '✔') + ' ' + ev.data.name + '\n';
-      else if (ev.type === 'test:fail') yield '✖ ' + ev.data.name + '\n';
-      else if (ev.type === 'test:diagnostic') yield 'ℹ ' + ev.data.message + '\n';
+      var data = ev.data || {};
+      if (ev.type === 'test:start') {
+        stack.push({ name: data.name, nesting: data.nesting, printed: false });
+      } else if (ev.type === 'test:pass' || ev.type === 'test:fail') {
+        var text = '';
+        for (var i = 0; i < stack.length; i++) {
+          var entry = stack[i];
+          if (entry.nesting < data.nesting && !entry.printed) {
+            entry.printed = true;
+            text += indent(entry.nesting) + '▶ ' + entry.name + '\n';
+          }
+        }
+        var top = stack[stack.length - 1];
+        if (top && top.nesting === data.nesting) stack.pop();
+        var d = data.details || {};
+        var symbol = ev.type === 'test:fail' ? '✖' : data.skip ? '﹣' : '✔';
+        text += indent(data.nesting) + symbol + ' ' + data.name + ' ' + fmtDuration(Number(d.duration_ms) || 0) + streamDirective(data) + '\n';
+        if (ev.type === 'test:fail') failures.push(data);
+        yield text;
+      } else if (ev.type === 'test:diagnostic' && !data.file) {
+        yield indent(data.nesting || 0) + 'ℹ ' + data.message + '\n';
+      }
+    }
+    if (failures.length) {
+      var out = '\n✖ failing tests:\n\n';
+      failures.forEach(function (f) {
+        if (f.file) out += 'test at ' + f.file + (f.line ? ':' + f.line + ':' + f.column : '') + '\n';
+        out += streamFailureText(f, '') + '\n';
+      });
+      yield out;
     }
   }
   async function* dotReporter(source) {
-    var line = '';
+    var failures = [];
+    var count = 0;
+    var columns = Math.max((globalThis.process && process.stdout && process.stdout.columns) || 20, 20);
     for await (var ev of source) {
-      if (ev.type === 'test:pass') line += '.';
-      else if (ev.type === 'test:fail') line += 'X';
+      if (ev.type !== 'test:pass' && ev.type !== 'test:fail') continue;
+      var text = ev.type === 'test:pass' ? '.' : 'X';
+      if (ev.type === 'test:fail') failures.push(ev.data);
+      if (++count === columns) {
+        text += '\n';
+        count = 0;
+      }
+      yield text;
     }
-    yield line + '\n';
+    yield '\n';
+    if (failures.length) {
+      var out = '\nFailed tests:\n\n';
+      failures.forEach(function (f) { out += streamFailureText(f, ''); });
+      yield out;
+    }
+  }
+
+  function junitEscape(v) {
+    return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
   async function* junitReporter(source) {
-    var cases = [];
+    var rootNode = { children: [] };
+    var stack = [rootNode];
+    var comments = [];
+    var started = new Date().toISOString();
+    var hostname = '';
+    try { hostname = require('node:os').hostname(); } catch (_) {}
     for await (var ev of source) {
-      if (ev.type === 'test:pass' || ev.type === 'test:fail') {
-        cases.push(
-          '  <testcase name="' + ev.data.name + '">' +
-            (ev.type === 'test:fail' ? '<failure/>' : '') +
-            '</testcase>'
-        );
+      var data = ev.data || {};
+      if (ev.type === 'test:start') {
+        var node = { name: data.name, file: data.file, children: [] };
+        stack[stack.length - 1].children.push(node);
+        stack.push(node);
+      } else if (ev.type === 'test:pass' || ev.type === 'test:fail') {
+        var done = stack.length > 1 ? stack.pop() : { name: data.name, children: [] };
+        done.failed = ev.type === 'test:fail';
+        done.data = data;
+      } else if (ev.type === 'test:diagnostic' && !data.file) {
+        comments.push(data.message);
       }
     }
-    yield '<?xml version="1.0"?>\n<testsuite tests="' + cases.length + '">\n' +
-      cases.join('\n') + '\n</testsuite>\n';
+    function leafCount(n, pick) {
+      return n.children.reduce(function (sum, c) {
+        return sum + (c.children.length ? leafCount(c, pick) : pick(c) ? 1 : 0);
+      }, 0);
+    }
+    function render(n, depth, classname) {
+      var pad = new Array(depth + 1).join('\t');
+      var d = (n.data && n.data.details) || {};
+      var time = ((Number(d.duration_ms) || 0) / 1000).toFixed(6);
+      if (n.children.length) {
+        var head = pad + '<testsuite name="' + junitEscape(n.name) + '" time="' + time + '" disabled="0" errors="0" tests="' +
+          leafCount(n, function () { return true; }) + '" failures="' + leafCount(n, function (c) { return c.failed; }) +
+          '" skipped="' + leafCount(n, function (c) { return c.data && (c.data.skip || c.data.todo); }) +
+          '" timestamp="' + started + '" hostname="' + junitEscape(hostname) + '">\n';
+        return head + n.children.map(function (c) { return render(c, depth + 1, n.name); }).join('') + pad + '</testsuite>\n';
+      }
+      var attrs = 'name="' + junitEscape(n.name) + '" time="' + time + '" classname="' + junitEscape(classname) + '"' +
+        (n.file ? ' file="' + junitEscape(n.file) + '"' : '');
+      if (n.failed) {
+        var err = d.error;
+        var cause = err && err.cause !== undefined ? err.cause : err;
+        var message = err ? (typeof cause === 'string' ? cause : cause && cause.message ? cause.message : String(cause)) : '';
+        var type = (err && err.failureType) || 'testCodeFailure';
+        var body = cause && cause.stack ? String(cause.stack) : String(message);
+        return pad + '<testcase ' + attrs + ' failure="' + junitEscape(message) + '">\n' +
+          pad + '\t<failure type="' + junitEscape(type) + '" message="' + junitEscape(message) + '">\n' +
+          junitEscape(body) + '\n' + pad + '\t</failure>\n' + pad + '</testcase>\n';
+      }
+      if (n.data && (n.data.skip || n.data.todo)) {
+        var kind = n.data.skip ? 'skipped' : 'todo';
+        return pad + '<testcase ' + attrs + '>\n' + pad + '\t<skipped type="' + kind + '" message="' + kind + '"/>\n' + pad + '</testcase>\n';
+      }
+      return pad + '<testcase ' + attrs + '/>\n';
+    }
+    var out = '<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n';
+    rootNode.children.forEach(function (c) { out += render(c, 1, 'test'); });
+    comments.forEach(function (m) { out += '\t<!-- ' + junitEscape(m) + ' -->\n'; });
+    yield out + '</testsuites>\n';
   }
   async function* lcovReporter(source) {
     for await (var ev of source) {
@@ -3072,8 +4733,12 @@
     configurable: true,
   });
   var internalUtils = {
+
+    createSeededGenerator: createSeededGenerator,
+    kMaxRandomSeed: 0xffffffff,
     convertStringToRegExp: function (value, name) {
-      var match = String(value).match(/^\/(.*)\/([a-z]+)$/i);
+
+      var match = String(value).match(/^\/(.*)\/([a-z]*)$/i);
       if (!match) return new RegExp(String(value));
       try {
         if (/[^dgimsuvy]/.test(match[2])) {
@@ -3096,6 +4761,17 @@
     enumerable: false,
     configurable: true,
   });
+  var internalTagFilter = {
+    evaluateTagFilters: evaluateTagFilters,
+    parseTagFilterExpression: parseTagFilterExpression,
+  };
+  internalTagFilter.default = internalTagFilter;
+  Object.defineProperty(globalThis, '__cruft_internal_test_runner_tag_filter', {
+    value: internalTagFilter,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   Object.defineProperty(globalThis, '__cruft_internal_timers', {
     value: { TIMEOUT_MAX: 2147483647 },
     writable: true,
@@ -3111,7 +4787,73 @@
   });
 
   Object.defineProperty(globalThis, '__cruft_test_run_all', {
-    value: runAll,
+    value: async function () {
+      if (rootEagerBefore && rootEagerBefore.cli) {
+        var eager = rootEagerBefore;
+        while (eager.queue.length) await eager.queue.shift();
+        rootEagerBefore = null;
+      }
+      cliEagerBeforeDone = true;
+      return runAll();
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  function testFileDisplayName(file) {
+    var name = String(file);
+    var given = globalThis.__cruft_test_target_files;
+    var at = Array.isArray(given) ? given.indexOf(name) : -1;
+    if (at !== -1) {
+      var spelled = globalThis.__cruft_test_target_names[at];
+
+      if (spelled.charAt(0) === '/') return spelled;
+    }
+    try {
+      var rel = require('node:path').relative(globalThis.process.cwd(), name);
+      if (rel && rel.indexOf('..') !== 0) name = rel;
+    } catch (_) {}
+    return name;
+  }
+
+  Object.defineProperty(globalThis, '__cruft_test_is_child', {
+    value: function () {
+      var env = globalThis.process && process.env;
+      return !!(env && env.NODE_TEST_CONTEXT === 'child-v8');
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, '__cruft_test_root_child_count', {
+    value: function () { return root.children.length; },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  Object.defineProperty(globalThis, '__cruft_test_report_file_without_tests', {
+    value: function (file) {
+      test(testFileDisplayName(file), function () {});
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  Object.defineProperty(globalThis, '__cruft_test_report_load_failure', {
+    value: function (file, error) {
+      test(testFileDisplayName(file), function () {
+        throw error;
+      });
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  Object.defineProperty(globalThis, '__cruft_test_prepare_cli', {
+    value: prepareCliFilters,
     writable: true,
     enumerable: false,
     configurable: true,

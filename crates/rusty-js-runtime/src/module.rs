@@ -1,8 +1,14 @@
 
-use crate::interp::{inject_throw_into_frame, Frame, FrameSnapshot, Runtime, RuntimeError};
-use crate::value::{
-    CapturedBinding, InternalKind, Object, ObjectRef, PromiseReaction, PromiseStatus, Value,
+use crate::interp::{
+    direct_eval_receiver_target_home::PendingEvalFrameReceiverMode, inject_throw_into_frame,
+    queue_node_warning_once, Frame, FrameSnapshot, Runtime, RuntimeError,
 };
+use crate::value::{
+    CapturedBinding, InternalKind, Object, ObjectRef, PromiseReaction, PromiseStatus, PropertyKey,
+    Value,
+};
+#[allow(unused_imports)]
+use crate::vfs_view::VfsPathExt;
 use rusty_js_ast::Module as AstModule;
 use rusty_js_bytecode::{
     CompiledModule, Constant, ExportBinding, ImportBindingKind, UpvalueSource,
@@ -10,6 +16,243 @@ use rusty_js_bytecode::{
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
+
+static MODULE_TIMER_TRACE_EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn node_debug_enables_module_timer() -> bool {
+    std::env::var("NODE_DEBUG").ok().is_some_and(|value| {
+        value
+            .split(',')
+            .any(|category| category.trim().eq_ignore_ascii_case("module_timer"))
+    })
+}
+
+fn node_trace_enables_module_timer() -> bool {
+    std::env::var("CRUFT_NODE_TRACE_EVENT_CATEGORIES")
+        .ok()
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|category| category.trim() == "node.module_timer")
+        })
+}
+
+fn module_timer_json_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn emit_cjs_module_timer(spec: &str, elapsed: std::time::Duration) {
+    if node_debug_enables_module_timer() {
+        eprintln!(
+            "MODULE_TIMER [{}]: {:.3}ms",
+            spec,
+            elapsed.as_secs_f64() * 1_000.0
+        );
+    }
+    if !node_trace_enables_module_timer() {
+        return;
+    }
+    let pid = std::process::id();
+    let name = module_timer_json_string(&format!("require('{spec}')"));
+    let elapsed_us = elapsed.as_micros();
+    let events = MODULE_TIMER_TRACE_EVENTS.get_or_init(|| Mutex::new(Vec::new()));
+    let Ok(mut events) = events.lock() else {
+        return;
+    };
+    events.push(format!(
+        "{{\"pid\":{pid},\"tid\":0,\"cat\":\"node,node.module_timer\",\"name\":\"{name}\",\"ph\":\"b\",\"ts\":0}}"
+    ));
+    events.push(format!(
+        "{{\"pid\":{pid},\"tid\":0,\"cat\":\"node,node.module_timer\",\"name\":\"{name}\",\"ph\":\"e\",\"ts\":{elapsed_us}}}"
+    ));
+    let path = std::env::var("CRUFT_NODE_TRACE_EVENT_FILE_PATTERN")
+        .unwrap_or_else(|_| "node_trace.1.log".to_string());
+    let _ = std::fs::write(path, format!("{{\"traceEvents\":[{}]}}", events.join(",")));
+}
+
+#[derive(Debug, Clone)]
+pub struct InMemoryModuleStore {
+    entry_url: String,
+    entries: HashMap<String, InMemoryModuleStoreEntry>,
+    import_map: HashMap<(String, String), String>,
+}
+
+#[derive(Debug, Clone)]
+struct InMemoryModuleStoreEntry {
+    source: String,
+    digest: String,
+}
+
+const IN_MEMORY_MODULE_STORE_PREFIX: &str = "cruft-store:///";
+const IN_MEMORY_MODULE_STORE_MAX_MODULES: usize = 64;
+const IN_MEMORY_MODULE_STORE_MAX_SOURCE_BYTES: usize = 1_048_576;
+
+fn in_memory_module_store_canonical_url(url: &str) -> Result<String, RuntimeError> {
+    let path = url
+        .strip_prefix(IN_MEMORY_MODULE_STORE_PREFIX)
+        .ok_or_else(|| {
+            RuntimeError::TypeError(
+                "in-memory module store requires cruft-store:/// URLs".to_string(),
+            )
+        })?;
+    if path.is_empty() || path.contains(['?', '#']) {
+        return Err(RuntimeError::TypeError(
+            "in-memory module store URL is not canonical".to_string(),
+        ));
+    }
+    let mut components = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.pop().is_none() {
+                    return Err(RuntimeError::TypeError(
+                        "in-memory module store URL escapes its root".to_string(),
+                    ));
+                }
+            }
+            segment => components.push(segment),
+        }
+    }
+    if components.is_empty() {
+        return Err(RuntimeError::TypeError(
+            "in-memory module store URL has no module name".to_string(),
+        ));
+    }
+    Ok(format!(
+        "{}{}",
+        IN_MEMORY_MODULE_STORE_PREFIX,
+        components.join("/")
+    ))
+}
+
+impl InMemoryModuleStore {
+    fn new(entry_url: &str, sources: Vec<(String, String)>) -> Result<Self, RuntimeError> {
+        Self::new_with_import_map(entry_url, sources, Vec::new())
+    }
+
+    fn new_with_import_map(
+        entry_url: &str,
+        sources: Vec<(String, String)>,
+        import_map: Vec<(String, String, String)>,
+    ) -> Result<Self, RuntimeError> {
+        if sources.is_empty() || sources.len() > IN_MEMORY_MODULE_STORE_MAX_MODULES {
+            return Err(RuntimeError::TypeError(
+                "in-memory module store exceeds its module bound".to_string(),
+            ));
+        }
+        let entry_url = in_memory_module_store_canonical_url(entry_url)?;
+        let mut entries = HashMap::new();
+        let mut source_bytes = 0usize;
+        for (url, source) in sources {
+            let canonical = in_memory_module_store_canonical_url(&url)?;
+            if canonical != url || entries.contains_key(&canonical) {
+                return Err(RuntimeError::TypeError(
+                    "in-memory module store has a duplicate or noncanonical URL".to_string(),
+                ));
+            }
+            source_bytes = source_bytes.saturating_add(source.len());
+            if source_bytes > IN_MEMORY_MODULE_STORE_MAX_SOURCE_BYTES {
+                return Err(RuntimeError::TypeError(
+                    "in-memory module store exceeds its source-byte bound".to_string(),
+                ));
+            }
+            entries.insert(
+                canonical,
+                InMemoryModuleStoreEntry {
+                    digest: Runtime::compute_sri_sha512(source.as_bytes()),
+                    source,
+                },
+            );
+        }
+        if !entries.contains_key(&entry_url) {
+            return Err(RuntimeError::TypeError(
+                "in-memory module store does not contain its entry".to_string(),
+            ));
+        }
+        let mut explicit_imports = HashMap::new();
+        for (parent, specifier, target) in import_map {
+            let parent = in_memory_module_store_canonical_url(&parent)?;
+            let target = in_memory_module_store_canonical_url(&target)?;
+            if specifier.is_empty()
+                || !entries.contains_key(&parent)
+                || !entries.contains_key(&target)
+                || explicit_imports
+                    .insert((parent, specifier), target)
+                    .is_some()
+            {
+                return Err(RuntimeError::TypeError(
+                    "in-memory module store has an invalid explicit import".to_string(),
+                ));
+            }
+        }
+        Ok(Self {
+            entry_url,
+            entries,
+            import_map: explicit_imports,
+        })
+    }
+
+    fn resolve(&self, parent_url: &str, specifier: &str) -> Result<String, RuntimeError> {
+        let parent = in_memory_module_store_canonical_url(parent_url)?;
+        if let Some(target) = self
+            .import_map
+            .get(&(parent.clone(), specifier.to_string()))
+        {
+            return Ok(target.clone());
+        }
+        if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            return Err(RuntimeError::TypeError(
+                "in-memory module store refused a non-relative specifier".to_string(),
+            ));
+        }
+        let path = parent
+            .strip_prefix(IN_MEMORY_MODULE_STORE_PREFIX)
+            .expect("canonical store URL has prefix");
+        let mut segments: Vec<&str> = path.split('/').collect();
+        segments.pop();
+        for segment in specifier.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if segments.pop().is_none() {
+                        return Err(RuntimeError::TypeError(
+                            "in-memory module store specifier escapes its root".to_string(),
+                        ));
+                    }
+                }
+                part => segments.push(part),
+            }
+        }
+        let resolved = format!("{}{}", IN_MEMORY_MODULE_STORE_PREFIX, segments.join("/"));
+        if self.entries.contains_key(&resolved) {
+            Ok(resolved)
+        } else {
+            Err(RuntimeError::TypeError(
+                "in-memory module store refused an unregistered dependency".to_string(),
+            ))
+        }
+    }
+
+    fn source(&self, url: &str) -> Result<String, RuntimeError> {
+        let entry = self.entries.get(url).ok_or_else(|| {
+            RuntimeError::TypeError(
+                "in-memory module store refused an unregistered load".to_string(),
+            )
+        })?;
+        if Runtime::compute_sri_sha512(entry.source.as_bytes()) != entry.digest {
+            return Err(RuntimeError::TypeError(
+                "in-memory module store source integrity failed".to_string(),
+            ));
+        }
+        Ok(entry.source.clone())
+    }
+
+    fn entry(&self) -> Result<(String, String), RuntimeError> {
+        Ok((self.entry_url.clone(), self.source(&self.entry_url)?))
+    }
+}
 
 enum ModuleResume {
 
@@ -61,7 +304,23 @@ fn file_url_specifier_path(specifier: &str) -> Option<std::path::PathBuf> {
         return None;
     }
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
-    Some(std::path::PathBuf::from(&rest[..end]))
+    let path = &rest[..end];
+    let raw = path.as_bytes();
+    if raw.windows(3).any(|triplet| {
+        if triplet[0] != b'%' || !triplet[1].is_ascii_hexdigit() || !triplet[2].is_ascii_hexdigit()
+        {
+            return false;
+        }
+        let hex = |byte: u8| (byte as char).to_digit(16).unwrap() as u8;
+        let decoded = hex(triplet[1]) * 16 + hex(triplet[2]);
+        decoded == b'/' || (cfg!(windows) && decoded == b'\\')
+    }) {
+        return None;
+    }
+    let bytes = rusty_js_percent_encoding::decode(path).ok()?;
+
+    let decoded = String::from_utf8(bytes).ok()?;
+    Some(std::path::PathBuf::from(decoded))
 }
 
 fn data_url_base64_decode(input: &str) -> Option<Vec<u8>> {
@@ -726,7 +985,28 @@ pub(crate) fn runtime_error_to_rejection_value(rt: &mut Runtime, e: &RuntimeErro
         }
         RuntimeError::SyntaxError(m) | RuntimeError::CompileError(m) => {
             crate::intrinsics::make_error_instance(rt, "SyntaxError", m)
-                .map(Value::Object)
+                .map(|id| {
+
+                    if let Some(global) = rt.global_object {
+                        if let Value::Symbol(symbol) =
+                            rt.object_get(global, "__cruft_util_arrow_message_private_symbol")
+                        {
+                            let source = m
+                                .split(" @url=")
+                                .nth(1)
+                                .map(|url| url.split_whitespace().next().unwrap_or(url))
+                                .unwrap_or(m.as_str());
+                            rt.object_set_pk(
+                                id,
+                                PropertyKey::Symbol(symbol),
+                                Value::String(Rc::new(crate::value::JsString::from(format!(
+                                    "{source}:1"
+                                )))),
+                            );
+                        }
+                    }
+                    Value::Object(id)
+                })
                 .unwrap_or_else(|| {
                     Value::String(Rc::new(crate::value::JsString::from(format!(
                         "SyntaxError: {}",
@@ -745,7 +1025,8 @@ pub fn detect_module_kind(resolved_url: &str) -> ModuleKind {
 
     if resolved_url.starts_with("node:")
         || resolved_url.starts_with("cruft:")
-        || resolved_url.starts_with("bun:") || resolved_url.starts_with("deno:")
+        || resolved_url.starts_with("bun:")
+        || resolved_url.starts_with("deno:")
     {
         return ModuleKind::ESM;
     }
@@ -766,9 +1047,13 @@ pub fn detect_module_kind(resolved_url: &str) -> ModuleKind {
             }
             let mut cur = path.parent();
             while let Some(d) = cur {
+
+                if d.file_name().is_some_and(|n| n == "node_modules") {
+                    break;
+                }
                 let candidate = d.join("package.json");
-                if candidate.is_file() {
-                    if let Ok(text) = std::fs::read_to_string(&candidate) {
+                if candidate.vfs_is_file() {
+                    if let Ok(text) = crate::vfs_view::read_to_string(&candidate) {
                         if let Some(t) = scan_package_type(&text) {
                             return if t == "commonjs" {
                                 ModuleKind::CJS
@@ -789,9 +1074,13 @@ pub fn detect_module_kind(resolved_url: &str) -> ModuleKind {
 
             let mut cur = path.parent();
             while let Some(d) = cur {
+
+                if d.file_name().is_some_and(|n| n == "node_modules") {
+                    break;
+                }
                 let candidate = d.join("package.json");
-                if candidate.is_file() {
-                    if let Ok(text) = std::fs::read_to_string(&candidate) {
+                if candidate.vfs_is_file() {
+                    if let Ok(text) = crate::vfs_view::read_to_string(&candidate) {
 
                         if let Some(t) = scan_package_type(&text) {
                             return if t == "module" {
@@ -816,6 +1105,29 @@ pub fn detect_module_kind(resolved_url: &str) -> ModuleKind {
     }
 }
 
+fn package_scope_explicitly_commonjs(resolved_url: &str) -> bool {
+    let Some(path_str) = resolved_url.strip_prefix("file://") else {
+        return false;
+    };
+    let path = std::path::Path::new(path_str);
+    if path.extension().and_then(|ext| ext.to_str()) != Some("js") {
+        return false;
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        let candidate = dir.join("package.json");
+        if candidate.vfs_is_file() {
+            return crate::vfs_view::read_to_string(&candidate)
+                .ok()
+                .and_then(|text| scan_package_type(&text))
+                .as_deref()
+                == Some("commonjs");
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
 fn url_under_node_modules(resolved_url: &str) -> bool {
     resolved_url.contains("/node_modules/")
 }
@@ -827,6 +1139,88 @@ fn read_source_head(path: &std::path::Path, n: usize) -> std::io::Result<String>
     let read = f.read(&mut buf)?;
     buf.truncate(read);
     Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn source_has_exact_use_strict_directive(source: &str) -> bool {
+    fn skip_trivia(bytes: &[u8], mut i: usize) -> (usize, bool) {
+        let mut saw_line_terminator = false;
+        loop {
+            while let Some(byte) = bytes.get(i) {
+                match byte {
+                    b' ' | b'\t' | 0x0b | 0x0c => i += 1,
+                    b'\n' => {
+                        saw_line_terminator = true;
+                        i += 1;
+                    }
+                    b'\r' => {
+                        saw_line_terminator = true;
+                        i += 1;
+                        if bytes.get(i) == Some(&b'\n') {
+                            i += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if bytes.get(i..i + 2) == Some(b"//") {
+                i += 2;
+                while !matches!(bytes.get(i), None | Some(b'\n' | b'\r')) {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes.get(i..i + 2) == Some(b"/*") {
+                i += 2;
+                while i + 1 < bytes.len() && bytes[i..i + 2] != *b"*/" {
+                    saw_line_terminator |= matches!(bytes[i], b'\n' | b'\r');
+                    i += 1;
+                }
+                if i + 1 < bytes.len() {
+                    i += 2;
+                }
+                continue;
+            }
+            return (i, saw_line_terminator);
+        }
+    }
+
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    loop {
+        i = skip_trivia(bytes, i).0;
+        let Some(quote @ (b'\'' | b'"')) = bytes.get(i).copied() else {
+            return false;
+        };
+        let start = i + 1;
+        i += 1;
+        let mut escaped = false;
+        while let Some(byte) = bytes.get(i).copied() {
+            match byte {
+                b'\\' => {
+                    escaped = true;
+                    i += 2;
+                }
+                byte if byte == quote => break,
+                b'\n' | b'\r' => return false,
+                _ => i += 1,
+            }
+        }
+        if i >= bytes.len() {
+            return false;
+        }
+        let end = i;
+        i += 1;
+        if !escaped && &bytes[start..end] == b"use strict" {
+            return true;
+        }
+        let (next, saw_line_terminator) = skip_trivia(bytes, i);
+        match bytes.get(next).copied() {
+            Some(b';') => i = next + 1,
+            Some(_) if saw_line_terminator => i = next,
+            None => return false,
+            _ => return false,
+        }
+    }
 }
 
 fn blank_comments_and_strings(src: &str) -> String {
@@ -1170,13 +1564,13 @@ pub(crate) fn format_public_parse_error(
     wrapper_tag: &str,
     eof_boundary: usize,
 ) -> String {
-    match v8_parse_error_projection(source, e.span.start, eof_boundary, &e.message) {
+    match v8_parse_error_projection(source, e.span.start(), eof_boundary, &e.message) {
         Some(v8) => format!(
             "{} [in parse{}: {} @byte{}] @url={}",
             v8,
             wrapper_tag,
             e.message.replace(']', ")"),
-            e.span.start,
+            e.span.start(),
             url
         ),
 
@@ -1185,12 +1579,18 @@ pub(crate) fn format_public_parse_error(
         {
             format!(
                 "{} [in parse{} @byte{}] @url={}",
-                e.message, wrapper_tag, e.span.start, url
+                e.message,
+                wrapper_tag,
+                e.span.start(),
+                url
             )
         }
         None => format!(
             "parse{}: {} @byte{} @url={}",
-            wrapper_tag, e.message, e.span.start, url
+            wrapper_tag,
+            e.message,
+            e.span.start(),
+            url
         ),
     }
 }
@@ -1298,6 +1698,10 @@ pub enum HostHook {
 
     PollIo(Box<dyn Fn(&mut Runtime) -> Result<bool, RuntimeError>>),
 
+    PollReady(Box<dyn Fn(&mut Runtime) -> Result<bool, RuntimeError>>),
+
+    ProcessRejections(Box<dyn Fn(&mut Runtime) -> Result<bool, RuntimeError>>),
+
     ResolveBuiltinModule(
         Box<dyn Fn(&mut Runtime, &str) -> Result<Option<ObjectRef>, RuntimeError>>,
     ),
@@ -1305,6 +1709,9 @@ pub enum HostHook {
     LoadCruftScriptModule(
         Box<dyn Fn(&mut Runtime, &str, &str) -> Result<Option<ObjectRef>, RuntimeError>>,
     ),
+
+    CheckModuleRead(Box<dyn Fn(&mut Runtime, &str) -> Result<(), RuntimeError>>),
+    ModuleLoadLifecycle(Box<dyn Fn(&mut Runtime, &str, &str, ModuleKind, bool)>),
 }
 
 #[derive(Default)]
@@ -1312,13 +1719,139 @@ pub struct HostHooks {
     pub finalize_namespace:
         Option<Box<dyn Fn(&mut Runtime, &AstModule, ObjectRef, &str) -> Result<(), RuntimeError>>>,
     pub poll_io: Option<Box<dyn Fn(&mut Runtime) -> Result<bool, RuntimeError>>>,
+    pub poll_ready: Option<Box<dyn Fn(&mut Runtime) -> Result<bool, RuntimeError>>>,
+    pub process_rejections: Option<Box<dyn Fn(&mut Runtime) -> Result<bool, RuntimeError>>>,
     pub resolve_builtin:
         Option<Box<dyn Fn(&mut Runtime, &str) -> Result<Option<ObjectRef>, RuntimeError>>>,
     pub load_cruftscript:
         Option<Box<dyn Fn(&mut Runtime, &str, &str) -> Result<Option<ObjectRef>, RuntimeError>>>,
+    pub check_module_read: Option<Box<dyn Fn(&mut Runtime, &str) -> Result<(), RuntimeError>>>,
+    pub module_load_lifecycle: Option<Box<dyn Fn(&mut Runtime, &str, &str, ModuleKind, bool)>>,
 }
 
 impl Runtime {
+
+    pub fn cjs_require_cache(&mut self) -> Result<Value, RuntimeError> {
+        if let Some(owner) = self.engine_helpers.get("__cruft_cjs_cache_owner").cloned() {
+            return self.spec_get(&owner, "_cache");
+        }
+        if let Some(cache) = self
+            .engine_helpers
+            .get("__cruft_cjs_require_cache")
+            .cloned()
+        {
+            return Ok(cache);
+        }
+        let cache = Value::Object(self.alloc_object(Object::new_ordinary()));
+        self.engine_helpers
+            .insert("__cruft_cjs_require_cache".into(), cache.clone());
+        Ok(cache)
+    }
+
+    pub fn register_synthetic_module(
+        &mut self,
+        url: &str,
+        exports: Vec<String>,
+    ) -> Result<ObjectRef, RuntimeError> {
+        if self.module_get(url).is_some() {
+            return Err(RuntimeError::TypeError(
+                "synthetic module URL is already registered".into(),
+            ));
+        }
+        let namespace = self.alloc_object(Object::new_module_namespace());
+        self.module_namespace_urls
+            .insert(namespace, url.to_string());
+        let mut export_cells = HashMap::new();
+        for name in exports {
+            let cell = Rc::new(crate::value::CapturedCell::new(Value::Undefined));
+            export_cells.insert(name, cell);
+        }
+        let ast = Rc::new(AstModule {
+            span: rusty_js_ast::Span::new(0, 0),
+            body: Vec::new(),
+            import_entries: Vec::new(),
+            local_export_entries: Vec::new(),
+            indirect_export_entries: Vec::new(),
+            star_export_entries: Vec::new(),
+        });
+        let bytecode = Rc::new(CompiledModule {
+            bytecode: Vec::new(),
+            constants: Default::default(),
+            locals: Vec::new(),
+            binding_origins: Vec::new(),
+            catch_param_names: Vec::new(),
+            source_map: Vec::new(),
+            call_method_sites: Vec::new(),
+            source_text: None,
+            imports: Vec::new(),
+            module_requests: Vec::new(),
+            exports: Vec::new(),
+            reexport_sources: Vec::new(),
+            side_effect_imports: Vec::new(),
+            construct_tags: Vec::new(),
+            line_starts: Vec::new(),
+            eval_var_env_is_global: false,
+            global_env_alias: false,
+            script_var_deletable: false,
+            eval_expression_completion_return: false,
+            eval_outer_locals: Vec::new(),
+            module_hoisted_functions: Vec::new(),
+            strict: true,
+        });
+        self.module_insert(
+            url.to_string(),
+            Rc::new(RefCell::new(ModuleRecord {
+                url: url.to_string(),
+                status: ModuleStatus::Evaluated,
+                ast,
+                bytecode,
+                namespace: Some(namespace),
+                eval_error: None,
+                kind: ModuleKind::ESM,
+                cjs_exports: None,
+                export_cells,
+                async_static_deps: Vec::new(),
+                body_completed_waiting_async_deps: false,
+                pending_body_start: None,
+                async_evaluation_order: None,
+                async_cycle_root: None,
+            })),
+        );
+        Ok(namespace)
+    }
+
+    pub fn set_synthetic_module_export(
+        &mut self,
+        url: &str,
+        name: &str,
+        value: Value,
+    ) -> Result<(), RuntimeError> {
+        let cell = self.module_export_cell(url, name).ok_or_else(|| {
+            RuntimeError::ReferenceError(format!("Export '{name}' is not defined"))
+        })?;
+        *cell.borrow_mut() = value;
+        Ok(())
+    }
+
+    pub fn run_frame_module(&mut self, frame: &mut Frame) -> Result<Value, RuntimeError> {
+
+        self.run_frame(frame)
+    }
+
+    pub(crate) fn module_await_settled_value(
+        &mut self,
+        awaited: Value,
+    ) -> Result<Value, RuntimeError> {
+
+        if matches!(awaited, Value::Object(id) if matches!(self.obj(id).internal_kind, InternalKind::Promise(_)))
+        {
+            return Ok(awaited);
+        }
+        let promise = crate::promise::new_promise(self);
+        crate::promise::resolve_promise(self, promise, awaited);
+        Ok(Value::Object(promise))
+    }
+
     fn drain_module_microtasks(&mut self) -> Result<(), RuntimeError> {
         self.drain_module_microtasks_filtered(true)
     }
@@ -1658,7 +2191,7 @@ impl Runtime {
                 }
                 Some((PromiseStatus::Rejected, reason)) => {
 
-                    self.pending_unhandled.remove(&id);
+                    self.mark_rejection_handled(id);
 
                     let roots = module_job_roots(namespace, &snapshot, &[reason.clone()]);
                     let als_ctx = snapshot.als_context.clone();
@@ -1667,14 +2200,21 @@ impl Runtime {
                         roots,
                         als_ctx,
                         move |rt| {
-                            let _ = rt.resume_suspended_module(
+
+                            rt.async_module_failure_delivered = false;
+                            let result = rt.resume_suspended_module(
                                 url,
                                 namespace,
                                 record,
                                 snapshot,
                                 ModuleResume::Throw(reason),
                             );
-                            Ok(())
+                            if rt.async_module_failure_delivered {
+                                rt.async_module_failure_delivered = false;
+                                Ok(())
+                            } else {
+                                result
+                            }
                         },
                     );
                     return;
@@ -1710,7 +2250,8 @@ impl Runtime {
                 let reason = args.first().cloned().unwrap_or(Value::Undefined);
 
                 let saved_als = rt.als_context_replace(reject_snapshot.als_context.clone());
-                let _ = rt.resume_suspended_module(
+                rt.async_module_failure_delivered = false;
+                let result = rt.resume_suspended_module(
                     reject_url.clone(),
                     namespace,
                     reject_record.clone(),
@@ -1718,6 +2259,17 @@ impl Runtime {
                     ModuleResume::Throw(reason),
                 );
                 let _ = rt.als_context_replace(saved_als);
+                let delivered = std::mem::replace(&mut rt.async_module_failure_delivered, false);
+                if let (Err(error), false) = (result, delivered) {
+
+                    let roots = match &error {
+                        RuntimeError::Thrown(Value::Object(id)) => vec![*id],
+                        _ => Vec::new(),
+                    };
+                    rt.enqueue_microtask_rooted("ModuleAwaitRejectSurfaceJob", roots, move |_| {
+                        Err(error)
+                    });
+                }
                 Ok(Value::Undefined)
             });
 
@@ -1734,24 +2286,30 @@ impl Runtime {
                 Value::Object(promise_id),
             ]);
             let chain = crate::promise::new_promise(self);
+            let fulfill = PromiseReaction {
+                handler: Some(crate::value::PromiseReactionHandler::Callable(
+                    Value::Object(fulfill_id),
+                )),
+                chain,
+                cap_resolve: None,
+                cap_reject: None,
+                async_context: Default::default(),
+            };
+            let reject = PromiseReaction {
+                handler: Some(crate::value::PromiseReactionHandler::Callable(
+                    Value::Object(reject_id),
+                )),
+                chain,
+                cap_resolve: None,
+                cap_reject: None,
+                async_context: Default::default(),
+            };
+            self.remember_pending_promise_reaction_edges(promise_id, &fulfill);
+            self.remember_pending_promise_reaction_edges(promise_id, &reject);
             let promise = self.obj_mut(promise_id);
             if let InternalKind::Promise(ps) = &mut promise.internal_kind {
-                ps.fulfill_reactions.push(PromiseReaction {
-                    handler: Some(crate::value::PromiseReactionHandler::Callable(
-                        Value::Object(fulfill_id),
-                    )),
-                    chain,
-                    cap_resolve: None,
-                    cap_reject: None,
-                });
-                ps.reject_reactions.push(PromiseReaction {
-                    handler: Some(crate::value::PromiseReactionHandler::Callable(
-                        Value::Object(reject_id),
-                    )),
-                    chain,
-                    cap_resolve: None,
-                    cap_reject: None,
-                });
+                ps.fulfill_reactions.push(fulfill);
+                ps.reject_reactions.push(reject);
             }
             return;
         }
@@ -1796,6 +2354,34 @@ impl Runtime {
     }
 
     fn resume_suspended_module(
+        &mut self,
+        url: String,
+        namespace: ObjectRef,
+        record: Rc<RefCell<ModuleRecord>>,
+        snapshot: FrameSnapshot,
+        resume: ModuleResume,
+    ) -> Result<(), RuntimeError> {
+
+        let resume_realm = self
+            .heap
+            .owner(namespace)
+            .unwrap_or(snapshot.creation_realm);
+        let resume_global = self
+            .realms
+            .get(resume_realm)
+            .and_then(|realm| realm.global)
+            .or(snapshot.creation_global);
+        let realm_context = resume_global
+            .map(|global| self.enter_realm_global_object_context(resume_realm, global));
+        let result =
+            self.resume_suspended_module_in_realm(url, namespace, record, snapshot, resume);
+        if let Some(realm_context) = realm_context {
+            self.restore_realm_global_object_context(realm_context);
+        }
+        result
+    }
+
+    fn resume_suspended_module_in_realm(
         &mut self,
         url: String,
         namespace: ObjectRef,
@@ -2057,12 +2643,47 @@ impl Runtime {
             HostHook::PollIo(f) => {
                 self.host_hooks.poll_io = Some(f);
             }
+            HostHook::PollReady(f) => {
+                self.host_hooks.poll_ready = Some(f);
+            }
+            HostHook::ProcessRejections(f) => {
+                self.host_hooks.process_rejections = Some(f);
+            }
             HostHook::ResolveBuiltinModule(f) => {
                 self.host_hooks.resolve_builtin = Some(f);
             }
             HostHook::LoadCruftScriptModule(f) => {
                 self.host_hooks.load_cruftscript = Some(f);
             }
+            HostHook::CheckModuleRead(f) => {
+                self.host_hooks.check_module_read = Some(f);
+            }
+            HostHook::ModuleLoadLifecycle(f) => {
+                self.host_hooks.module_load_lifecycle = Some(f);
+            }
+        }
+    }
+
+    fn observe_module_load_lifecycle(
+        &mut self,
+        url: &str,
+        source: &str,
+        kind: ModuleKind,
+        succeeded: bool,
+    ) {
+        if let Some(hook) = self.host_hooks.module_load_lifecycle.take() {
+            hook(self, url, source, kind, succeeded);
+            self.host_hooks.module_load_lifecycle = Some(hook);
+        }
+    }
+
+    fn check_module_read(&mut self, url: &str) -> Result<(), RuntimeError> {
+        if let Some(hook) = self.host_hooks.check_module_read.take() {
+            let result = hook(self, url);
+            self.host_hooks.check_module_read = Some(hook);
+            result
+        } else {
+            Ok(())
         }
     }
 
@@ -2070,7 +2691,8 @@ impl Runtime {
 
         if specifier.starts_with("node:")
             || specifier.starts_with("cruft:")
-            || specifier.starts_with("bun:") || specifier.starts_with("deno:")
+            || specifier.starts_with("bun:")
+            || specifier.starts_with("deno:")
         {
             return Ok(specifier.to_string());
         }
@@ -2079,13 +2701,13 @@ impl Runtime {
             || specifier.starts_with("./")
             || specifier.starts_with("../")
         {
-            let parent_path = parent_url.strip_prefix("file://").ok_or_else(|| {
+            let parent_path = file_url_specifier_path(parent_url).ok_or_else(|| {
                 RuntimeError::TypeError(format!(
                     "relative specifier '{}' requires a file:// parent URL (got '{}')",
                     specifier, parent_url
                 ))
             })?;
-            let parent = std::path::Path::new(parent_path);
+            let parent = parent_path.as_path();
             let parent_dir = parent.parent().unwrap_or_else(|| std::path::Path::new("/"));
             let candidate = parent_dir.join(specifier);
             return probe_with_extensions(&candidate, specifier);
@@ -2202,7 +2824,7 @@ impl Runtime {
             let mut dir = std::path::Path::new(path).parent();
             while let Some(d) = dir {
                 let pkg_path = d.join("package.json");
-                if pkg_path.is_file() {
+                if pkg_path.vfs_is_file() {
                     let is_type_module = self
                         .read_package_json(&pkg_path)
                         .ok()
@@ -2245,14 +2867,14 @@ impl Runtime {
         }
         let mut cur = Some(std::path::Path::new(parent_path));
         while let Some(path) = cur {
-            let pkg_path = if path.is_dir() {
+            let pkg_path = if path.vfs_is_dir() {
                 path.join("package.json")
             } else {
                 path.parent()
                     .unwrap_or_else(|| std::path::Path::new("/"))
                     .join("package.json")
             };
-            if pkg_path.is_file() {
+            if pkg_path.vfs_is_file() {
                 let Ok(pkg) = self.read_package_json(&pkg_path) else {
                     return false;
                 };
@@ -2260,7 +2882,13 @@ impl Runtime {
                     return false;
                 };
                 let parent = std::path::Path::new(parent_path);
-                let Some(entry) = resolve_within_package(pkg_dir, &pkg, "", ModuleKind::ESM) else {
+                let Some(entry) = resolve_within_package(
+                    pkg_dir,
+                    &pkg,
+                    "",
+                    ModuleKind::ESM,
+                    node_addons_active(self),
+                ) else {
                     cur = path.parent();
                     continue;
                 };
@@ -2286,13 +2914,16 @@ impl Runtime {
         if importer_kind == ModuleKind::ESM {
             self.check_import_closure(parent_url, specifier)?;
         }
+        if let Some(store) = self.in_memory_module_store.as_ref() {
+            return store.resolve(parent_url, specifier);
+        }
 
         let specifier = if importer_kind == ModuleKind::ESM {
             strip_file_specifier_query_fragment(specifier)
         } else {
             specifier
         };
-        let cache_key = if self.module_resolve_cache_enabled {
+        let cache_key = if self.module_resolve_cache_enabled && importer_kind != ModuleKind::CJS {
             Some((
                 self.current_realm,
                 importer_kind,
@@ -2313,11 +2944,162 @@ impl Runtime {
         if phase_profile::enabled() {
             phase_profile::inc(&phase_profile::RESOLVE_CACHE_MISSES);
         }
-        let resolved = self.resolve_module_full_uncached(parent_url, specifier, importer_kind)?;
+
+        let resolved = if importer_kind == ModuleKind::ESM
+            && self.current_realm == 0
+            && !self.esm_loader_urls.is_empty()
+        {
+            self.resolve_module_through_esm_loaders(parent_url, specifier, importer_kind)?
+        } else {
+            self.resolve_module_full_uncached(parent_url, specifier, importer_kind)?
+        };
         if let Some(key) = cache_key {
             self.module_resolve_cache.insert(key, resolved.clone());
         }
         Ok(resolved)
+    }
+
+    pub fn register_esm_loader(&mut self, url: &str) {
+        if !self
+            .esm_loader_urls
+            .iter()
+            .any(|registered| registered == url)
+        {
+            self.esm_loader_urls.push(url.to_string());
+            self.module_resolve_cache.clear();
+        }
+    }
+
+    fn esm_loader_hook(&self, loader_url: &str, name: &str) -> Option<Value> {
+        self.module_get(loader_url)
+            .and_then(|record| {
+                record
+                    .borrow()
+                    .namespace
+                    .map(|namespace| self.object_get(namespace, name))
+            })
+            .filter(|value| !matches!(value, Value::Undefined))
+    }
+
+    fn esm_loader_context(&mut self, parent_url: &str) -> Value {
+        let context = self.alloc_object(Object::new_ordinary());
+        self.object_set(
+            context,
+            "parentURL".into(),
+            Value::String(Rc::new(crate::value::JsString::from(parent_url))),
+        );
+        Value::Object(context)
+    }
+
+    fn esm_loader_result_url(
+        &self,
+        value: Value,
+        hook: &str,
+    ) -> Result<Option<String>, RuntimeError> {
+        let Value::Object(result) = value else {
+            return Err(RuntimeError::TypeError(format!(
+                "loader {hook} hook returned a non-object"
+            )));
+        };
+        let short_circuit = matches!(
+            self.object_get(result, "shortCircuit"),
+            Value::Boolean(true)
+        );
+        let url = match self.object_get(result, "url") {
+            Value::String(value) => Some(value.as_str().to_string()),
+            Value::Undefined => None,
+            _ => {
+                return Err(RuntimeError::TypeError(format!(
+                    "loader {hook} hook returned a non-string url"
+                )))
+            }
+        };
+        Ok(short_circuit.then_some(url).flatten())
+    }
+
+    fn resolve_module_through_esm_loaders(
+        &mut self,
+        parent_url: &str,
+        specifier: &str,
+        importer_kind: ModuleKind,
+    ) -> Result<String, RuntimeError> {
+
+        for loader_url in self.esm_loader_urls.clone().into_iter().rev() {
+            let Some(hook) = self.esm_loader_hook(&loader_url, "resolve") else {
+                continue;
+            };
+            let next = self.alloc_object(crate::intrinsics::make_native(
+                "nextResolve",
+                |_rt, _args| {
+                    Err(RuntimeError::TypeError(
+                        "loader nextResolve is not implemented by this hook chain".into(),
+                    ))
+                },
+            ));
+            let context = self.esm_loader_context(parent_url);
+            let result = self.call_function(
+                hook,
+                Value::Undefined,
+                vec![
+                    Value::String(Rc::new(crate::value::JsString::from(specifier))),
+                    context,
+                    Value::Object(next),
+                ],
+            )?;
+            let result = crate::intrinsics::await_settled_value(self, result)?;
+            if let Some(url) = self.esm_loader_result_url(result, "resolve")? {
+                return Ok(url);
+            }
+        }
+        self.resolve_module_full_uncached(parent_url, specifier, importer_kind)
+    }
+
+    fn load_module_through_esm_loaders(&mut self, url: &str) -> Result<(), RuntimeError> {
+        if self.esm_loader_virtual_sources.contains_key(url) || self.current_realm != 0 {
+            return Ok(());
+        }
+        for loader_url in self.esm_loader_urls.clone().into_iter().rev() {
+            let Some(hook) = self.esm_loader_hook(&loader_url, "load") else {
+                continue;
+            };
+            let next =
+                self.alloc_object(crate::intrinsics::make_native("nextLoad", |_rt, _args| {
+                    Err(RuntimeError::TypeError(
+                        "loader nextLoad is not implemented by this hook chain".into(),
+                    ))
+                }));
+            let context = self.esm_loader_context("");
+            let result = self.call_function(
+                hook,
+                Value::Undefined,
+                vec![
+                    Value::String(Rc::new(crate::value::JsString::from(url))),
+                    context,
+                    Value::Object(next),
+                ],
+            )?;
+            let result = crate::intrinsics::await_settled_value(self, result)?;
+            let Value::Object(result) = result else {
+                return Err(RuntimeError::TypeError(
+                    "loader load hook returned a non-object".into(),
+                ));
+            };
+            if !matches!(
+                self.object_get(result, "shortCircuit"),
+                Value::Boolean(true)
+            ) {
+                continue;
+            }
+            let Value::String(source) = self.object_get(result, "source") else {
+                return Err(RuntimeError::TypeError(
+                    "loader load hook returned no string source".into(),
+                ));
+            };
+            self.esm_loader_virtual_sources
+                .insert(url.to_string(), source.as_str().to_string());
+            return Ok(());
+        }
+        Ok(())
     }
 
     fn resolve_module_full_uncached(
@@ -2347,10 +3129,14 @@ impl Runtime {
             return Ok(specifier.to_string());
         }
 
+        if importer_kind == ModuleKind::ESM && specifier.starts_with("internal/") {
+            return Ok(specifier.to_string());
+        }
+
         let userland_shadows_alias = |name: &str| -> bool {
             let parent_path = parent_url.strip_prefix("file://").unwrap_or(parent_url);
             let parent_path = std::path::Path::new(parent_path);
-            let start_dir = if parent_path.is_dir() {
+            let start_dir = if parent_path.vfs_is_dir() {
                 parent_path
             } else {
                 match parent_path.parent() {
@@ -2398,11 +3184,77 @@ impl Runtime {
                 return resolve_esm_node_package_relative_exact(parent_url, specifier);
             }
 
-            let result = Runtime::resolve_module(parent_url, specifier);
             if matches!(importer_kind, ModuleKind::ESM)
                 && !specifier.starts_with("node:")
                 && !specifier.starts_with("cruft:")
-                && !specifier.starts_with("bun:") && !specifier.starts_with("deno:")
+                && !specifier.starts_with("bun:")
+                && !specifier.starts_with("deno:")
+            {
+                if let Some(parent_path) = parent_url.strip_prefix("file://") {
+                    let parent = std::path::Path::new(parent_path);
+                    let parent_dir = parent.parent().unwrap_or_else(|| std::path::Path::new("/"));
+                    let candidate = if let Some(path) = file_url_specifier_path(specifier) {
+                        path
+                    } else if specifier.starts_with('/') {
+                        std::path::PathBuf::from(specifier)
+                    } else {
+                        parent_dir.join(specifier)
+                    };
+                    if candidate.vfs_is_dir() {
+                        let display = candidate
+                            .components()
+                            .collect::<std::path::PathBuf>()
+                            .display()
+                            .to_string();
+                        return Err(unsupported_dir_import_error(
+                            &candidate,
+                            &display,
+                            specifier,
+                            parent_path,
+                        ));
+                    }
+                }
+            }
+
+            let result = if specifier.starts_with("node:")
+                || specifier.starts_with("cruft:")
+                || specifier.starts_with("bun:")
+                || specifier.starts_with("deno:")
+            {
+                Ok(specifier.to_string())
+            } else if let Some(path) = file_url_specifier_path(specifier) {
+
+                self.probe_with_extensions(&path, specifier)
+            } else if specifier.starts_with('/') {
+
+                self.probe_with_extensions(std::path::Path::new(specifier), specifier)
+            } else {
+                let parent_path = file_url_specifier_path(parent_url).ok_or_else(|| {
+                    RuntimeError::TypeError(format!(
+                        "relative specifier '{}' requires a file:// parent URL (got '{}')",
+                        specifier, parent_url
+                    ))
+                });
+                match parent_path {
+                    Ok(parent_path) => {
+                        let candidate = if specifier.starts_with('/') {
+                            std::path::PathBuf::from(specifier)
+                        } else {
+                            parent_path
+                                .parent()
+                                .unwrap_or_else(|| std::path::Path::new("/"))
+                                .join(specifier)
+                        };
+                        self.probe_with_extensions(&candidate, specifier)
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            if matches!(importer_kind, ModuleKind::ESM)
+                && !specifier.starts_with("node:")
+                && !specifier.starts_with("cruft:")
+                && !specifier.starts_with("bun:")
+                && !specifier.starts_with("deno:")
             {
                 if let Err(RuntimeError::TypeError(m)) = &result {
                     if m.starts_with("module not found:") {
@@ -2439,23 +3291,28 @@ impl Runtime {
             let mut cur: Option<&std::path::Path> = Some(start_dir);
             while let Some(d) = cur {
                 let candidate = d.join("package.json");
-                if candidate.is_file() {
+                if candidate.vfs_is_file() {
                     let pkg = self.read_package_json(&candidate)?;
                     if let Some(imports) = pkg.raw.get("imports") {
                         if imports.get(specifier).is_some() {
 
                             if let Some(resolved) = self.module_map_lookup(d, specifier) {
-                                return probe_with_extensions(
+                                return self.probe_with_extensions(
                                     &std::path::PathBuf::from(resolved),
                                     specifier,
                                 );
                             }
                         }
                         if let Some(target) = imports.get(specifier) {
-                            if let Some(rel) = resolve_exports_target(target, "", importer_kind) {
+                            if let Some(rel) = resolve_exports_target(
+                                target,
+                                "",
+                                importer_kind,
+                                node_addons_active(self),
+                            ) {
                                 let pkg_dir = d;
                                 let candidate_path = pkg_dir.join(strip_dot_slash(&rel));
-                                return probe_with_extensions(&candidate_path, specifier);
+                                return self.probe_with_extensions(&candidate_path, specifier);
                             }
                         }
 
@@ -2490,12 +3347,16 @@ impl Runtime {
                                 }
                             }
                             if let Some((_, _, capture, target)) = best {
-                                if let Some(rel) =
-                                    resolve_exports_target(target, &capture, importer_kind)
-                                {
+                                if let Some(rel) = resolve_exports_target(
+                                    target,
+                                    &capture,
+                                    importer_kind,
+                                    node_addons_active(self),
+                                ) {
                                     if rel.starts_with('.') {
                                         let candidate_path = d.join(strip_dot_slash(&rel));
-                                        return probe_with_extensions(&candidate_path, specifier);
+                                        return self
+                                            .probe_with_extensions(&candidate_path, specifier);
                                     }
                                 }
                             }
@@ -2517,17 +3378,16 @@ impl Runtime {
             ))
         })?;
 
-        if is_node_builtin(&pkg_name) && (specifier == pkg_name || !subpath.is_empty()) {
-            if subpath.is_empty() {
-                return Ok(format!("node:{}", pkg_name));
-            }
-            let tail = subpath.strip_prefix("./").unwrap_or(&subpath);
-            return Ok(format!("node:{}/{}", pkg_name, tail));
+        if is_node_builtin(specifier)
+            && (!matches!(specifier, "stream/iter" | "zlib/iter")
+                || std::env::var_os("CRUFT_NODE_EXPERIMENTAL_STREAM_ITER").is_some())
+        {
+            return Ok(format!("node:{specifier}"));
         }
 
         let parent_path_str = parent_url.strip_prefix("file://").unwrap_or(parent_url);
         let parent_path = std::path::Path::new(parent_path_str);
-        let start_dir = if parent_path.is_dir() {
+        let start_dir = if parent_path.vfs_is_dir() {
             parent_path.to_path_buf()
         } else {
             parent_path
@@ -2541,7 +3401,7 @@ impl Runtime {
             let mut found = None;
             while let Some(d) = cur {
                 let pj = d.join("package.json");
-                if pj.is_file() {
+                if pj.vfs_is_file() {
                     if let Ok(parsed) = self.read_package_json(&pj) {
                         if parsed.name.as_deref() == Some(pkg_name.as_str())
                             && parsed.raw.get("exports").is_some()
@@ -2557,7 +3417,37 @@ impl Runtime {
             found
         };
 
-        let pkg_dir = match self_ref_dir.or_else(|| walk_up_for_pkg(&start_dir, &pkg_name)) {
+        let local_pkg_dir = experimental_package_map_package_dir(parent_url, &pkg_name)
+            .or(self_ref_dir)
+            .or_else(|| walk_up_for_pkg(&start_dir, &pkg_name));
+        if local_pkg_dir.is_none() && matches!(importer_kind, ModuleKind::CJS) {
+
+            let mut local_root = Some(start_dir.as_path());
+            while let Some(root) = local_root {
+                let candidate = if subpath.is_empty() {
+                    root.join("node_modules").join(&pkg_name)
+                } else {
+                    root.join("node_modules")
+                        .join(&pkg_name)
+                        .join(strip_dot_slash(&subpath))
+                };
+                if let Ok(resolved) = self.probe_with_extensions(&candidate, specifier) {
+                    return Ok(resolved);
+                }
+                local_root = root.parent();
+            }
+            for root in cjs_global_search_paths() {
+                let candidate = if subpath.is_empty() {
+                    root.join(&pkg_name)
+                } else {
+                    root.join(&pkg_name).join(strip_dot_slash(&subpath))
+                };
+                if let Ok(resolved) = self.probe_with_extensions(&candidate, specifier) {
+                    return Ok(resolved);
+                }
+            }
+        }
+        let pkg_dir = match local_pkg_dir {
             Some(d) => d,
             None => {
                 return Err(RuntimeError::TypeError(format!(
@@ -2572,7 +3462,7 @@ impl Runtime {
         };
 
         let pkg_json_path = pkg_dir.join("package.json");
-        let pkg = if pkg_json_path.is_file() {
+        let pkg = if pkg_json_path.vfs_is_file() {
             self.read_package_json(&pkg_json_path)?
         } else {
             Rc::new(ParsedPackageJson {
@@ -2604,7 +3494,13 @@ impl Runtime {
         };
         let candidate = match module_map_candidate {
             Some(p) => std::path::PathBuf::from(p),
-            None => match resolve_within_package(&pkg_dir, &pkg, &subpath, importer_kind) {
+            None => match resolve_within_package(
+                &pkg_dir,
+                &pkg,
+                &subpath,
+                importer_kind,
+                node_addons_active(self),
+            ) {
                 Some(candidate) => candidate,
                 None if subpath.is_empty() && pkg.raw.get("exports").is_some() => {
                     return Err(RuntimeError::TypeError(format!(
@@ -2647,8 +3543,8 @@ impl Runtime {
         };
 
         if candidate.extension().and_then(|s| s.to_str()) == Some("json") {
-            if candidate.is_file() {
-                let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+            if candidate.vfs_is_file() {
+                let canonical = crate::vfs_view::canonicalize(&candidate).map_err(|e| {
                     RuntimeError::TypeError(format!(
                         "canonicalize '{}': {}",
                         candidate.display(),
@@ -2660,8 +3556,8 @@ impl Runtime {
         }
 
         if pkg.raw.get("exports").is_some() && matches!(importer_kind, ModuleKind::ESM) {
-            if candidate.is_file() {
-                let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+            if candidate.vfs_is_file() {
+                let canonical = crate::vfs_view::canonicalize(&candidate).map_err(|e| {
                     RuntimeError::TypeError(format!(
                         "canonicalize '{}': {}",
                         candidate.display(),
@@ -2677,7 +3573,7 @@ impl Runtime {
                 .collect::<std::path::PathBuf>()
                 .display()
                 .to_string();
-            if candidate.is_dir() {
+            if candidate.vfs_is_dir() {
 
                 return Err(unsupported_dir_import_error(
                     &candidate,
@@ -2700,7 +3596,7 @@ impl Runtime {
             return resolve_esm_node_package_subpath_exact(&candidate, specifier, parent_path);
         }
 
-        let resolved_url = match probe_with_extensions(&candidate, specifier) {
+        let resolved_url = match self.probe_with_extensions(&candidate, specifier) {
             Ok(url) => url,
             Err(_e) if matches!(importer_kind, ModuleKind::CJS) => {
                 return Err(RuntimeError::TypeError(format!(
@@ -2775,12 +3671,18 @@ impl Runtime {
         path: &std::path::Path,
     ) -> Result<Rc<ParsedPackageJson>, RuntimeError> {
         let key = path.to_path_buf();
-        if let Some(p) = self.pkg_json_cache.get(&key) {
-            return Ok(p.clone());
+
+        let vfs_owned = path
+            .to_str()
+            .is_some_and(|s| s.starts_with(crate::vfs_view::VFS_ROOT));
+        if !vfs_owned {
+            if let Some(p) = self.pkg_json_cache.get(&key) {
+                return Ok(p.clone());
+            }
         }
-        let text = std::fs::read_to_string(path).map_err(|e| {
+        let text = crate::vfs_view::read_to_string(path).map_err(|e| {
             RuntimeError::TypeError(format!(
-                "package.json read failed at '{}': {}",
+                "Cannot read package config '{}': {}",
                 path.display(),
                 e
             ))
@@ -2793,7 +3695,9 @@ impl Runtime {
             ))
         })?;
         let rc = Rc::new(parsed);
-        self.pkg_json_cache.insert(key, rc.clone());
+        if !vfs_owned {
+            self.pkg_json_cache.insert(key, rc.clone());
+        }
         Ok(rc)
     }
 
@@ -2851,6 +3755,55 @@ impl Runtime {
             .unwrap_or_default();
         names.sort();
         names
+    }
+
+    pub fn module_export_cell_names_interruptible(
+        &mut self,
+        url: &str,
+    ) -> Result<Vec<String>, RuntimeError> {
+        let Some(record) = self.module_get(url) else {
+            return Ok(Vec::new());
+        };
+        let record = record.borrow();
+        let mut names = Vec::with_capacity(record.export_cells.len());
+        for name in record.export_cells.keys() {
+            self.native_loop_safepoint()?;
+            names.push(name.clone());
+        }
+        drop(record);
+
+        let mut scratch = Vec::with_capacity(names.len());
+        for name in names.iter() {
+            self.native_loop_safepoint()?;
+            scratch.push(name.clone());
+        }
+        let mut width = 1usize;
+        while width < names.len() {
+            let mut start = 0usize;
+            while start < names.len() {
+                self.native_loop_safepoint()?;
+                let middle = (start + width).min(names.len());
+                let end = (middle + width).min(names.len());
+                let (mut left, mut right) = (start, middle);
+                for output in start..end {
+                    self.native_loop_safepoint()?;
+                    if left < middle && (right >= end || names[left] <= names[right]) {
+                        scratch[output] = names[left].clone();
+                        left += 1;
+                    } else {
+                        scratch[output] = names[right].clone();
+                        right += 1;
+                    }
+                }
+                for index in start..end {
+                    self.native_loop_safepoint()?;
+                    names[index] = scratch[index].clone();
+                }
+                start = end;
+            }
+            width = width.saturating_mul(2);
+        }
+        Ok(names)
     }
 
     fn module_resolve_export_cell(
@@ -2944,7 +3897,12 @@ impl Runtime {
         seen: &mut std::collections::HashSet<String>,
         async_urls: &mut Vec<String>,
     ) -> Result<bool, RuntimeError> {
-        if url.starts_with("node:") || url.starts_with("cruft:") || url.starts_with("bun:") || url.starts_with("deno:") {
+        if url.starts_with("node:")
+            || url.starts_with("internal/")
+            || url.starts_with("cruft:")
+            || url.starts_with("bun:")
+            || url.starts_with("deno:")
+        {
             return Ok(false);
         }
         if !seen.insert(url.to_string()) {
@@ -2975,7 +3933,7 @@ impl Runtime {
         let Some(path) = url.strip_prefix("file://") else {
             return Ok(false);
         };
-        let source = std::fs::read_to_string(path).map_err(|e| {
+        let source = crate::vfs_view::read_to_string(path).map_err(|e| {
             RuntimeError::TypeError(format!("module load: cannot read '{}': {}", path, e))
         })?;
         let source = if path.ends_with(".ts")
@@ -3024,7 +3982,12 @@ impl Runtime {
         url: &str,
         seen: &mut std::collections::HashSet<String>,
     ) -> Result<(), RuntimeError> {
-        if url.starts_with("node:") || url.starts_with("cruft:") || url.starts_with("bun:") || url.starts_with("deno:") {
+        if url.starts_with("node:")
+            || url.starts_with("internal/")
+            || url.starts_with("cruft:")
+            || url.starts_with("bun:")
+            || url.starts_with("deno:")
+        {
             return Ok(());
         }
         if !seen.insert(url.to_string()) {
@@ -3052,7 +4015,7 @@ impl Runtime {
                 url
             )));
         };
-        let source = std::fs::read_to_string(path).map_err(|e| {
+        let source = crate::vfs_view::read_to_string(path).map_err(|e| {
             RuntimeError::TypeError(format!("module load: cannot read '{}': {}", path, e))
         })?;
         let source = if path.ends_with(".ts")
@@ -3109,7 +4072,7 @@ impl Runtime {
                 url
             )));
         };
-        let source = std::fs::read_to_string(path).map_err(|e| {
+        let source = crate::vfs_view::read_to_string(path).map_err(|e| {
             RuntimeError::TypeError(format!("text module load: cannot read '{}': {}", path, e))
         })?;
         self.evaluate_text_module(&source, &cache_url)
@@ -3120,6 +4083,7 @@ impl Runtime {
         url: &str,
         preferred_kind: Option<ModuleKind>,
     ) -> Result<ObjectRef, RuntimeError> {
+        self.check_module_read(url)?;
         if let Some(rec) = self.module_get(url) {
             let r = rec.borrow();
             if r.status == ModuleStatus::Failed {
@@ -3130,6 +4094,18 @@ impl Runtime {
             if let Some(ns) = r.namespace {
 
                 return Ok(ns);
+            }
+        }
+        if let Some(store) = self.in_memory_module_store.as_ref() {
+            let source = store.source(url)?;
+            self.set_pending_parse_goal(Some(true));
+            return self.evaluate_module(&source, url);
+        }
+        if self.current_realm == 0 && !self.esm_loader_urls.is_empty() {
+            self.load_module_through_esm_loaders(url)?;
+            if let Some(source) = self.esm_loader_virtual_sources.get(url).cloned() {
+                self.set_pending_parse_goal(Some(true));
+                return self.evaluate_module(&source, url);
             }
         }
 
@@ -3153,7 +4129,12 @@ impl Runtime {
                 }
             }
         }
-        if url.starts_with("node:") || url.starts_with("cruft:") || url.starts_with("bun:") || url.starts_with("deno:") {
+        if url.starts_with("node:")
+            || url.starts_with("internal/")
+            || url.starts_with("cruft:")
+            || url.starts_with("bun:")
+            || url.starts_with("deno:")
+        {
             return self.resolve_builtin_namespace(url);
         }
 
@@ -3172,7 +4153,7 @@ impl Runtime {
                 return self.evaluate_json_module(&source, url);
             }
             if mediatype == "text/javascript" || mediatype == "application/javascript" {
-                self.pending_parse_goal = Some(true);
+                self.set_pending_parse_goal(Some(true));
                 return self.evaluate_module(&source, url);
             }
             let msg = format!("Unknown module format: {} for URL {}", mediatype, url);
@@ -3191,7 +4172,7 @@ impl Runtime {
         if let Some(stripped) = url.strip_prefix("file://") {
 
             if stripped.ends_with(".node") {
-                if let Some(v) = self.napi_module_cache.get(url).cloned() {
+                if let Some(v) = self.napi_state.cached_module(url) {
 
                     if let Value::Object(id) = v {
                         return Ok(id);
@@ -3202,8 +4183,8 @@ impl Runtime {
                     .require_native_addon_load(stripped, &caller)
                     .map_err(|e| RuntimeError::TypeError(e.to_string()))?;
                 let exports = crate::napi::load_napi_module(self, stripped)?;
-                self.napi_module_cache
-                    .insert(url.to_string(), exports.clone());
+                self.napi_state
+                    .cache_module(url.to_string(), exports.clone());
 
                 if let Value::Object(id) = exports {
                     return Ok(id);
@@ -3227,7 +4208,7 @@ impl Runtime {
             } else {
                 None
             };
-            let source = std::fs::read_to_string(stripped).map_err(|e| {
+            let source = crate::vfs_view::read_to_string(stripped).map_err(|e| {
                 RuntimeError::TypeError(format!("module load: cannot read '{}': {}", stripped, e))
             })?;
             if let Some(t) = t_read {
@@ -3265,10 +4246,15 @@ impl Runtime {
                 source.contains("__nccwpck_require__") || source.contains("__webpack_require__");
             let has_cjs_markers = source_has_cjs_export_markers(&source) || is_bundle_runtime;
             let has_esm_markers = source_has_esm_markers(&source);
+            if let Some(err) = invalid_package_scope_error(url) {
+                return Err(err);
+            }
             let package_kind = detect_module_kind(url);
+            let package_scope_forces_cjs = package_scope_explicitly_commonjs(url);
             let graph_forced_esm = matches!(preferred_kind, Some(ModuleKind::ESM))
                 && !has_cjs_markers
                 && !has_esm_markers
+                && !package_scope_forces_cjs
                 && (package_kind == ModuleKind::ESM || !url_under_node_modules(url));
             let kind = Self::classify_loaded_js_module_kind(
                 preferred_kind,
@@ -3277,6 +4263,7 @@ impl Runtime {
                 has_cjs_markers,
                 is_bundle_runtime,
                 graph_forced_esm,
+                package_scope_forces_cjs,
             );
             match kind {
                 ModuleKind::ESM if graph_forced_esm => {
@@ -3286,13 +4273,15 @@ impl Runtime {
             }
             match kind {
                 ModuleKind::ESM => {
+                    self.observe_module_load_lifecycle(url, &source, kind, false);
 
-                    self.pending_parse_goal = Some(true);
+                    self.set_pending_parse_goal(Some(true));
 
                     match self.compartment_for_module_url(url) {
                         Some((name, version)) => {
                             let realm = self.compartment_realm_for(&name, &version);
                             let result = self.evaluate_module_in_realm(&source, url, realm);
+                            self.observe_module_load_lifecycle(url, &source, kind, result.is_ok());
                             module_load_exact_phase_profile_finish(
                                 url,
                                 kind,
@@ -3303,6 +4292,7 @@ impl Runtime {
                         }
                         None => {
                             let result = self.evaluate_module(&source, url);
+                            self.observe_module_load_lifecycle(url, &source, kind, result.is_ok());
                             module_load_exact_phase_profile_finish(
                                 url,
                                 kind,
@@ -3314,7 +4304,9 @@ impl Runtime {
                     }
                 }
                 ModuleKind::CJS => {
+                    self.observe_module_load_lifecycle(url, &source, kind, false);
                     let result = self.evaluate_cjs_module(&source, url);
+                    self.observe_module_load_lifecycle(url, &source, kind, result.is_ok());
                     module_load_exact_phase_profile_finish(
                         url,
                         kind,
@@ -3339,6 +4331,7 @@ impl Runtime {
         has_cjs_markers: bool,
         is_bundle_runtime: bool,
         graph_forced_esm: bool,
+        package_scope_forces_cjs: bool,
     ) -> ModuleKind {
         if package_kind == ModuleKind::ESM && !is_bundle_runtime {
 
@@ -3346,6 +4339,7 @@ impl Runtime {
         } else if matches!(preferred_kind, Some(ModuleKind::ESM))
             && has_esm_markers
             && !is_bundle_runtime
+            && !package_scope_forces_cjs
         {
 
             ModuleKind::ESM
@@ -3377,7 +4371,11 @@ impl Runtime {
         if !resolve_set.insert((url.to_string(), name.to_string())) {
             return ResolveExportResult::NotFound;
         }
-        if url.starts_with("node:") || url.starts_with("cruft:") || url.starts_with("bun:") || url.starts_with("deno:") {
+        if url.starts_with("node:")
+            || url.starts_with("cruft:")
+            || url.starts_with("bun:")
+            || url.starts_with("deno:")
+        {
 
             if let Ok(ns) = self.resolve_builtin_namespace(url) {
                 if self
@@ -3410,6 +4408,18 @@ impl Runtime {
 
             None => return ResolveExportResult::Incomplete,
         };
+
+        let is_synthetic_module = ast.body.is_empty()
+            && ast.import_entries.is_empty()
+            && ast.local_export_entries.is_empty()
+            && ast.indirect_export_entries.is_empty()
+            && ast.star_export_entries.is_empty();
+        if is_synthetic_module && self.module_export_cell(url, name).is_some() {
+            return ResolveExportResult::Resolved {
+                module_url: url.to_string(),
+                binding_name: name.to_string(),
+            };
+        }
 
         if let Some(entry) = ast
             .local_export_entries
@@ -3591,12 +4601,27 @@ impl Runtime {
         specifier: &str,
     ) -> Result<ObjectRef, RuntimeError> {
 
-        match self.try_resolve_builtin(specifier)? {
+        match self.try_resolve_builtin(specifier, true)? {
             Some(ns) => Ok(ns),
-            None => Err(RuntimeError::TypeError(format!(
-                "{}",
-                Self::unknown_builtin_module_message(specifier)
-            ))),
+            None => {
+                let message = Self::unknown_builtin_module_message(specifier);
+
+                if specifier.starts_with("node:") {
+                    if let Some(err) =
+                        crate::intrinsics::make_error_instance(self, "TypeError", &message)
+                    {
+                        self.object_set(
+                            err,
+                            "code".into(),
+                            Value::String(Rc::new(crate::value::JsString::from(
+                                "ERR_UNKNOWN_BUILTIN_MODULE",
+                            ))),
+                        );
+                        return Err(RuntimeError::Thrown(Value::Object(err)));
+                    }
+                }
+                Err(RuntimeError::TypeError(message))
+            }
         }
     }
 
@@ -3606,7 +4631,11 @@ impl Runtime {
                 .to_string();
         }
 
-        for scheme in ["cruft:", "node:", "bun:", "deno:"] {
+        if specifier.starts_with("node:") {
+            return format!("No such built-in module: {specifier}");
+        }
+
+        for scheme in ["cruft:", "bun:", "deno:"] {
             if let Some(name) = specifier.strip_prefix(scheme) {
                 return format!(
                     "'{scheme}' is a reserved cruft runtime namespace; '{name}' is not a \
@@ -3630,7 +4659,7 @@ impl Runtime {
                 return Ok(ns);
             }
         }
-        let source = std::fs::read_to_string(path).map_err(|e| {
+        let source = crate::vfs_view::read_to_string(path).map_err(|e| {
             RuntimeError::TypeError(format!(
                 "cruftscript module load: cannot read '{}': {}",
                 path, e
@@ -3665,10 +4694,13 @@ impl Runtime {
             bytecode: Vec::new(),
             constants: Default::default(),
             locals: Vec::new(),
+            binding_origins: Vec::new(),
             catch_param_names: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             source_text: None,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -3677,6 +4709,7 @@ impl Runtime {
             eval_var_env_is_global: false,
             global_env_alias: false,
             script_var_deletable: false,
+            eval_expression_completion_return: false,
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             strict: false,
@@ -3736,7 +4769,7 @@ impl Runtime {
             let is_non_js_leaf =
                 path.ends_with(".json") || path.ends_with(".node") || path.ends_with(".fts");
             if !is_non_js_leaf {
-                match std::fs::read_to_string(path) {
+                match crate::vfs_view::read_to_string(path) {
                     Ok(src) => {
                         if let Err(e) = rusty_js_parser::parse_module(&src) {
                             return Err(RuntimeError::SyntaxError(format!(
@@ -3815,12 +4848,20 @@ impl Runtime {
                 return Ok(());
             }
         }
+        if let Some(record) = self.module_get(resolved) {
+            let cells = record.borrow().export_cells.clone();
+            if !cells.is_empty() {
+                out.extend(cells.keys().cloned());
+                return Ok(());
+            }
+        }
 
         if resolved.starts_with("node:")
             || resolved.starts_with("cruft:")
-            || resolved.starts_with("bun:") || resolved.starts_with("deno:")
+            || resolved.starts_with("bun:")
+            || resolved.starts_with("deno:")
         {
-            if let Ok(Some(ns)) = self.try_resolve_builtin(resolved) {
+            if let Ok(Some(ns)) = self.try_resolve_builtin(resolved, true) {
 
                 if let Ok(Value::Object(arr)) = self.own_property_names_via(&Value::Object(ns)) {
                     let len = self.array_length(arr);
@@ -3834,12 +4875,17 @@ impl Runtime {
             }
             return Ok(());
         }
-        let Some(path) = resolved.strip_prefix("file://") else {
-            return Ok(());
-        };
         let t_read = phase_profile::enabled().then(std::time::Instant::now);
-        let Ok(source) = std::fs::read_to_string(path) else {
-            return Ok(());
+        let source = if let Some(store) = self.in_memory_module_store.as_ref() {
+            store.source(resolved)?
+        } else {
+            let Some(path) = resolved.strip_prefix("file://") else {
+                return Ok(());
+            };
+            let Ok(source) = crate::vfs_view::read_to_string(path) else {
+                return Ok(());
+            };
+            source
         };
         if let Some(t) = t_read {
             phase_profile::add(
@@ -4067,7 +5113,7 @@ impl Runtime {
             Some(rec) => Some(rec.borrow().bytecode.clone()),
             None => url
                 .strip_prefix("file://")
-                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|p| crate::vfs_view::read_to_string(p).ok())
                 .and_then(|src| {
                     rusty_js_bytecode::compile_module_goal_with_url_force_strict(
                         &src, url, false, true,
@@ -4172,14 +5218,11 @@ impl Runtime {
         global_env_alias: bool,
     ) -> Result<ObjectRef, RuntimeError> {
 
-        self.pending_script_mode = true;
-        self.pending_script_global_env_alias = global_env_alias;
-        let prior_parse_goal = self.pending_parse_goal;
-        self.pending_parse_goal = Some(false);
+        self.set_pending_script_mode(global_env_alias);
+        let prior_parse_goal = self.replace_pending_parse_goal(Some(false));
         let r = self.evaluate_module(source, url);
-        self.pending_parse_goal = prior_parse_goal;
-        self.pending_script_mode = false;
-        self.pending_script_global_env_alias = false;
+        self.set_pending_parse_goal(prior_parse_goal);
+        self.clear_pending_script_mode();
         r
     }
 
@@ -4259,7 +5302,8 @@ impl Runtime {
             if let rusty_js_ast::ModuleItem::Import(imp) = item {
                 let is_builtin = resolved.starts_with("node:")
                     || resolved.starts_with("cruft:")
-                    || resolved.starts_with("bun:") || resolved.starts_with("deno:");
+                    || resolved.starts_with("bun:")
+                    || resolved.starts_with("deno:");
                 if (resolved.ends_with(".mjs") || is_builtin) && !imp.named_imports.is_empty() {
                     pending_named_validations.push((
                         spec,
@@ -4284,7 +5328,8 @@ impl Runtime {
 
             let is_builtin = resolved.starts_with("node:")
                 || resolved.starts_with("cruft:")
-                || resolved.starts_with("bun:") || resolved.starts_with("deno:");
+                || resolved.starts_with("bun:")
+                || resolved.starts_with("deno:");
             if is_builtin && names.is_empty() {
                 continue;
             }
@@ -4314,7 +5359,8 @@ impl Runtime {
     ) -> Result<(), RuntimeError> {
         if resolved.starts_with("node:")
             || resolved.starts_with("cruft:")
-            || resolved.starts_with("bun:") || resolved.starts_with("deno:")
+            || resolved.starts_with("bun:")
+            || resolved.starts_with("deno:")
         {
             return Ok(());
         }
@@ -4328,32 +5374,37 @@ impl Runtime {
             }
             return Ok(());
         }
-        let Some(path) = resolved.strip_prefix("file://") else {
-            return Ok(());
-        };
-        if path.ends_with(".json") || path.ends_with(".node") || path.ends_with(".fts") {
-            return Ok(());
-        }
-        if !esm_loader_extension_admitted(path) {
-            return Err(esm_unknown_extension_error(path));
-        }
-        let source = std::fs::read_to_string(path).map_err(|e| {
-            RuntimeError::TypeError(format!("module load: cannot read '{}': {}", path, e))
-        })?;
-        let source = if path.ends_with(".ts")
-            || path.ends_with(".mts")
-            || path.ends_with(".cts")
-            || path.ends_with(".tsx")
-        {
-            if let Some(err) = node_modules_ts_strip_error(path) {
-                return Err(err);
-            }
-            match ts_resolve::transform::ts_source_to_js_for_path(path, &source) {
-                Ok((stripped_src, _witnesses)) => stripped_src,
-                Err(_) => source,
-            }
+        let source = if let Some(store) = self.in_memory_module_store.as_ref() {
+
+            store.source(resolved)?
         } else {
-            source
+            let Some(path) = resolved.strip_prefix("file://") else {
+                return Ok(());
+            };
+            if path.ends_with(".json") || path.ends_with(".node") || path.ends_with(".fts") {
+                return Ok(());
+            }
+            if !esm_loader_extension_admitted(path) {
+                return Err(esm_unknown_extension_error(path));
+            }
+            let source = crate::vfs_view::read_to_string(path).map_err(|e| {
+                RuntimeError::TypeError(format!("module load: cannot read '{}': {}", path, e))
+            })?;
+            if path.ends_with(".ts")
+                || path.ends_with(".mts")
+                || path.ends_with(".cts")
+                || path.ends_with(".tsx")
+            {
+                if let Some(err) = node_modules_ts_strip_error(path) {
+                    return Err(err);
+                }
+                match ts_resolve::transform::ts_source_to_js_for_path(path, &source) {
+                    Ok((stripped_src, _witnesses)) => stripped_src,
+                    Err(_) => source,
+                }
+            } else {
+                source
+            }
         };
         let t_classify = phase_profile::enabled().then(std::time::Instant::now);
         let is_bundle_runtime =
@@ -4397,41 +5448,102 @@ impl Runtime {
             RuntimeError::CompileError(format!("compile: {} @url={}", e.message, url))
         })?;
         self.current_module_url.push(url.to_string());
-        let result = self.run_module(&compiled);
+        let result = self.run_module_with_source_url(&compiled, url);
         self.current_module_url.pop();
         result
     }
 
     pub fn run_script(&mut self, source: &str, url: &str) -> Result<Value, RuntimeError> {
+        let phase_timing = std::env::var_os("CRUFT_RUN_SCRIPT_PHASE_TIMING").is_some();
+        let total_t0 = phase_timing.then(std::time::Instant::now);
         if !self.engine_helpers.contains_key("__script_var_global_bind") {
             self.install_intrinsics();
         }
+        let compile_t0 = phase_timing.then(std::time::Instant::now);
         let compiled =
             rusty_js_bytecode::compile_script_goal_with_url(source, url).map_err(|e| {
                 RuntimeError::CompileError(format!("compile: {} @url={}", e.message, url))
             })?;
+        let compile_ns = compile_t0.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
+        let (result, gdi_guard_ns, lexical_ns, run_module_ns) =
+            self.run_compiled_script_inner(&compiled, url, phase_timing);
+        if let Some(total_t0) = total_t0 {
+            eprintln!(
+                "[run-script-phase-timing] compile_ns={} gdi_guard_ns={} lexical_ns={} run_module_ns={} total_ns={}",
+                compile_ns,
+                gdi_guard_ns,
+                lexical_ns,
+                run_module_ns,
+                total_t0.elapsed().as_nanos()
+            );
+        }
+        result
+    }
 
-        crate::intrinsics::eval_global_declaration_instantiation_guard(self, source, true)?;
+    pub fn run_compiled_script(
+        &mut self,
+        compiled: &CompiledModule,
+        url: &str,
+    ) -> Result<Value, RuntimeError> {
+        if !self.engine_helpers.contains_key("__script_var_global_bind") {
+            self.install_intrinsics();
+        }
+        self.run_compiled_script_inner(compiled, url, false).0
+    }
+
+    fn run_compiled_script_inner(
+        &mut self,
+        compiled: &CompiledModule,
+        url: &str,
+        phase_timing: bool,
+    ) -> (Result<Value, RuntimeError>, u128, u128, u128) {
+
+        let gdi_guard_t0 = phase_timing.then(std::time::Instant::now);
+        if let Err(error) =
+            crate::intrinsics::script_global_declaration_instantiation_guard_compiled(
+                self, compiled,
+            )
+        {
+            return (
+                Err(error),
+                gdi_guard_t0.map(|t| t.elapsed().as_nanos()).unwrap_or(0),
+                0,
+                0,
+            );
+        }
+        let gdi_guard_ns = gdi_guard_t0.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
+        let lexical_t0 = phase_timing.then(std::time::Instant::now);
 
         if compiled.eval_var_env_is_global {
             let tdz = Value::Symbol(std::rc::Rc::clone(&self.tdz_sentinel));
             for desc in compiled.locals.iter() {
-                if desc.top_level_lexical && !desc.name.starts_with("<scoped@") {
+                if crate::intrinsics::script_global_lexical_descriptor_is_publishable(desc) {
                     let name = crate::interp::Runtime::direct_eval_binding_name(&desc.name);
-                    self.global_lexical_bindings
-                        .entry(name.clone())
-                        .or_insert_with(|| tdz.clone());
+                    self.ensure_global_lexical_binding(name.clone(), tdz.clone());
                     if matches!(desc.kind, rusty_js_ast::VariableKind::Const) {
-                        self.global_immutable_lexical_bindings.insert(name);
+                        self.mark_global_lexical_immutable(name);
                     }
                 }
             }
         }
+        let lexical_ns = lexical_t0.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
 
         self.current_module_url.push(url.to_string());
-        let result = self.run_module(&compiled);
+        let run_module_t0 = phase_timing.then(std::time::Instant::now);
+        let result = self.run_module_with_source_url(compiled, url);
+        let run_module_ns = run_module_t0.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
         self.current_module_url.pop();
-        result
+
+        match &result {
+            Ok(completion) => {
+                self.collect_after_script_return_if_requested(std::slice::from_ref(completion))
+            }
+            Err(RuntimeError::Thrown(value) | RuntimeError::AsyncHookFatal(value)) => {
+                self.collect_after_script_return_if_requested(std::slice::from_ref(value))
+            }
+            Err(_) => self.collect_after_script_return_if_requested(&[]),
+        }
+        (result, gdi_guard_ns, lexical_ns, run_module_ns)
     }
 
     pub fn evaluate_module_in_realm(
@@ -4440,9 +5552,29 @@ impl Runtime {
         url: &str,
         realm_idx: usize,
     ) -> Result<ObjectRef, RuntimeError> {
+
+        if let Some(global) = self.realms.get(realm_idx).and_then(|realm| realm.global) {
+            let snapshot = self.enter_realm_global_context(realm_idx, Some(global));
+            let result = self.evaluate_module(source, url);
+            self.restore_realm_global_context(snapshot);
+            return result;
+        }
         let prior = self.enter_realm(realm_idx);
         let result = self.evaluate_module(source, url);
         self.exit_realm(prior);
+        result
+    }
+
+    pub fn evaluate_module_in_realm_deferred(
+        &mut self,
+        source: &str,
+        url: &str,
+        realm_idx: usize,
+    ) -> Result<ObjectRef, RuntimeError> {
+        let prior_depth = self.module_evaluation_depth;
+        self.module_evaluation_depth = prior_depth.saturating_add(1);
+        let result = self.evaluate_module_in_realm(source, url, realm_idx);
+        self.module_evaluation_depth = prior_depth;
         result
     }
 
@@ -4459,8 +5591,8 @@ impl Runtime {
     }
 
     pub fn register_module_integrity(&mut self, url: &str, sri: &str) {
-        self.module_integrity_expectations
-            .insert(url.to_string(), sri.to_string());
+        self.module_integrity_closure
+            .register_module_integrity(url, sri);
     }
 
     pub fn compute_sri_sha512(bytes: &[u8]) -> String {
@@ -4469,24 +5601,159 @@ impl Runtime {
     }
 
     pub fn verify_module_integrity(&self, url: &str, source: &str) -> Result<(), RuntimeError> {
-        let expected = match self.module_integrity_expectations.get(url) {
-            Some(e) => e,
-            None => return Ok(()),
-        };
+        self.module_integrity_closure
+            .verify_module_integrity(url, source, Self::compute_sri_sha512)
+    }
 
-        let actual_sri = Self::compute_sri_sha512(source.as_bytes());
+    pub fn set_in_memory_module_store(
+        &mut self,
+        entry_url: &str,
+        sources: Vec<(String, String)>,
+    ) -> Result<(), RuntimeError> {
+        self.in_memory_module_store = Some(InMemoryModuleStore::new(entry_url, sources)?);
+        self.module_resolve_cache.clear();
+        self.module_preflight_complete_cache.clear();
+        Ok(())
+    }
 
-        if actual_sri == *expected {
-            Ok(())
-        } else {
-            Err(RuntimeError::TypeError(format!(
-                "Integrity check failed for module {url}: recorded SRI {expected} \
-                 does not match sha-512 of the loaded source ({actual_sri})"
-            )))
+    pub fn set_in_memory_module_store_with_import_map(
+        &mut self,
+        entry_url: &str,
+        sources: Vec<(String, String)>,
+        import_map: Vec<(String, String, String)>,
+    ) -> Result<(), RuntimeError> {
+        self.in_memory_module_store = Some(InMemoryModuleStore::new_with_import_map(
+            entry_url, sources, import_map,
+        )?);
+        self.module_resolve_cache.clear();
+        self.module_preflight_complete_cache.clear();
+        Ok(())
+    }
+
+    pub fn clear_in_memory_module_store(&mut self) {
+        self.in_memory_module_store = None;
+        self.module_resolve_cache.clear();
+        self.module_preflight_complete_cache.clear();
+    }
+
+    pub fn register_vm_dynamic_import_hook(
+        &mut self,
+        url: String,
+        owner: crate::value::ObjectRef,
+        hook: Option<crate::value::Value>,
+    ) {
+        self.vm_dynamic_import_hooks.insert(url, (owner, hook));
+    }
+
+    pub fn validate_closed_in_memory_module_graph(
+        &self,
+        entry_url: &str,
+        sources: Vec<(String, String)>,
+        import_map: Vec<(String, String, String)>,
+    ) -> Result<(), RuntimeError> {
+        let store =
+            InMemoryModuleStore::new_with_import_map(entry_url, sources.clone(), import_map)?;
+        for (url, source) in sources {
+            let module = rusty_js_parser::parse_module_goal(&source).map_err(|e| {
+                RuntimeError::SyntaxError(format!("closed module graph parse failed: {e:?}"))
+            })?;
+            for request in module
+                .import_entries
+                .iter()
+                .map(|entry| &entry.module_request)
+                .chain(
+                    module
+                        .indirect_export_entries
+                        .iter()
+                        .filter_map(|entry| entry.module_request.as_ref()),
+                )
+                .chain(
+                    module
+                        .star_export_entries
+                        .iter()
+                        .filter_map(|entry| entry.module_request.as_ref()),
+                )
+            {
+                store.resolve(&url, request)?;
+            }
         }
+        Ok(())
+    }
+
+    pub fn evaluate_in_memory_module_store(&mut self) -> Result<ObjectRef, RuntimeError> {
+        let (url, source) = self
+            .in_memory_module_store
+            .as_ref()
+            .ok_or_else(|| {
+                RuntimeError::TypeError("in-memory module store is not configured".to_string())
+            })?
+            .entry()?;
+        self.set_pending_parse_goal(Some(true));
+        self.evaluate_module(&source, &url)
+    }
+
+    pub fn evaluate_closed_in_memory_module_graph_in_realm(
+        &mut self,
+        entry_url: &str,
+        sources: Vec<(String, String)>,
+        import_map: Vec<(String, String, String)>,
+        realm_idx: usize,
+    ) -> Result<ObjectRef, RuntimeError> {
+        let store = InMemoryModuleStore::new_with_import_map(entry_url, sources, import_map)?;
+        let prior_store = self.in_memory_module_store.replace(store);
+        self.module_resolve_cache.clear();
+        self.module_preflight_complete_cache.clear();
+
+        let result = if let Some(global) = self.realms.get(realm_idx).and_then(|realm| realm.global)
+        {
+            let context = self.enter_realm_global_object_context(realm_idx, global);
+            let result = self.evaluate_in_memory_module_store();
+            self.restore_realm_global_object_context(context);
+            result
+        } else {
+            let prior_realm = self.enter_realm(realm_idx);
+            let result = self.evaluate_in_memory_module_store();
+            self.exit_realm(prior_realm);
+            result
+        };
+        self.in_memory_module_store = prior_store;
+
+        self.module_resolve_cache.clear();
+        self.module_preflight_complete_cache.clear();
+        result
+    }
+
+    pub fn evaluate_closed_in_memory_module_graph_in_realm_deferred(
+        &mut self,
+        entry_url: &str,
+        sources: Vec<(String, String)>,
+        import_map: Vec<(String, String, String)>,
+        realm_idx: usize,
+    ) -> Result<ObjectRef, RuntimeError> {
+        let prior_depth = self.module_evaluation_depth;
+        self.module_evaluation_depth = prior_depth.saturating_add(1);
+        let result = self.evaluate_closed_in_memory_module_graph_in_realm(
+            entry_url, sources, import_map, realm_idx,
+        );
+        self.module_evaluation_depth = prior_depth;
+        result
+    }
+
+    pub fn register_module_evaluation_waiter(
+        &mut self,
+        url: &str,
+        promise: ObjectRef,
+        namespace: ObjectRef,
+    ) {
+        self.register_dynamic_import_waiter(url, promise, namespace);
     }
 
     pub fn evaluate_module(&mut self, source: &str, url: &str) -> Result<ObjectRef, RuntimeError> {
+
+        let _parse_deadline = rusty_js_parser::ParseDeadlineGuard::new(
+            self.active_compartment_continuation_policy()
+                .and_then(|policy| policy.deadline),
+        );
 
         self.verify_module_integrity(url, source)?;
         let _prof = phase_profile::enabled();
@@ -4497,32 +5764,25 @@ impl Runtime {
             None
         };
 
-        let parse_goal = self.pending_parse_goal;
+        let parse_goal = self.pending_parse_goal();
 
-        self.pending_parse_goal = None;
-        let is_direct_eval = std::mem::replace(&mut self.pending_eval_is_direct, false);
-        let publish_global_lexicals =
-            std::mem::replace(&mut self.pending_publish_global_lexicals, false);
-        let script_mode = std::mem::replace(&mut self.pending_script_mode, false);
-        let script_global_env_alias =
-            std::mem::replace(&mut self.pending_script_global_env_alias, false);
-        let force_strict = std::mem::replace(&mut self.pending_eval_force_strict, false);
-        let script_var_deletable = std::mem::replace(&mut self.pending_eval_var_deletable, false);
-        let direct_eval_super_context = self.pending_direct_eval_super_context.take();
-        let eval_outer_locals_vals = std::mem::take(&mut self.pending_eval_outer_locals);
-        let eval_outer_const_locals = std::mem::take(&mut self.pending_eval_outer_const_locals);
-        let eval_outer_local_cells = std::mem::take(&mut self.pending_eval_outer_local_cells);
-        let eval_outer_captured_bindings =
-            std::mem::take(&mut self.pending_eval_outer_captured_bindings);
-        let eval_with_env_stack = std::mem::take(&mut self.pending_eval_with_env_stack);
-        let eval_with_active_with_count =
-            std::mem::replace(&mut self.pending_eval_with_active_with_count, 0);
+        self.clear_pending_parse_goal();
+        let is_direct_eval = self.replace_pending_eval_is_direct(false);
+        let publish_global_lexicals = self.replace_pending_publish_global_lexicals(false);
+        let script_mode = self.take_pending_script_mode();
+        let script_global_env_alias = self.take_pending_script_global_env_alias();
+        let force_strict = self.take_pending_eval_force_strict();
+        let script_var_deletable = self.take_pending_eval_var_deletable();
+        let direct_eval_handoff = self.take_pending_direct_eval_module_compile_handoff();
         let ast = match parse_goal {
             Some(true) => rusty_js_parser::parse_module_goal(source),
             Some(false) => rusty_js_parser::parse_script(source),
             None => rusty_js_parser::parse_module(source),
         }
         .map_err(|e| {
+            if e.message == rusty_js_parser::PARSE_DEADLINE_EXCEEDED {
+                return RuntimeError::Interrupted;
+            }
 
             RuntimeError::SyntaxError(format_public_parse_error(source, &e, url, "", source.len()))
         })?;
@@ -4532,7 +5792,9 @@ impl Runtime {
                 .map_err(|e| {
                     RuntimeError::CompileError(format!(
                         "parse: {} @byte{} @url={}",
-                        e.message, e.span.start, url
+                        e.message,
+                        e.span.start(),
+                        url
                     ))
                 })?;
         }
@@ -4546,22 +5808,26 @@ impl Runtime {
             None
         };
 
-        let eval_outer_local_names: Vec<String> = eval_outer_locals_vals
+        let eval_outer_local_names: Vec<String> = direct_eval_handoff
+            .outer_locals
             .iter()
             .map(|(n, _)| n.clone())
             .collect();
-        let eval_outer_const_local_names: Vec<String> =
-            eval_outer_const_locals.into_iter().collect();
+        let eval_outer_const_local_names: Vec<String> = direct_eval_handoff
+            .outer_const_locals
+            .iter()
+            .cloned()
+            .collect();
         let bytecode = if script_mode {
             rusty_js_bytecode::compile_script_goal_with_url_and_super_context_force_strict(
                 source,
                 url,
-                direct_eval_super_context,
+                direct_eval_handoff.super_context.clone(),
                 force_strict,
                 &eval_outer_local_names,
                 script_var_deletable,
                 script_global_env_alias,
-                eval_with_env_stack.len() as u32,
+                direct_eval_handoff.with_env_stack.len() as u32,
             )
         } else {
 
@@ -4580,7 +5846,13 @@ impl Runtime {
             }
         }
 
-        .map_err(|e| RuntimeError::SyntaxError(format!("compile: {}", e.message)))?;
+        .map_err(|e| {
+            if e.message.contains(rusty_js_parser::PARSE_DEADLINE_EXCEEDED) {
+                RuntimeError::Interrupted
+            } else {
+                RuntimeError::SyntaxError(format!("compile: {}", e.message))
+            }
+        })?;
         if let Some(t) = t1 {
             phase_profile::add(&phase_profile::COMPILE_NS, t.elapsed().as_nanos() as u64);
         }
@@ -4592,13 +5864,11 @@ impl Runtime {
         if bytecode_rc.eval_var_env_is_global && publish_global_lexicals {
             let tdz = Value::Symbol(std::rc::Rc::clone(&self.tdz_sentinel));
             for desc in bytecode_rc.locals.iter() {
-                if desc.top_level_lexical && !desc.name.starts_with("<scoped@") {
+                if crate::intrinsics::script_global_lexical_descriptor_is_publishable(desc) {
                     let name = crate::interp::Runtime::direct_eval_binding_name(&desc.name);
-                    self.global_lexical_bindings
-                        .entry(name.clone())
-                        .or_insert_with(|| tdz.clone());
+                    self.ensure_global_lexical_binding(name.clone(), tdz.clone());
                     if matches!(desc.kind, rusty_js_ast::VariableKind::Const) {
-                        self.global_immutable_lexical_bindings.insert(name);
+                        self.mark_global_lexical_immutable(name);
                     }
                 }
             }
@@ -4641,7 +5911,7 @@ impl Runtime {
                             .filter(|kind| !matches!(kind, rusty_js_ast::VariableKind::Var))
                             .map(|_| Value::Symbol(std::rc::Rc::clone(&self.tdz_sentinel)))
                             .unwrap_or(Value::Undefined);
-                        let cell = std::rc::Rc::new(std::cell::RefCell::new(initial));
+                        let cell = std::rc::Rc::new(crate::value::CapturedCell::new(initial));
                         cells_by_local.insert(*local, cell.clone());
                         cell
                     };
@@ -4653,22 +5923,59 @@ impl Runtime {
 
         let mut frame = Frame::new_module(&bytecode_rc);
 
-        frame.this_value = self
-            .pending_eval_this
-            .clone()
-            .unwrap_or_else(|| self.current_this.clone());
-        frame.this_cell = self.pending_eval_this_cell.clone();
-        frame.derived_initial_this = self.pending_eval_derived_initial_this.clone();
-        frame.new_target = self.pending_eval_new_target.clone();
-        frame.private_home = self.pending_eval_private_home;
-        frame.captured_with_env_count = eval_with_env_stack
+        let mut prelinked_cells_by_local =
+            std::collections::HashMap::<u16, crate::value::UpvalueCell>::new();
+        for eb in &bytecode_rc.exports {
+            let ExportBinding::Local { exported, local } = eb else {
+                continue;
+            };
+            if prelinked_cells_by_local.contains_key(local) {
+                continue;
+            }
+            let Some(cell) = record.borrow().export_cells.get(exported).cloned() else {
+                continue;
+            };
+            let slot = *local as usize;
+            while frame.locals.len() <= slot {
+                frame.locals.push(Value::Undefined);
+            }
+            while frame.local_cells.len() <= slot {
+                frame.local_cells.push(None);
+            }
+            let initial = frame.locals[slot].clone();
+            if !matches!(initial, Value::Undefined) {
+                *cell.borrow_mut() = initial;
+            }
+            frame.locals[slot] = cell.borrow().clone();
+            frame.local_cells[slot] = Some(cell.clone());
+            prelinked_cells_by_local.insert(*local, cell);
+        }
+
+        frame.this_value = self.current_this.clone();
+        self.apply_pending_eval_receiver_target_home_to_frame(
+            &mut frame,
+            PendingEvalFrameReceiverMode::ModuleEval,
+        );
+        frame.captured_with_env_count = direct_eval_handoff
+            .with_env_stack
             .len()
-            .saturating_sub(eval_with_active_with_count);
-        frame.with_env_stack = eval_with_env_stack;
+            .saturating_sub(direct_eval_handoff.with_active_with_count);
+        frame.with_env_stack = direct_eval_handoff.with_env_stack;
 
         frame.source_url = url;
 
         let meta_obj = self.alloc_object_with_explicit_null_proto(Object::new_ordinary());
+        if let Some(global) = self
+            .realms
+            .get(self.current_realm)
+            .and_then(|realm| realm.global)
+            .or(self.global_object)
+        {
+            self.obj_mut(global)
+                .private_members_mut()
+                .fields
+                .insert("__cruft_last_import_meta".into(), Value::Object(meta_obj));
+        }
         self.object_set(
             meta_obj,
             "url".to_string(),
@@ -4729,6 +6036,7 @@ impl Runtime {
                     name: "resolve".to_string(),
                     length: 1,
                     native: import_meta_resolve_fn,
+                    call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
                     is_constructor: false,
                     creation_realm: 0,
                     roots: Vec::new(),
@@ -4773,6 +6081,13 @@ impl Runtime {
             }
             if let InternalKind::Closure(c) = &mut self.obj_mut(closure_id).internal_kind {
                 c.upvalues = upvalues;
+            }
+            let captured_cells = match &self.obj(closure_id).internal_kind {
+                InternalKind::Closure(c) => c.upvalues.clone(),
+                _ => Vec::new(),
+            };
+            for cell in &captured_cells {
+                self.register_upvalue_cell_owner(closure_id, cell);
             }
             let value = Value::Object(closure_id);
             frame.write_local(init.slot as usize, value.clone());
@@ -4903,7 +6218,8 @@ impl Runtime {
             }
             if resolved.starts_with("node:")
                 || resolved.starts_with("cruft:")
-                || resolved.starts_with("bun:") || resolved.starts_with("deno:")
+                || resolved.starts_with("bun:")
+                || resolved.starts_with("deno:")
             {
                 let _parent_frame_roots = self.push_frame_temporary_roots(&frame);
                 let ns = self.resolve_builtin_namespace(&resolved)?;
@@ -5178,7 +6494,8 @@ impl Runtime {
             let resolved = self.resolve_module_full(url, req, ModuleKind::ESM)?;
             if resolved.starts_with("node:")
                 || resolved.starts_with("cruft:")
-                || resolved.starts_with("bun:") || resolved.starts_with("deno:")
+                || resolved.starts_with("bun:")
+                || resolved.starts_with("deno:")
             {
                 continue;
             }
@@ -5226,7 +6543,8 @@ impl Runtime {
 
                 let is_builtin = resolved.starts_with("node:")
                     || resolved.starts_with("cruft:")
-                    || resolved.starts_with("bun:") || resolved.starts_with("deno:");
+                    || resolved.starts_with("bun:")
+                    || resolved.starts_with("deno:");
                 if is_builtin {
                     self.resolve_builtin_namespace(&resolved)?;
                 } else {
@@ -5262,7 +6580,8 @@ impl Runtime {
             }
             let is_builtin = resolved.starts_with("node:")
                 || resolved.starts_with("cruft:")
-                || resolved.starts_with("bun:") || resolved.starts_with("deno:");
+                || resolved.starts_with("bun:")
+                || resolved.starts_with("deno:");
             let ns = if is_builtin {
                 self.resolve_builtin_namespace(&resolved)?
             } else {
@@ -5535,7 +6854,8 @@ impl Runtime {
                     while frame.local_cells.len() <= slot {
                         frame.local_cells.push(None);
                     }
-                    let frame_initial = frame.locals.get(slot).cloned().unwrap_or(Value::Undefined);
+
+                    let frame_initial = frame.read_local(slot);
                     if !matches!(frame_initial, Value::Undefined) {
                         *cell.borrow_mut() = frame_initial;
                     }
@@ -5569,7 +6889,7 @@ impl Runtime {
                 if let Some(src_ns) = reexport_namespaces.get(source_specifier) {
                     export_cells.insert(
                         exported.clone(),
-                        std::rc::Rc::new(std::cell::RefCell::new(Value::Object(*src_ns))),
+                        std::rc::Rc::new(crate::value::CapturedCell::new(Value::Object(*src_ns))),
                     );
                 }
             }
@@ -5589,7 +6909,7 @@ impl Runtime {
                             if !matches!(v, Value::Undefined) {
                                 export_cells.insert(
                                     exported.clone(),
-                                    std::rc::Rc::new(std::cell::RefCell::new(v)),
+                                    std::rc::Rc::new(crate::value::CapturedCell::new(v)),
                                 );
                                 continue;
                             }
@@ -5609,7 +6929,7 @@ impl Runtime {
                                 let v = self.object_get(*src_ns, imported);
                                 export_cells.insert(
                                     exported.clone(),
-                                    std::rc::Rc::new(std::cell::RefCell::new(v)),
+                                    std::rc::Rc::new(crate::value::CapturedCell::new(v)),
                                 );
                             }
                         }
@@ -5645,8 +6965,10 @@ impl Runtime {
                                     export_cells.insert(key, cell);
                                 } else if source_evaluated {
                                     let v = self.object_get(*src_ns, &key);
-                                    export_cells
-                                        .insert(key, std::rc::Rc::new(std::cell::RefCell::new(v)));
+                                    export_cells.insert(
+                                        key,
+                                        std::rc::Rc::new(crate::value::CapturedCell::new(v)),
+                                    );
                                 }
                             }
                         }
@@ -5764,7 +7086,8 @@ impl Runtime {
             let s = *slot as usize;
 
             let logical_name = Runtime::direct_eval_binding_name(name);
-            if let Some((_, cell)) = eval_outer_local_cells
+            if let Some((_, cell)) = direct_eval_handoff
+                .outer_local_cells
                 .iter()
                 .find(|(n, _)| Runtime::direct_eval_binding_name(n) == logical_name)
             {
@@ -5788,7 +7111,8 @@ impl Runtime {
                         cell: cell.clone(),
                     }
                 } else {
-                    eval_outer_captured_bindings
+                    direct_eval_handoff
+                        .outer_captured_bindings
                         .iter()
                         .find(|(n, _)| Runtime::direct_eval_binding_name(n) == logical_name)
                         .map(|(_, binding)| binding.clone())
@@ -5800,7 +7124,8 @@ impl Runtime {
                 {
                     frame.eval_var_shadow_cells.insert(name, cell);
                 }
-            } else if let Some((_, value)) = eval_outer_locals_vals
+            } else if let Some((_, value)) = direct_eval_handoff
+                .outer_locals
                 .iter()
                 .find(|(n, _)| Runtime::direct_eval_binding_name(n) == logical_name)
             {
@@ -5830,6 +7155,14 @@ impl Runtime {
                 .map(|(slot, d)| (slot, d.name.clone()))
                 .collect();
             for (slot, name) in seeds {
+
+                if frame
+                    .local_cells
+                    .get(slot)
+                    .is_some_and(|cell| cell.is_some())
+                {
+                    continue;
+                }
                 if let Some(gt) = self.global_object {
                     if self.obj(gt).has_own_str(&name) {
                         let v = self.object_get(gt, &name);
@@ -5918,9 +7251,9 @@ impl Runtime {
                     let name = crate::interp::Runtime::direct_eval_binding_name(&desc.name);
                     let value = locals.get(slot).cloned().unwrap_or(Value::Undefined);
                     if matches!(desc.kind, rusty_js_ast::VariableKind::Const) {
-                        self.global_immutable_lexical_bindings.insert(name.clone());
+                        self.mark_global_lexical_immutable(name.clone());
                     }
-                    self.global_lexical_bindings.insert(name, value);
+                    self.set_global_lexical_binding(name, value);
                 }
             }
         }
@@ -6047,7 +7380,7 @@ impl Runtime {
             let mut steps = 0;
             while steps < 32 {
                 let candidate = p.join("package.json");
-                if candidate.is_file() {
+                if candidate.vfs_is_file() {
                     if let Ok(pkg) = self.read_package_json(&candidate) {
 
                         let norm = |s: &Option<String>| {
@@ -6227,7 +7560,7 @@ impl Runtime {
                 }
                 self.cjs_preparse_parentless.insert(resolved.clone());
                 if let Some(path) = resolved.strip_prefix("file://") {
-                    if let Ok(child_src) = std::fs::read_to_string(path) {
+                    if let Ok(child_src) = crate::vfs_view::read_to_string(path) {
                         queue.push((resolved, child_src));
                     }
                 }
@@ -6241,6 +7574,9 @@ impl Runtime {
         url: &str,
     ) -> Result<ObjectRef, RuntimeError> {
         cjs_load_trace(format_args!("evaluate-enter url={url}"));
+        if let Some(err) = invalid_package_scope_error(url) {
+            return Err(err);
+        }
         let cjs_prof = phase_profile::enabled();
         let cjs_wrapper_phase_profile = cjs_wrapper_phase_profile_matches(url);
         let mut cjs_wrapper_setup_ns = 0u64;
@@ -6278,10 +7614,13 @@ impl Runtime {
             bytecode: Vec::new(),
             constants: Default::default(),
             locals: Vec::new(),
+            binding_origins: Vec::new(),
             catch_param_names: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             source_text: None,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -6290,6 +7629,7 @@ impl Runtime {
             eval_var_env_is_global: false,
             global_env_alias: false,
             script_var_deletable: false,
+            eval_expression_completion_return: false,
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             strict: false,
@@ -6334,9 +7674,32 @@ impl Runtime {
             }
         }
 
+        let strict_prefix = if source_has_exact_use_strict_directive(source_no_shebang) {
+            "'use strict'; "
+        } else {
+            ""
+        };
+        let (wrapper_head, wrapper_tail) =
+            match self.engine_helpers.get("__cruft_module_wrapper").cloned() {
+                Some(Value::Object(wrapper)) => {
+                    match (self.object_get(wrapper, "0"), self.object_get(wrapper, "1")) {
+                        (Value::String(head), Value::String(tail)) => {
+                            (head.to_string(), tail.to_string())
+                        }
+                        _ => (
+                            "(function (exports, require, module, __filename, __dirname) { "
+                                .to_string(),
+                            "\n});".to_string(),
+                        ),
+                    }
+                }
+                _ => (
+                    "(function (exports, require, module, __filename, __dirname) { ".to_string(),
+                    "\n});".to_string(),
+                ),
+            };
         let wrapped = format!(
-            "export default (function (exports, module, require, __filename, __dirname) {{\n{}\n}});\n",
-            source_no_shebang
+            "export default {wrapper_head}\n{strict_prefix}const __cruft_raw_require = require; const __cruft_tracking_require = function(spec, options) {{ const value = __cruft_raw_require(spec, options); try {{ const child = __cruft_raw_require.cache[__cruft_raw_require.resolve(spec)]; if (child && module.children.indexOf(child) === -1) {{ module.children.push(child); child.parent = module; }} }} catch (_) {{}} return value; }}; __cruft_tracking_require.resolve = __cruft_raw_require.resolve; __cruft_tracking_require.cache = __cruft_raw_require.cache; __cruft_tracking_require.extensions = __cruft_raw_require.extensions; Object.defineProperty(__cruft_tracking_require, \"main\", {{ value: __cruft_raw_require.main, writable: true, configurable: true }}); require = __cruft_tracking_require;\n{source_no_shebang}\n{wrapper_tail}\n"
         );
         if let Some(t) = t_cjs_setup {
             let ns = t.elapsed().as_nanos() as u64;
@@ -6356,12 +7719,24 @@ impl Runtime {
         let ast = rusty_js_parser::parse_module(&wrapped).map_err(|e| {
 
             let body_end = wrapped.len().saturating_sub(4);
-            RuntimeError::CompileError(format_public_parse_error(
-                &wrapped,
-                &e,
-                url,
-                " (cjs wrapper)",
-                body_end,
+            let diagnostic =
+                format_public_parse_error(&wrapped, &e, url, " (cjs wrapper)", body_end);
+            let offset = e.span.start().min(wrapped.len());
+            let line_start = wrapped[..offset].rfind('\n').map_or(0, |at| at + 1);
+            let line_end = wrapped[offset..]
+                .find('\n')
+                .map_or(wrapped.len(), |at| offset + at);
+            let line_no = wrapped[..offset]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count()
+                + 1;
+            let column = wrapped[line_start..offset].chars().count();
+            let source_line = &wrapped[line_start..line_end];
+
+            RuntimeError::CompileError(format!(
+                "{diagnostic} @excerpt={url}:{line_no}\n{source_line}\n{}^",
+                " ".repeat(column)
             ))
         })?;
         if let Some(t) = t0 {
@@ -6438,8 +7813,22 @@ impl Runtime {
         } else {
             None
         };
+
+        let body_at = wrapped
+            .len()
+            .saturating_sub(source_no_shebang.len() + wrapper_tail.len() + 2);
+
+        let generated_prefix_lines = wrapped[..body_at]
+            .matches('\n')
+            .count()
+            .saturating_sub(wrapper_head.matches('\n').count())
+            .saturating_sub(usize::from(source.starts_with("#!")));
+        let diagnostic_url = format!("{url}#cruft-cjs-prefix={generated_prefix_lines}");
         let bytecode = rusty_js_bytecode::compile_parsed_module_with_url_force_strict(
-            &wrapped, url, &_ast_rc, false,
+            &wrapped,
+            &diagnostic_url,
+            &_ast_rc,
+            false,
         )
         .map_err(|e| RuntimeError::CompileError(format!("compile (cjs wrapper): {}", e.message)))?;
         if let Some(t) = t1 {
@@ -6637,6 +8026,7 @@ impl Runtime {
                     name: "require".to_string(),
                     length: 1,
                     native: require_fn,
+                    call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
                     is_constructor: true,
                     creation_realm: 0,
                     roots: Vec::new(),
@@ -6700,6 +8090,7 @@ impl Runtime {
                     name: "resolve".to_string(),
                     length: 1,
                     native: require_resolve_fn,
+                    call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
                     is_constructor: true,
                     creation_realm: 0,
                     roots: Vec::new(),
@@ -6729,6 +8120,7 @@ impl Runtime {
                     name: "paths".to_string(),
                     length: 1,
                     native: require_paths_fn,
+                    call_effect: crate::value::NativeCallEffectDescriptor::Opaque,
                     is_constructor: true,
                     creation_realm: 0,
                     roots: Vec::new(),
@@ -6749,17 +8141,16 @@ impl Runtime {
             Value::Object(require_resolve_id),
         );
 
-        let require_cache = match self.global_get("__cruft_cjs_require_cache") {
-            Value::Object(id) => id,
-            _ => {
+        let require_cache = self.cjs_require_cache()?;
+        self.object_set(require_id, "cache".into(), require_cache);
+        let require_extensions = match self.cjs_require_extensions {
+            Some(id) => id,
+            None => {
                 let id = self.alloc_object(Object::new_ordinary());
-                self.define_global_property("__cruft_cjs_require_cache", Value::Object(id));
+                self.cjs_require_extensions = Some(id);
                 id
             }
         };
-        self.object_set(require_id, "cache".into(), Value::Object(require_cache));
-
-        let require_extensions = self.alloc_object(Object::new_ordinary());
         self.object_set(
             require_id,
             "extensions".into(),
@@ -6769,12 +8160,64 @@ impl Runtime {
 
         let module_id = self.alloc_object(Object::new_ordinary());
         self.object_set(module_id, "exports".to_string(), initial_exports.clone());
+        let children_id = self.alloc_object(Object::new_array());
+        self.object_set(children_id, "length".into(), Value::Number(0.0));
+        self.object_set(module_id, "children".into(), Value::Object(children_id));
+        let parent_id = self.cjs_require_stack.last().and_then(|parent_url| {
+            self.cjs_live_module_exports
+                .iter()
+                .find_map(|(id, live_url)| (live_url == parent_url).then_some(*id))
+        });
+        self.object_set(
+            module_id,
+            "parent".into(),
+            parent_id.map(Value::Object).unwrap_or(Value::Null),
+        );
         self.cjs_live_module_exports
             .insert(module_id, url.to_string());
 
         self.cjs_original_exports
             .insert(url.to_string(), initial_exports_obj);
         let module_v = Value::Object(module_id);
+
+        if let Value::Object(cache_id) = self.cjs_require_cache()? {
+            let filename = url
+                .strip_prefix("file://")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| url.to_string());
+            self.object_set(
+                module_id,
+                "id".into(),
+                Value::String(Rc::new(crate::value::JsString::from(filename.clone()))),
+            );
+            self.object_set(
+                module_id,
+                "filename".into(),
+                Value::String(Rc::new(crate::value::JsString::from(filename.clone()))),
+            );
+            self.object_set(module_id, "loaded".into(), Value::Boolean(false));
+            set_cjs_module_paths(self, module_id, &filename);
+            self.object_set(cache_id, filename, Value::Object(module_id));
+        }
+
+        if let Some(parent_id) = parent_id {
+            if let Value::Object(parent_children) = self.object_get(parent_id, "children") {
+                let length = match self.object_get(parent_children, "length") {
+                    Value::Number(n) if n >= 0.0 => n as usize,
+                    _ => 0,
+                };
+                self.object_set(
+                    parent_children,
+                    length.to_string(),
+                    Value::Object(module_id),
+                );
+                self.object_set(
+                    parent_children,
+                    "length".into(),
+                    Value::Number((length + 1) as f64),
+                );
+            }
+        }
         if let Some(t) = t_cjs_fn_setup {
             let ns = t.elapsed().as_nanos() as u64;
             cjs_wrapper_setup_ns = cjs_wrapper_setup_ns.saturating_add(ns);
@@ -6794,8 +8237,8 @@ impl Runtime {
                 Value::Undefined,
                 vec![
                     initial_exports.clone(),
-                    module_v.clone(),
                     require_v,
+                    module_v.clone(),
                     filename_v,
                     dirname_v,
                 ],
@@ -6816,7 +8259,16 @@ impl Runtime {
         }
         self.current_module_url.pop();
         self.cjs_live_module_exports.remove(&module_id);
-        let _ = call_result?;
+        if let Err(error) = call_result {
+
+            self.module_remove(url);
+            self.cjs_original_exports.remove(url);
+            if let Value::Object(cache_id) = self.cjs_require_cache()? {
+                let filename = url.strip_prefix("file://").unwrap_or(url);
+                self.obj_mut(cache_id).remove_str(filename);
+            }
+            return Err(error);
+        }
         let t_cjs_post_body = cjs_prof.then(std::time::Instant::now);
 
         let final_exports = match self.find_getter(module_id, "exports") {
@@ -6824,7 +8276,7 @@ impl Runtime {
             None => self.object_get(module_id, "exports"),
         };
 
-        if let Value::Object(cache_id) = self.global_get("__cruft_cjs_require_cache") {
+        if let Value::Object(cache_id) = self.cjs_require_cache()? {
             let filename = url
                 .strip_prefix("file://")
                 .map(|s| s.to_string())
@@ -6991,7 +8443,8 @@ impl Runtime {
     ) -> Result<ObjectRef, RuntimeError> {
         let value = crate::intrinsics::json_parse(self, source).map_err(|e| {
 
-            RuntimeError::SyntaxError(format!("parse (json module): {:?} @url={}", e, url))
+            let path = url.strip_prefix("file://").unwrap_or(url);
+            RuntimeError::SyntaxError(format!("{}: {:?}", path, e))
         })?;
         let ns = self.alloc_object(Object::new_module_namespace());
         self.object_set(ns, "default".to_string(), value.clone());
@@ -7014,10 +8467,13 @@ impl Runtime {
             bytecode: Vec::new(),
             constants: Default::default(),
             locals: Vec::new(),
+            binding_origins: Vec::new(),
             catch_param_names: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             source_text: None,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -7026,6 +8482,7 @@ impl Runtime {
             eval_var_env_is_global: false,
             global_env_alias: false,
             script_var_deletable: false,
+            eval_expression_completion_return: false,
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             strict: false,
@@ -7079,10 +8536,13 @@ impl Runtime {
             bytecode: Vec::new(),
             constants: Default::default(),
             locals: Vec::new(),
+            binding_origins: Vec::new(),
             catch_param_names: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             source_text: None,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -7091,6 +8551,7 @@ impl Runtime {
             eval_var_env_is_global: false,
             global_env_alias: false,
             script_var_deletable: false,
+            eval_expression_completion_return: false,
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             strict: false,
@@ -7136,7 +8597,7 @@ impl Runtime {
                 url
             )));
         };
-        let bytes = std::fs::read(path).map_err(|e| {
+        let bytes = crate::vfs_view::read(path).map_err(|e| {
             RuntimeError::TypeError(format!("bytes module load: cannot read '{}': {}", path, e))
         })?;
         self.evaluate_bytes_module(bytes, &cache_url)
@@ -7150,8 +8611,9 @@ impl Runtime {
 
         let ta = self.alloc_uint8_array_from_bytes(&bytes);
         if let Some(buf) = self.typed_array_views.get(&ta).map(|v| v.buffer) {
-            self.obj_mut(buf)
-                .set_own_internal("__cruft_immutable_arraybuffer".into(), Value::Boolean(true));
+            if let Some(record) = self.array_buffers.get_mut(&buf) {
+                record.immutable = true;
+            }
         }
         let value = Value::Object(ta);
         let ns = self.alloc_object(Object::new_module_namespace());
@@ -7168,10 +8630,13 @@ impl Runtime {
             bytecode: Vec::new(),
             constants: Default::default(),
             locals: Vec::new(),
+            binding_origins: Vec::new(),
             catch_param_names: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             source_text: None,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -7180,6 +8645,7 @@ impl Runtime {
             eval_var_env_is_global: false,
             global_env_alias: false,
             script_var_deletable: false,
+            eval_expression_completion_return: false,
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             strict: false,
@@ -7467,29 +8933,19 @@ impl Runtime {
     }
 
     pub fn register_import_closure(&mut self, module_url: &str, allowed: Vec<String>) {
-        self.import_closure
-            .get_or_insert_with(std::collections::HashMap::new)
-            .insert(module_url.to_string(), allowed.into_iter().collect());
+        self.module_integrity_closure
+            .register_import_closure(module_url, allowed);
     }
 
     pub fn check_import_closure(&self, parent_url: &str, spec: &str) -> Result<(), RuntimeError> {
-        let Some(map) = &self.import_closure else {
-            return Ok(());
-        };
-        let Some(allowed) = map.get(parent_url) else {
-            return Ok(());
-        };
-        if allowed.contains(spec) {
-            Ok(())
-        } else {
-            Err(RuntimeError::TypeError(format!(
-                "Import outside closure: module {parent_url} may not require '{spec}' \
-                 (not in its declared import graph)"
-            )))
-        }
+        self.module_integrity_closure
+            .check_import_closure(parent_url, spec)
     }
 
     pub fn cjs_require(&mut self, parent_url: &str, spec: &str) -> Result<Value, RuntimeError> {
+        let module_timer_started = (node_debug_enables_module_timer()
+            || node_trace_enables_module_timer())
+        .then(std::time::Instant::now);
         let cjs_require_profile = phase_profile::enabled();
         let t_closure = cjs_require_profile.then(std::time::Instant::now);
         self.check_import_closure(parent_url, spec)?;
@@ -7517,6 +8973,9 @@ impl Runtime {
                 t.elapsed().as_nanos() as u64,
             );
         }
+        if let Some(started) = module_timer_started {
+            emit_cjs_module_timer(spec, started.elapsed());
+        }
         result
     }
 
@@ -7526,11 +8985,19 @@ impl Runtime {
         spec: &str,
         grant: &crate::caps_config::CapsGrant,
     ) -> Result<Value, RuntimeError> {
-        self.check_import_closure(parent_url, spec)?;
         if matches!(
             self.caps.mode,
             crate::caps::CapMode::Sealed | crate::caps::CapMode::SealedDeps
-        ) && parent_url.contains("/node_modules/")
+        ) && (parent_url.contains("/node_modules/")
+            || self
+                .current_module_url
+                .last()
+                .is_some_and(|url| url.contains("/node_modules/"))
+            || self
+                .cjs_require_stack
+                .iter()
+                .rev()
+                .any(|url| url.contains("/node_modules/")))
             && !grant.is_empty()
         {
             return Err(RuntimeError::TypeError(format!(
@@ -7540,10 +9007,18 @@ impl Runtime {
         }
 
         if !grant.is_empty() {
+
+            self.record_require_caps_grant(parent_url, grant);
+            if let Some(active_url) = self.current_module_url.last().cloned() {
+                self.record_require_caps_grant(&active_url, grant);
+            }
             if let Ok(resolved) = self.resolve_module_full(parent_url, spec, ModuleKind::CJS) {
                 self.record_require_caps_grant(&resolved, grant);
+
             }
         }
+
+        self.check_import_closure(parent_url, spec)?;
         self.cjs_require_stack.push(parent_url.to_string());
         let result = self
             .with_direct_eval_global_shadows_suspended(|rt| rt.cjs_require_inner(parent_url, spec));
@@ -7617,6 +9092,60 @@ impl Runtime {
         }
     }
 
+    fn probe_with_extensions(
+        &mut self,
+        candidate: &std::path::Path,
+        original: &str,
+    ) -> Result<String, RuntimeError> {
+        let extensions = match self.cjs_require_extensions {
+            Some(id) => self
+                .ordinary_own_enumerable_string_keys_interruptible(id)?
+                .into_iter()
+                .filter(|key| key.starts_with('.'))
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let normalized = lexically_normalize_path(candidate);
+        probe_with_registered_extensions(&normalized, original, &extensions)
+    }
+
+    fn cjs_custom_extension_handler(
+        &mut self,
+        resolved_path: &str,
+    ) -> Result<Option<Value>, RuntimeError> {
+        let Some(filename) = std::path::Path::new(resolved_path).file_name() else {
+            return Ok(None);
+        };
+        let Some(filename) = filename.to_str() else {
+            return Ok(None);
+        };
+        if filename.starts_with('.') && !filename[1..].contains('.') {
+            return Ok(None);
+        }
+        let dotfile_terminal_extension = filename
+            .starts_with('.')
+            .then(|| &filename[filename.rfind('.').unwrap_or(0)..]);
+        let Some(table) = self.cjs_require_extensions else {
+            return Ok(None);
+        };
+        let standard = [
+            ".js", ".json", ".node", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".fts",
+        ];
+        let extension = self
+            .ordinary_own_enumerable_string_keys_interruptible(table)?
+            .into_iter()
+            .filter(|key| key.starts_with('.') && !standard.contains(&key.as_str()))
+            .filter(|key| {
+                dotfile_terminal_extension
+                    .map(|terminal| key == terminal)
+                    .unwrap_or(true)
+            })
+            .filter(|key| resolved_path.ends_with(key))
+            .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| b.cmp(a)));
+        Ok(extension.map(|extension| self.object_get(table, &extension)))
+    }
+
     fn cjs_require_inner(&mut self, parent_url: &str, spec: &str) -> Result<Value, RuntimeError> {
         let cjs_require_profile = phase_profile::enabled();
         if cjs_require_profile {
@@ -7652,18 +9181,27 @@ impl Runtime {
         }
 
         let t_builtin = cjs_require_profile.then(std::time::Instant::now);
+
+        if !spec.starts_with("node:") {
+            if let Value::Object(cache_id) = self.cjs_require_cache()? {
+                if let Value::Object(cache_entry) = self.object_get(cache_id, spec) {
+                    return Ok(self.object_get(cache_entry, "exports"));
+                }
+            }
+        }
         let builtin_attempts: Vec<String> = if spec.starts_with("node:") {
             vec![spec.to_string()]
         } else if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("file://") {
             Vec::new()
-        } else if spec == "test" || spec.starts_with("test/") {
+        } else if spec == "test" || spec.starts_with("test/") || spec == "vfs" {
+
             vec![spec.to_string()]
         } else {
             vec![spec.to_string(), format!("node:{}", spec)]
         };
         for cand in &builtin_attempts {
 
-            let probe = self.try_resolve_builtin(cand);
+            let probe = self.try_resolve_builtin(cand, false);
             if let Ok(Some(ns)) = probe {
                 if let Some(t) = t_builtin {
                     phase_builtin_ns = t.elapsed().as_nanos() as u64;
@@ -7696,13 +9234,37 @@ impl Runtime {
             Ok(resolved) => resolved,
             Err(e) => return Err(self.node_style_cjs_require_error(e)),
         };
+
+        if std::env::var_os("CRUFT_NODE_NO_EXPERIMENTAL_REQUIRE_MODULE").is_some()
+            && resolved
+                .strip_prefix("file://")
+                .unwrap_or(&resolved)
+                .ends_with(".mjs")
+        {
+            let target = resolved.strip_prefix("file://").unwrap_or(&resolved);
+            let parent = parent_url.strip_prefix("file://").unwrap_or(parent_url);
+            let message = format!(
+                "require() of ES Module {target} from {parent} not supported.\nInstead change the require of {target} to a dynamic import() which is available in all CommonJS modules."
+            );
+            return match crate::intrinsics::make_error_instance(self, "Error", &message) {
+                Some(id) => {
+                    self.object_set(
+                        id,
+                        "code".into(),
+                        Value::String(Rc::new(crate::value::JsString::from("ERR_REQUIRE_ESM"))),
+                    );
+                    Err(RuntimeError::Thrown(Value::Object(id)))
+                }
+                None => Err(RuntimeError::TypeError(message)),
+            };
+        }
         if let Some(t) = t_resolve {
             phase_resolve_ns = t.elapsed().as_nanos() as u64;
             phase_profile::add(&phase_profile::CJS_REQUIRE_RESOLVE_NS, phase_resolve_ns);
         }
 
         if resolved.starts_with("node:") {
-            if let Ok(Some(ns)) = self.try_resolve_builtin(&resolved) {
+            if let Ok(Some(ns)) = self.try_resolve_builtin(&resolved, false) {
                 if let Some(t) = cjs_require_phase_started {
                     if cjs_require_phase_profile_matches(parent_url, spec, &resolved) {
                         phase_profile::record_cjs_require_phase_profile(
@@ -7722,6 +9284,16 @@ impl Runtime {
         }
 
         let t_cache = cjs_require_profile.then(std::time::Instant::now);
+
+        if let Value::Object(cache_id) = self.cjs_require_cache()? {
+            let filename = resolved.strip_prefix("file://").unwrap_or(&resolved);
+            if let Value::Object(cache_entry) = self.object_get(cache_id, filename) {
+                return Ok(self.object_get(cache_entry, "exports"));
+            }
+            if matches!(self.object_get(cache_id, filename), Value::Undefined) {
+                self.module_remove(&resolved);
+            }
+        }
         if let Some(rec) = self.module_get(&resolved) {
             let r = rec.borrow();
             if let Some(raw) = r.cjs_exports.clone() {
@@ -7803,7 +9375,7 @@ impl Runtime {
         let resolved_path = resolved.strip_prefix("file://").unwrap_or(&resolved);
         if resolved_path.ends_with(".node") {
 
-            if let Some(v) = self.napi_module_cache.get(&resolved).cloned() {
+            if let Some(v) = self.napi_state.cached_module(&resolved) {
                 if let Some(t) = cjs_require_phase_started {
                     if cjs_require_phase_profile_matches(parent_url, spec, &resolved) {
                         phase_profile::record_cjs_require_phase_profile(
@@ -7825,8 +9397,8 @@ impl Runtime {
                 .require_native_addon_load(resolved_path, &caller)
                 .map_err(|e| RuntimeError::TypeError(e.to_string()))?;
             let exports = crate::napi::load_napi_module(self, resolved_path)?;
-            self.napi_module_cache
-                .insert(resolved.clone(), exports.clone());
+            self.napi_state
+                .cache_module(resolved.clone(), exports.clone());
             if let Some(t) = cjs_require_phase_started {
                 if cjs_require_phase_profile_matches(parent_url, spec, &resolved) {
                     phase_profile::record_cjs_require_phase_profile(
@@ -7843,6 +9415,52 @@ impl Runtime {
             }
             return Ok(exports);
         }
+        if let Some(handler) = self.cjs_custom_extension_handler(resolved_path)? {
+            if !self.is_callable(&handler) {
+                return Err(RuntimeError::TypeError(format!(
+                    "require.extensions handler for '{}' is not callable",
+                    resolved_path
+                )));
+            }
+            let module_id = self.alloc_object(Object::new_ordinary());
+            let exports_id = self.alloc_object(Object::new_ordinary());
+            self.object_set(module_id, "exports".into(), Value::Object(exports_id));
+            self.object_set(
+                module_id,
+                "filename".into(),
+                Value::String(Rc::new(crate::value::JsString::from(
+                    resolved_path.to_string(),
+                ))),
+            );
+            self.object_set(
+                module_id,
+                "id".into(),
+                Value::String(Rc::new(crate::value::JsString::from(
+                    resolved_path.to_string(),
+                ))),
+            );
+            self.object_set(module_id, "loaded".into(), Value::Boolean(false));
+            set_cjs_module_paths(self, module_id, resolved_path);
+            if let Value::Object(cache_id) = self.cjs_require_cache()? {
+                self.object_set(
+                    cache_id,
+                    resolved_path.to_string(),
+                    Value::Object(module_id),
+                );
+            }
+            self.call_function(
+                handler,
+                Value::Undefined,
+                vec![
+                    Value::Object(module_id),
+                    Value::String(Rc::new(crate::value::JsString::from(
+                        resolved_path.to_string(),
+                    ))),
+                ],
+            )?;
+            self.object_set(module_id, "loaded".into(), Value::Boolean(true));
+            return Ok(self.object_get(module_id, "exports"));
+        }
 
         cjs_load_trace(format_args!(
             "require-load parent={parent_url} spec={spec} resolved={resolved}"
@@ -7851,7 +9469,10 @@ impl Runtime {
             phase_profile::cjs_require_load_enter();
         }
         let t_load = cjs_require_profile.then(std::time::Instant::now);
+
+        self.cjs_require_stack.push(resolved.clone());
         let load_result = self.load_module(&resolved);
+        self.cjs_require_stack.pop();
         if let Some(t) = t_load {
             let total_ns = t.elapsed().as_nanos() as u64;
             let exclusive_ns = phase_profile::cjs_require_load_exit(total_ns);
@@ -7934,6 +9555,30 @@ impl Runtime {
     }
 
     pub fn node_style_cjs_require_error(&mut self, error: RuntimeError) -> RuntimeError {
+
+        if let RuntimeError::SyntaxError(message) | RuntimeError::CompileError(message) = error {
+            let (message, parse_excerpt) = match message.split_once(" @excerpt=") {
+                Some((message, excerpt)) => (message, Some(excerpt)),
+                None => (message.as_str(), None),
+            };
+            return match crate::intrinsics::make_error_instance(self, "SyntaxError", message) {
+                Some(id) => {
+                    if let Some(excerpt) = parse_excerpt {
+                        if let Value::String(stack) = self.object_get(id, "__error_stack__") {
+                            self.obj_mut(id).set_own_internal(
+                                "__error_stack__".into(),
+                                Value::String(Rc::new(crate::value::JsString::from(format!(
+                                    "{excerpt}\n{}",
+                                    stack.as_str()
+                                )))),
+                            );
+                        }
+                    }
+                    RuntimeError::Thrown(Value::Object(id))
+                }
+                None => RuntimeError::SyntaxError(message.to_string()),
+            };
+        }
         let RuntimeError::TypeError(message) = error else {
             return error;
         };
@@ -7979,22 +9624,6 @@ impl Runtime {
                     lexically_normalize_path(std::path::Path::new(raw_spec))
                         .display()
                         .to_string()
-                } else if raw_spec.starts_with("./") || raw_spec.starts_with("../") {
-                    let parent_path = self
-                        .cjs_require_stack
-                        .last()
-                        .map(|u| u.strip_prefix("file://").unwrap_or(u).to_string())
-                        .unwrap_or_default();
-                    if parent_path.is_empty() {
-                        raw_spec.to_string()
-                    } else {
-                        let parent_dir = std::path::Path::new(&parent_path)
-                            .parent()
-                            .unwrap_or_else(|| std::path::Path::new("/"));
-                        lexically_normalize_path(&parent_dir.join(raw_spec))
-                            .display()
-                            .to_string()
-                    }
                 } else {
                     raw_spec.to_string()
                 };
@@ -8023,7 +9652,11 @@ impl Runtime {
         };
         let stack = stack
             .into_iter()
-            .map(|url| url.strip_prefix("file://").unwrap_or(&url).to_string())
+            .map(|url| {
+
+                let url = url.split("#cruft-cjs-prefix=").next().unwrap_or(&url);
+                url.strip_prefix("file://").unwrap_or(url).to_string()
+            })
             .collect::<Vec<_>>();
         let msg = if stack.is_empty() {
             format!("Cannot find module '{}'", spec)
@@ -8054,11 +9687,20 @@ impl Runtime {
         }
     }
 
-    fn try_resolve_builtin(&mut self, spec: &str) -> Result<Option<ObjectRef>, RuntimeError> {
+    fn try_resolve_builtin(
+        &mut self,
+        spec: &str,
+        as_namespace: bool,
+    ) -> Result<Option<ObjectRef>, RuntimeError> {
 
         if let Some(rec) = self.module_get(spec) {
-            if let Some(ns) = rec.borrow().namespace {
-                return Ok(Some(ns));
+            let rec = rec.borrow();
+            if as_namespace {
+                if let Some(ns) = rec.namespace {
+                    return Ok(Some(ns));
+                }
+            } else if let Some(Value::Object(exports)) = rec.cjs_exports.clone() {
+                return Ok(Some(exports));
             }
         }
         let hook = self.host_hooks.resolve_builtin.take();
@@ -8067,16 +9709,25 @@ impl Runtime {
             None => Ok(None),
         };
         self.host_hooks.resolve_builtin = hook;
-        let ns = match result? {
+        let exports = match result? {
             Some(o) => o,
             None => return Ok(None),
         };
-
-        if matches!(self.object_get(ns, "default"), Value::Undefined) {
-            self.object_set(ns, "default".into(), Value::Object(ns));
+        if !as_namespace {
+            return Ok(Some(exports));
         }
+
+        let ns = self.alloc_object(Object::new_ordinary());
+        for name in self.ordinary_own_enumerable_string_keys_interruptible(exports)? {
+            let value = self.object_get(exports, &name);
+            if let Value::Object(function) = value.clone() {
+                self.register_host_native_esm_snapshot(function, ns, exports, name.clone());
+            }
+            self.object_set(ns, name, value);
+        }
+        self.object_set(ns, "default".into(), Value::Object(exports));
         let builtin_export_entries: Vec<rusty_js_ast::ExportEntry> = self
-            .ordinary_own_enumerable_string_keys(ns)
+            .ordinary_own_enumerable_string_keys_interruptible(ns)?
             .into_iter()
             .map(|name| rusty_js_ast::ExportEntry {
                 export_name: Some(name.clone()),
@@ -8098,10 +9749,13 @@ impl Runtime {
             bytecode: Vec::new(),
             constants: Default::default(),
             locals: Vec::new(),
+            binding_origins: Vec::new(),
             catch_param_names: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             source_text: None,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -8110,6 +9764,7 @@ impl Runtime {
             eval_var_env_is_global: false,
             global_env_alias: false,
             script_var_deletable: false,
+            eval_expression_completion_return: false,
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             strict: false,
@@ -8124,7 +9779,7 @@ impl Runtime {
                 namespace: Some(ns),
                 eval_error: None,
                 kind: ModuleKind::ESM,
-                cjs_exports: None,
+                cjs_exports: Some(Value::Object(exports)),
                 export_cells: std::collections::HashMap::new(),
                 async_static_deps: Vec::new(),
                 body_completed_waiting_async_deps: false,
@@ -8151,7 +9806,7 @@ fn cjs_static_export_keys_from_resolved_source(resolved: &str) -> Option<Vec<Str
     if path.ends_with(".json") || path.ends_with(".node") {
         return None;
     }
-    let source = std::fs::read_to_string(path).ok()?;
+    let source = crate::vfs_view::read_to_string(path).ok()?;
     let source_no_shebang = if source.starts_with("#!") {
         match source.find('\n') {
             Some(idx) => &source[idx + 1..],
@@ -8227,7 +9882,11 @@ fn node_builtin_resolve_public(spec: &str) -> Option<String> {
             | "https"
             | "internal/assert/myers_diff"
             | "internal/event_target"
+            | "internal/fs/sync_write_stream"
             | "internal/test/binding"
+            | "internal/trace_events"
+            | "internal/util"
+            | "internal/util/inspect"
             | "module"
             | "net"
             | "os"
@@ -8263,12 +9922,80 @@ fn node_builtin_resolve_public(spec: &str) -> Option<String> {
 fn parent_dir_for_require_paths(parent_url: &str) -> String {
     let stripped = parent_url.strip_prefix("file://").unwrap_or(parent_url);
     let path = std::path::Path::new(stripped);
-    let dir = if path.is_dir() {
+    let dir = if path.vfs_is_dir() {
         path
     } else {
         path.parent().unwrap_or_else(|| std::path::Path::new("."))
     };
     dir.to_string_lossy().to_string()
+}
+
+fn invalid_package_scope_error(url: &str) -> Option<RuntimeError> {
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if !matches!(ext, "js" | "ts" | "tsx") {
+        return None;
+    }
+    let mut cur = std::path::Path::new(path).parent();
+    while let Some(d) = cur {
+        if d.file_name().is_some_and(|n| n == "node_modules") {
+            return None;
+        }
+        let candidate = d.join("package.json");
+        if let Ok(text) = crate::vfs_view::read_to_string(&candidate) {
+            if matches!(
+                serde_json::from_str::<serde_json::Value>(&text),
+                Ok(serde_json::Value::Object(_))
+            ) {
+                return None;
+            }
+            return Some(RuntimeError::TypeError(format!(
+                "__node_resolve_error__:Invalid package config {}.",
+                candidate.display()
+            )));
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+pub fn cjs_node_module_paths(from: &str) -> Vec<String> {
+    let stop = crate::vfs_view::mount_root_of(from);
+    let mut current = std::path::PathBuf::from(from);
+    let mut paths = Vec::new();
+    loop {
+        if current
+            .file_name()
+            .is_none_or(|name| name != "node_modules")
+        {
+            paths.push(current.join("node_modules").to_string_lossy().into_owned());
+        }
+        if stop.as_deref() == current.to_str() || !current.pop() {
+            break;
+        }
+    }
+    paths
+}
+
+fn set_cjs_module_paths(rt: &mut Runtime, module_id: crate::value::ObjectRef, filename: &str) {
+    let dir = std::path::Path::new(filename)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let array = rt.alloc_object(Object::new_array());
+    let paths = cjs_node_module_paths(&dir);
+    for (i, p) in paths.iter().enumerate() {
+        rt.object_set(
+            array,
+            i.to_string(),
+            Value::String(Rc::new(crate::value::JsString::from(p.clone()))),
+        );
+    }
+    rt.object_set(array, "length".into(), Value::Number(paths.len() as f64));
+    rt.object_set(module_id, "paths".into(), Value::Object(array));
 }
 
 fn node_modules_paths_from(start: &str) -> Vec<String> {
@@ -8306,11 +10033,11 @@ fn resolve_bare_node_modules_file(parent_url: &str, spec: &str) -> Option<String
             base = base.join(part);
         }
         let file_candidate = base.with_extension("js");
-        if file_candidate.is_file() {
+        if file_candidate.vfs_is_file() {
             return Some(file_candidate.to_string_lossy().to_string());
         }
         let index_candidate = base.join("index.js");
-        if index_candidate.is_file() {
+        if index_candidate.vfs_is_file() {
             return Some(index_candidate.to_string_lossy().to_string());
         }
     }
@@ -8339,7 +10066,7 @@ fn direct_node_modules_file(base: &std::path::Path, spec: &str) -> Option<String
         return None;
     }
     let candidate = base.join(format!("{spec}.js"));
-    if candidate.is_file() {
+    if candidate.vfs_is_file() {
         Some(candidate.to_string_lossy().to_string())
     } else {
         None
@@ -8347,7 +10074,8 @@ fn direct_node_modules_file(base: &std::path::Path, spec: &str) -> Option<String
 }
 
 fn require_resolve_paths_value(rt: &mut Runtime, parent_url: &str, spec: &str) -> Value {
-    if node_builtin_resolve_public(spec).is_some() {
+
+    if spec.starts_with("node:") || matches!(rt.try_resolve_builtin(spec, false), Ok(Some(_))) {
         return Value::Null;
     }
 
@@ -8486,28 +10214,59 @@ fn probe_with_extensions(
     candidate: &std::path::Path,
     original: &str,
 ) -> Result<String, RuntimeError> {
+    probe_with_registered_extensions(candidate, original, &[])
+}
 
+fn probe_with_registered_extensions(
+    candidate: &std::path::Path,
+    original: &str,
+    registered_extensions: &[String],
+) -> Result<String, RuntimeError> {
     let under_node_modules = candidate
         .to_str()
         .map(|s| s.contains("/node_modules/"))
         .unwrap_or(false);
-    let ordered_suffixes: &[&str] = if under_node_modules {
-        &[
-            ".js", ".json", ".node", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".fts",
-        ]
-    } else {
-        &[
-            ".ts", ".mts", ".cts", ".tsx", ".fts", ".mjs", ".cjs", ".js", ".json", ".node",
-        ]
-    };
-    let mut attempts: Vec<std::path::PathBuf> = vec![candidate.to_path_buf()];
-    for suf in ordered_suffixes {
-        attempts.push(with_suffix(candidate, suf));
+
+    let ordered_suffixes: &[&str] = &[
+        ".js", ".json", ".node", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".fts",
+    ];
+    let candidate_is_directory = candidate.vfs_is_dir();
+
+    let directory_only_request = original.ends_with('/')
+        || original == "."
+        || original == ".."
+        || original.ends_with("/.")
+        || original.ends_with("/..");
+    let mut attempts: Vec<std::path::PathBuf> = Vec::new();
+    if !directory_only_request {
+        attempts.push(candidate.to_path_buf());
+        for suffix in ordered_suffixes {
+            attempts.push(with_suffix(candidate, suffix));
+        }
+        let mut custom_suffixes: Vec<&str> = registered_extensions
+            .iter()
+            .map(String::as_str)
+            .filter(|suffix| !ordered_suffixes.contains(suffix))
+            .collect();
+        custom_suffixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        for suffix in custom_suffixes {
+            attempts.push(with_suffix(candidate, suffix));
+        }
     }
 
-    if candidate.is_dir() {
+    if candidate_is_directory {
         let pkg_path = candidate.join("package.json");
-        if let Ok(text) = std::fs::read_to_string(&pkg_path) {
+        if let Ok(text) = crate::vfs_view::read_to_string(&pkg_path) {
+
+            if !matches!(
+                serde_json::from_str::<serde_json::Value>(&text),
+                Ok(serde_json::Value::Object(_))
+            ) {
+                return Err(RuntimeError::TypeError(format!(
+                    "__node_resolve_error__:Invalid package config {}.",
+                    pkg_path.display()
+                )));
+            }
             if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(main_str) = raw.get("main").and_then(|v| v.as_str()) {
 
@@ -8526,8 +10285,8 @@ fn probe_with_extensions(
         }
     }
 
-    let directory_declares_commonjs = if candidate.is_dir() {
-        std::fs::read_to_string(candidate.join("package.json"))
+    let directory_declares_commonjs = if candidate_is_directory {
+        crate::vfs_view::read_to_string(candidate.join("package.json"))
             .ok()
             .and_then(|text| scan_package_type(&text))
             .as_deref()
@@ -8566,13 +10325,13 @@ fn probe_with_extensions(
 
     attempts.push(candidate.join("index.json"));
     for p in &attempts {
-        if p.is_file() {
+        if p.vfs_is_file() {
             if let Some(path) = p.to_str() {
                 if !esm_loader_extension_admitted(path) {
                     return Ok(format!("file://{}", p.display()));
                 }
             }
-            let canonical = std::fs::canonicalize(p).map_err(|e| {
+            let canonical = crate::vfs_view::canonicalize(p).map_err(|e| {
                 RuntimeError::TypeError(format!("canonicalize '{}': {}", p.display(), e))
             })?;
             return Ok(format!("file://{}", canonical.display()));
@@ -8667,8 +10426,8 @@ fn resolve_esm_node_package_relative_exact(
     let parent = std::path::Path::new(parent_path);
     let parent_dir = parent.parent().unwrap_or_else(|| std::path::Path::new("/"));
     let candidate = parent_dir.join(specifier);
-    if candidate.is_file() {
-        let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+    if candidate.vfs_is_file() {
+        let canonical = crate::vfs_view::canonicalize(&candidate).map_err(|e| {
             RuntimeError::TypeError(format!("canonicalize '{}': {}", candidate.display(), e))
         })?;
         return Ok(format!("file://{}", canonical.display()));
@@ -8678,7 +10437,7 @@ fn resolve_esm_node_package_relative_exact(
         .collect::<std::path::PathBuf>()
         .display()
         .to_string();
-    if candidate.is_dir() {
+    if candidate.vfs_is_dir() {
         return Err(unsupported_dir_import_error(
             &candidate,
             &display,
@@ -8709,7 +10468,7 @@ fn unsupported_dir_import_error(
 }
 
 fn cjs_dir_resolve_for_hint(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Ok(raw) = std::fs::read_to_string(dir.join("package.json")) {
+    if let Ok(raw) = crate::vfs_view::read_to_string(dir.join("package.json")) {
         if let Some(main) = serde_json::from_str::<serde_json::Value>(&raw)
             .ok()
             .and_then(|v| v.get("main").and_then(|m| m.as_str().map(String::from)))
@@ -8720,7 +10479,7 @@ fn cjs_dir_resolve_for_hint(dir: &std::path::Path) -> Option<std::path::PathBuf>
                 with_suffix(&base, ".js"),
                 base.join("index.js"),
             ] {
-                if cand.is_file() {
+                if cand.vfs_is_file() {
                     return Some(cand);
                 }
             }
@@ -8728,7 +10487,7 @@ fn cjs_dir_resolve_for_hint(dir: &std::path::Path) -> Option<std::path::PathBuf>
     }
     for name in ["index.js", "index.json", "index.node"] {
         let cand = dir.join(name);
-        if cand.is_file() {
+        if cand.vfs_is_file() {
             return Some(cand);
         }
     }
@@ -8740,23 +10499,26 @@ fn dir_import_cjs_hint(
     specifier: &str,
     parent_path: &str,
 ) -> Option<String> {
+    if file_url_specifier_path(specifier).is_some() {
+        return cjs_dir_resolve_for_hint(candidate).map(|found| found.display().to_string());
+    }
     if specifier.starts_with("./") || specifier.starts_with("../") {
 
         let cwd = std::env::current_dir().ok()?;
         let base = cwd.join(specifier);
-        let found = if base.is_file() {
+        let found = if base.vfs_is_file() {
             base
         } else {
             let with_js = with_suffix(&base, ".js");
-            if with_js.is_file() {
+            if with_js.vfs_is_file() {
                 with_js
-            } else if base.is_dir() {
+            } else if base.vfs_is_dir() {
                 cjs_dir_resolve_for_hint(&base)?
             } else {
                 return None;
             }
         };
-        let found = std::fs::canonicalize(&found).unwrap_or(found);
+        let found = crate::vfs_view::canonicalize(&found).unwrap_or(found);
         let parent_dir = std::path::Path::new(parent_path).parent()?;
         let rel = relative_path_for_hint(parent_dir, &found)?;
         Some(if rel.starts_with("../") {
@@ -8797,8 +10559,8 @@ fn resolve_esm_node_package_subpath_exact(
     specifier: &str,
     parent_path: &std::path::Path,
 ) -> Result<String, RuntimeError> {
-    if candidate.is_file() {
-        let canonical = std::fs::canonicalize(candidate).map_err(|e| {
+    if candidate.vfs_is_file() {
+        let canonical = crate::vfs_view::canonicalize(candidate).map_err(|e| {
             RuntimeError::TypeError(format!("canonicalize '{}': {}", candidate.display(), e))
         })?;
         return Ok(format!("file://{}", canonical.display()));
@@ -8808,7 +10570,7 @@ fn resolve_esm_node_package_subpath_exact(
         .collect::<std::path::PathBuf>()
         .display()
         .to_string();
-    if candidate.is_dir() {
+    if candidate.vfs_is_dir() {
         return Err(unsupported_dir_import_error(
             candidate,
             &display,
@@ -8817,7 +10579,7 @@ fn resolve_esm_node_package_subpath_exact(
         ));
     }
     let js_sibling = with_suffix(candidate, ".js");
-    let hint = if js_sibling.is_file() {
+    let hint = if js_sibling.vfs_is_file() {
         let name = candidate
             .file_name()
             .and_then(|s| s.to_str())
@@ -8873,8 +10635,8 @@ fn package_has_exports_field_walk(url: &str) -> bool {
     let mut steps = 0;
     while let Some(d) = cur {
         let candidate = d.join("package.json");
-        if candidate.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&candidate) {
+        if candidate.vfs_is_file() {
+            if let Ok(text) = crate::vfs_view::read_to_string(&candidate) {
                 let compact = text.replace(char::is_whitespace, "");
                 return compact.contains("\"exports\":");
             }
@@ -9118,6 +10880,7 @@ mod tests {
         cjs_cli_shape_default_package, cjs_empty_exports_default_package,
         cjs_namespace_filter_package_key, package_name_from_node_modules_url, Runtime,
     };
+    use crate::value::Value;
 
     fn run_test_on_large_stack(f: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
@@ -9126,6 +10889,184 @@ mod tests {
             .expect("spawn large-stack module test runner")
             .join()
             .expect("large-stack module test runner must not panic");
+    }
+
+    #[test]
+    fn compiled_script_execution_preserves_script_global_publication() {
+        let source = "const cached = 41; globalThis.__compiled_snapshot_probe = cached + 1;";
+        let compiled = rusty_js_bytecode::compile_script_goal_with_url(
+            source,
+            "file:///compiled-snapshot-probe.js",
+        )
+        .expect("compile cache candidate");
+        let mut rt = Runtime::new();
+        rt.install_intrinsics();
+
+        rt.run_compiled_script(&compiled, "file:///compiled-snapshot-probe.js")
+            .expect("execute compiled Script in fresh runtime");
+
+        let global = rt.global_object.expect("fresh host global");
+        assert!(matches!(
+            rt.object_get(global, "__compiled_snapshot_probe"),
+            Value::Number(value) if value == 42.0
+        ));
+    }
+
+    #[test]
+    fn portable_snapshot_script_record_executes_in_a_fresh_runtime() {
+        let source = "const target = globalThis; target.__portable_snapshot_probe = 'ok';";
+        let compiled = rusty_js_bytecode::compile_script_goal_with_url(
+            source,
+            "file:///portable-snapshot-script-record.js",
+        )
+        .expect("compile portable Script record candidate");
+        let restored = rusty_js_bytecode::StartupSnapshotScriptRecord::capture(&compiled)
+            .expect("capture admitted Script record")
+            .materialize()
+            .expect("materialize admitted Script record");
+        let mut rt = Runtime::new();
+        rt.install_intrinsics();
+        rt.run_compiled_script(&restored, "file:///portable-snapshot-script-record.js")
+            .expect("execute restored Script record");
+
+        let global = rt.global_object.expect("fresh host global");
+        assert!(matches!(
+            rt.object_get(global, "__portable_snapshot_probe"),
+            Value::String(value) if value.as_str() == "ok"
+        ));
+    }
+
+    #[test]
+    fn self_import_observes_anonymous_default_function_during_instantiation() {
+        run_test_on_large_stack(|| {
+            use std::fs::{remove_dir_all, write};
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("cruft-default-hoist-{nonce}"));
+            std::fs::create_dir_all(&root).expect("create fixture directory");
+            let entry = root.join("entry.mjs");
+            write(
+                &entry,
+                "if (f() !== 23) throw new Error('default hoist'); import f from './entry.mjs'; export default function() { return 23; }",
+            )
+            .expect("write module fixture");
+
+            let mut rt = Runtime::new();
+            rt.install_intrinsics();
+            let url = format!("file://{}", entry.display());
+            let resolved = rt
+                .resolve_module_full(&url, "./entry.mjs", super::ModuleKind::ESM)
+                .expect("resolve self import");
+            assert_eq!(
+                resolved, url,
+                "self import must retain the module cache key"
+            );
+            let result = rt.load_module(&url);
+            assert_eq!(
+                rt.module_get(&url)
+                    .expect("module record retained after failure")
+                    .borrow()
+                    .bytecode
+                    .module_hoisted_functions
+                    .len(),
+                1,
+                "runtime module artifact must retain the anonymous default hoist"
+            );
+            assert!(
+                matches!(
+                    rt.module_export_cell(&url, "default")
+                        .as_ref()
+                        .map(|cell| cell.borrow().clone()),
+                    Some(crate::value::Value::Object(_))
+                ),
+                "default export cell must be initialized before self-import binding setup"
+            );
+            result.expect("self import must observe the hoisted anonymous default function");
+
+            remove_dir_all(&root).expect("remove fixture directory");
+        });
+    }
+
+    #[test]
+    fn dfs_cycle_preserves_hoisted_function_property_identity() {
+        run_test_on_large_stack(|| {
+            use std::fs::{create_dir_all, remove_dir_all, write};
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("cruft-verify-dfs-{nonce}"));
+            create_dir_all(&root).expect("create fixture directory");
+            let entry = root.join("entry.mjs");
+            let driver = root.join("driver.mjs");
+            let a = root.join("a.mjs");
+            let b = root.join("b.mjs");
+            write(
+                &entry,
+                "var fnGlobalObject = function() { return globalThis; }; globalThis.$262 = globalThis.$262 || { __cruftHostComplete: true, AbstractModuleSource: function() {} }; var hasNativeAgent = false; var agent = {}; globalThis.__t262_async_state = { done: false, error: null }; globalThis.$DONE = function $DONE(error) { globalThis.__t262_async_state.done = true; globalThis.__t262_async_state.error = error || null; }; if (!$262.AbstractModuleSource.__cruftHostComplete) $262.AbstractModuleSource.__cruftHostComplete = true; import './a.mjs'; import './b.mjs'; export function evaluated(name) { if (!evaluated.order) evaluated.order = []; evaluated.order.push(name); } export function check(promise) { promise.then(() => { assert.sameValue(evaluated.order.length, 2); }).then($DONE, $DONE); }",
+            )
+            .expect("write entry fixture");
+            write(
+                &a,
+                "import { evaluated, check } from './entry.mjs'; globalThis.__dfs_a_evaluated = evaluated; check(import('./b.mjs')); evaluated('A');",
+            )
+            .expect("write A fixture");
+            write(&b, "import { evaluated } from './entry.mjs'; globalThis.__dfs_b_evaluated = evaluated; evaluated('B');")
+                .expect("write B fixture");
+            write(&driver, "import('./entry.mjs');").expect("write dynamic-import driver");
+
+            let mut rt = Runtime::new();
+            rt.install_intrinsics();
+            rt.eval_source_globalish(
+                "function assert() {} function Test262Error() {} assert.sameValue = function(a, b) { if (a !== b) throw new Test262Error('wrong value'); }; globalThis.assert = assert; globalThis.Test262Error = Test262Error; globalThis.$262 = { __cruftHostComplete: true, AbstractModuleSource: function() {} }; globalThis.__t262_async_state = { done: false, error: null }; globalThis.$DONE = function $DONE(error) { globalThis.__t262_async_state.done = true; globalThis.__t262_async_state.error = error || null; };".to_string(),
+            )
+            .expect("install harness-shaped globals");
+            let driver_url = format!("file://{}", driver.display());
+            rt.load_module(&driver_url)
+                .expect("evaluate dynamic-import driver");
+            let url = format!("file://{}", entry.display());
+            let namespace = rt
+                .module_get(&url)
+                .and_then(|record| record.borrow().namespace)
+                .expect("dynamic import evaluated entry fixture");
+            let evaluated = rt.object_get(namespace, "evaluated");
+            let crate::value::Value::Object(evaluated) = evaluated else {
+                panic!("expected evaluated export to be a function");
+            };
+            assert_eq!(
+                rt.global_get("__dfs_a_evaluated"),
+                crate::value::Value::Object(evaluated)
+            );
+            assert_eq!(
+                rt.global_get("__dfs_b_evaluated"),
+                crate::value::Value::Object(evaluated)
+            );
+            let order = rt.object_get(evaluated, "order");
+            let crate::value::Value::Object(order) = order else {
+                panic!("expected shared function property to be initialized");
+            };
+            assert_eq!(rt.array_length(order), 2);
+            let async_state = rt.global_get("__t262_async_state");
+            let crate::value::Value::Object(async_state) = async_state else {
+                panic!("expected async state");
+            };
+            assert_eq!(
+                rt.object_get(async_state, "done"),
+                crate::value::Value::Boolean(true)
+            );
+            assert_eq!(
+                rt.object_get(async_state, "error"),
+                crate::value::Value::Null
+            );
+
+            remove_dir_all(&root).expect("remove fixture directory");
+        });
     }
 
     #[test]
@@ -9160,15 +11101,24 @@ mod tests {
             let mut rt = Runtime::new();
             rt.load_module(&entry_url).expect("leaf should load");
             assert!(
-                rt.compartment_realms.contains_key("leafpkg@1.0.0"),
+                rt.compartment_module_routing
+                    .contains_package_realm("leafpkg@1.0.0"),
                 "leaf package should have loaded in a per-package Compartment realm"
             );
-            let realm_first = rt.compartment_realms["leafpkg@1.0.0"];
+            let realm_first = rt
+                .compartment_module_routing
+                .package_realm("leafpkg@1.0.0")
+                .expect("leaf package realm");
 
             rt.load_module(&entry_url).expect("leaf should re-load");
-            assert_eq!(rt.compartment_realms.len(), 1, "no new realm on re-load");
             assert_eq!(
-                rt.compartment_realms["leafpkg@1.0.0"], realm_first,
+                rt.compartment_module_routing.package_realm_count(),
+                1,
+                "no new realm on re-load"
+            );
+            assert_eq!(
+                rt.compartment_module_routing.package_realm("leafpkg@1.0.0"),
+                Some(realm_first),
                 "realm reused"
             );
 
@@ -9187,7 +11137,9 @@ mod tests {
                 .load_module(&entry_url)
                 .expect("leaf should load via main realm");
             assert!(
-                rt_nolock.compartment_realms.is_empty(),
+                rt_nolock
+                    .compartment_module_routing
+                    .package_realms_is_empty(),
                 "without a lockfile no compartment realm should be created"
             );
 
@@ -9334,6 +11286,40 @@ mod tests {
     }
 
     #[test]
+    fn cjs_load_as_file_precedes_same_stem_directory() {
+        use std::fs::{create_dir_all, remove_dir_all, write};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("cruft-cjs-directory-first-{ts}"));
+        let parent = root.join("parent");
+        let module_dir = root.join("module-stub");
+        create_dir_all(&parent).unwrap();
+        create_dir_all(&module_dir).unwrap();
+        write(parent.join("entry.js"), "").unwrap();
+        write(module_dir.join("package.json"), r#"{"main":"./index.js"}"#).unwrap();
+        write(
+            module_dir.join("index.js"),
+            "module.exports = 'directory';\n",
+        )
+        .unwrap();
+        write(root.join("module-stub.json"), r#"{"wrong":"sibling"}"#).unwrap();
+
+        let parent_file = parent.join("entry.js").canonicalize().unwrap();
+        let module_dir = module_dir.canonicalize().unwrap();
+        let parent_url = format!("file://{}", parent_file.display());
+        assert_eq!(
+            Runtime::resolve_module(&parent_url, "../module-stub").unwrap(),
+            format!("file://{}", root.join("module-stub.json").display())
+        );
+
+        let _ = remove_dir_all(&root);
+    }
+
+    #[test]
     fn cjs_commonjs_directory_prefers_index_js_over_index_mjs() {
         use std::fs::{create_dir_all, remove_dir_all, write};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -9461,6 +11447,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
             ),
             super::ModuleKind::ESM
         );
@@ -9472,8 +11459,58 @@ mod tests {
                 true,
                 true,
                 false,
+                false,
             ),
             super::ModuleKind::CJS
+        );
+    }
+
+    #[test]
+    fn explicit_commonjs_scope_beats_an_esm_import_edge_and_source_scan() {
+        assert_eq!(
+            Runtime::classify_loaded_js_module_kind(
+                Some(super::ModuleKind::ESM),
+                super::ModuleKind::CJS,
+                true,
+                true,
+                false,
+                false,
+                true,
+            ),
+            super::ModuleKind::CJS
+        );
+    }
+
+    #[test]
+    fn explicit_commonjs_scope_blocks_markerless_esm_edge_fallback() {
+        assert_eq!(
+            Runtime::classify_loaded_js_module_kind(
+                Some(super::ModuleKind::ESM),
+                super::ModuleKind::CJS,
+                false,
+                false,
+                false,
+                false,
+                true,
+            ),
+            super::ModuleKind::CJS
+        );
+    }
+
+    #[test]
+    fn builtin_promotion_includes_host_backed_iterator_subpaths() {
+        assert!(super::is_node_builtin("stream"));
+        assert!(super::is_node_builtin("stream/web"));
+        assert!(super::is_node_builtin("stream/iter"));
+        assert!(super::is_node_builtin("zlib/iter"));
+    }
+
+    #[test]
+    fn builtin_promotion_includes_internal_util_host_facade() {
+        assert!(super::is_node_builtin("internal/util"));
+        assert_eq!(
+            super::node_builtin_resolve_public("internal/util"),
+            Some("internal/util".to_string())
         );
     }
 }
@@ -9515,9 +11552,14 @@ fn parse_package_json(text: &str) -> Result<ParsedPackageJson, String> {
 }
 
 fn is_node_builtin(name: &str) -> bool {
+
+    if name == "stream/iter" && std::env::var_os("CRUFT_NODE_EXPERIMENTAL_STREAM_ITER").is_none() {
+        return false;
+    }
     matches!(
         name,
         "assert"
+            | "assert/strict"
             | "async_hooks"
             | "buffer"
             | "child_process"
@@ -9528,40 +11570,56 @@ fn is_node_builtin(name: &str) -> bool {
             | "dgram"
             | "diagnostics_channel"
             | "dns"
+            | "dns/promises"
             | "domain"
             | "events"
             | "fs"
+            | "fs/promises"
             | "http"
             | "http2"
             | "https"
             | "internal/assert/myers_diff"
             | "internal/event_target"
+            | "internal/fs/sync_write_stream"
             | "internal/test/binding"
+            | "internal/util"
+            | "internal/util/inspect"
             | "inspector"
+            | "inspector/promises"
             | "module"
             | "net"
             | "os"
             | "path"
+            | "path/posix"
+            | "path/win32"
             | "perf_hooks"
             | "process"
             | "punycode"
             | "querystring"
             | "readline"
+            | "readline/promises"
             | "repl"
             | "stream"
+            | "stream/consumers"
+            | "stream/iter"
+            | "stream/promises"
+            | "stream/web"
             | "string_decoder"
             | "sys"
             | "timers"
+            | "timers/promises"
             | "tls"
             | "trace_events"
             | "tty"
             | "url"
             | "util"
+            | "util/types"
             | "v8"
             | "vm"
             | "wasi"
             | "worker_threads"
             | "zlib"
+            | "zlib/iter"
     )
 }
 
@@ -9596,16 +11654,81 @@ fn split_bare_specifier(specifier: &str) -> Option<(String, String)> {
     }
 }
 
+fn experimental_package_map_package_dir(
+    parent_url: &str,
+    package_name: &str,
+) -> Option<std::path::PathBuf> {
+    let raw_path = std::env::var("CRUFT_NODE_EXPERIMENTAL_PACKAGE_MAP").ok()?;
+    let selected = std::path::PathBuf::from(raw_path);
+    let selected = if selected.is_absolute() {
+        selected
+    } else {
+        std::env::current_dir().ok()?.join(selected)
+    };
+    let selected = crate::vfs_view::canonicalize(selected).ok()?;
+    let map_root = selected.parent()?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&crate::vfs_view::read(&selected).ok()?).ok()?;
+    let packages = parsed.get("packages")?.as_object()?;
+    let parent = std::path::Path::new(parent_url.strip_prefix("file://").unwrap_or(parent_url));
+    let owner = packages
+        .iter()
+        .filter_map(|(_name, package)| {
+            let url = package.get("url")?.as_str()?;
+            let dir = crate::vfs_view::canonicalize(map_root.join(url)).ok()?;
+            parent
+                .starts_with(&dir)
+                .then_some((dir.components().count(), package))
+        })
+        .max_by_key(|(depth, _)| *depth)?;
+    let dependency_key = owner.1.get("dependencies")?.get(package_name)?.as_str()?;
+    let target = packages.get(dependency_key)?;
+    let target_url = target.get("url")?.as_str()?;
+    let target_dir = crate::vfs_view::canonicalize(map_root.join(target_url)).ok()?;
+    if std::env::var_os("CRUFT_NO_WARNINGS").is_none()
+        && std::env::var_os("CRUFT_NODE_NO_WARNINGS").is_none()
+    {
+        queue_node_warning_once(
+            "experimental-package-map",
+            "(node:1) ExperimentalWarning: Package map is an experimental feature and might change at any time".to_string(),
+        );
+    }
+    Some(target_dir)
+}
+
 fn walk_up_for_pkg(start_dir: &std::path::Path, pkg_name: &str) -> Option<std::path::PathBuf> {
     let mut cur: Option<&std::path::Path> = Some(start_dir);
     while let Some(d) = cur {
         let candidate = d.join("node_modules").join(pkg_name);
-        if candidate.is_dir() {
+        if candidate.vfs_is_dir() {
             return Some(candidate);
         }
         cur = d.parent();
     }
     None
+}
+
+fn cjs_global_search_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(node_path) = std::env::var("NODE_PATH") {
+        paths.extend(
+            node_path
+                .split(if cfg!(windows) { ';' } else { ':' })
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from),
+        );
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let home = std::path::PathBuf::from(home);
+        paths.push(home.join(".node_modules"));
+        paths.push(home.join(".node_libraries"));
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(prefix) = executable.parent().and_then(std::path::Path::parent) {
+            paths.push(prefix.join("lib").join("node"));
+        }
+    }
+    paths
 }
 
 fn discover_and_load_bridge(
@@ -9615,7 +11738,7 @@ fn discover_and_load_bridge(
     let mut cur: Option<&std::path::Path> = Some(pkg_dir);
     while let Some(d) = cur {
         let candidate = d.join(LOCKFILE_NAME);
-        if candidate.is_file() {
+        if candidate.vfs_is_file() {
             if let Ok(bridge) = crate::module_map_bridge::ModuleMapBridge::load(&candidate) {
                 return bridge;
             }
@@ -9630,6 +11753,7 @@ fn resolve_within_package(
     pkg: &ParsedPackageJson,
     subpath: &str,
     importer_kind: ModuleKind,
+    node_addons_active: bool,
 ) -> Option<std::path::PathBuf> {
     let exports = pkg.raw.get("exports");
 
@@ -9637,7 +11761,9 @@ fn resolve_within_package(
         if let Some(exp) = exports {
 
             if exp.is_string() || exp.is_array() {
-                if let Some(rel) = resolve_exports_target(exp, "", importer_kind) {
+                if let Some(rel) =
+                    resolve_exports_target(exp, "", importer_kind, node_addons_active)
+                {
                     return Some(pkg_dir.join(strip_dot_slash(&rel)));
                 }
             } else if let Some(map) = exp.as_object() {
@@ -9645,11 +11771,15 @@ fn resolve_within_package(
                 let keys_are_subpath_style = map.keys().any(|k| k.starts_with('.'));
                 if keys_are_subpath_style {
                     if let Some(target) = map.get(".") {
-                        if let Some(rel) = resolve_exports_target(target, "", importer_kind) {
+                        if let Some(rel) =
+                            resolve_exports_target(target, "", importer_kind, node_addons_active)
+                        {
                             return Some(pkg_dir.join(strip_dot_slash(&rel)));
                         }
                     }
-                } else if let Some(rel) = resolve_exports_target(exp, "", importer_kind) {
+                } else if let Some(rel) =
+                    resolve_exports_target(exp, "", importer_kind, node_addons_active)
+                {
                     return Some(pkg_dir.join(strip_dot_slash(&rel)));
                 }
             }
@@ -9678,7 +11808,9 @@ fn resolve_within_package(
         if let Some(map) = exp.as_object() {
 
             if let Some(target) = map.get(subpath) {
-                if let Some(rel) = resolve_exports_target(target, "", importer_kind) {
+                if let Some(rel) =
+                    resolve_exports_target(target, "", importer_kind, node_addons_active)
+                {
                     return Some(pkg_dir.join(strip_dot_slash(&rel)));
                 }
             }
@@ -9700,9 +11832,14 @@ fn resolve_within_package(
                             && attempt.len() >= prefix.len() + suffix.len()
                         {
                             let captured = &attempt[prefix.len()..attempt.len() - suffix.len()];
-                            if let Some(rel) = resolve_exports_target(v, captured, importer_kind) {
+                            if let Some(rel) = resolve_exports_target(
+                                v,
+                                captured,
+                                importer_kind,
+                                node_addons_active,
+                            ) {
                                 let p = pkg_dir.join(strip_dot_slash(&rel));
-                                if p.is_file() {
+                                if p.vfs_is_file() {
                                     return Some(p);
                                 }
                             }
@@ -9732,14 +11869,14 @@ fn package_exports_main_is_string_target(exports: Option<&serde_json::Value>) ->
 }
 
 fn cjs_main_target_resolves(base: &std::path::Path) -> bool {
-    if base.is_file() {
+    if base.vfs_is_file() {
         return true;
     }
     const EXTS: &[&str] = &[
         ".js", ".cjs", ".mjs", ".json", ".node", ".ts", ".mts", ".cts", ".tsx", ".fts",
     ];
     for e in EXTS {
-        if with_suffix(base, e).is_file() {
+        if with_suffix(base, e).vfs_is_file() {
             return true;
         }
     }
@@ -9750,7 +11887,7 @@ fn cjs_main_target_resolves(base: &std::path::Path) -> bool {
         "index.json",
         "index.node",
     ] {
-        if base.join(idx).is_file() {
+        if base.join(idx).vfs_is_file() {
             return true;
         }
     }
@@ -9765,13 +11902,16 @@ fn resolve_exports_target(
     target: &serde_json::Value,
     capture: &str,
     importer_kind: ModuleKind,
+    node_addons_active: bool,
 ) -> Option<String> {
     match target {
         serde_json::Value::String(s) => Some(substitute_wildcard(s, capture)),
         serde_json::Value::Array(arr) => {
 
             for item in arr {
-                if let Some(r) = resolve_exports_target(item, capture, importer_kind) {
+                if let Some(r) =
+                    resolve_exports_target(item, capture, importer_kind, node_addons_active)
+                {
                     return Some(r);
                 }
             }
@@ -9784,9 +11924,14 @@ fn resolve_exports_target(
                 ModuleKind::ESM => &["node", "import", "module-sync", "default"],
                 ModuleKind::CJS => &["node", "require", "module-sync", "default"],
             };
+
             for (key, value) in map.iter() {
-                if active.contains(&key.as_str()) {
-                    if let Some(r) = resolve_exports_target(value, capture, importer_kind) {
+                if active.contains(&key.as_str())
+                    || (key.as_str() == "node-addons" && node_addons_active)
+                {
+                    if let Some(r) =
+                        resolve_exports_target(value, capture, importer_kind, node_addons_active)
+                    {
                         return Some(r);
                     }
                 }
@@ -9795,6 +11940,16 @@ fn resolve_exports_target(
         }
         serde_json::Value::Null => None,
         _ => None,
+    }
+}
+
+fn node_addons_active(rt: &Runtime) -> bool {
+    match rt.engine_helpers.get("__cruft_node_addons_active") {
+        Some(Value::Boolean(active)) => *active,
+        _ => {
+            std::env::var_os("CRUFT_NODE_PERMISSION_MODE").is_none()
+                || std::env::var_os("CRUFT_NODE_ALLOW_ADDONS").is_some()
+        }
     }
 }
 
@@ -9823,10 +11978,13 @@ mod realm_import_pass2_per_realm_registry_tests {
             bytecode: Vec::new(),
             constants: Default::default(),
             locals: Vec::new(),
+            binding_origins: Vec::new(),
             catch_param_names: Vec::new(),
             source_map: Vec::new(),
+            call_method_sites: Vec::new(),
             source_text: None,
             imports: Vec::new(),
+            module_requests: Vec::new(),
             exports: Vec::new(),
             reexport_sources: Vec::new(),
             side_effect_imports: Vec::new(),
@@ -9835,6 +11993,7 @@ mod realm_import_pass2_per_realm_registry_tests {
             eval_var_env_is_global: false,
             global_env_alias: false,
             script_var_deletable: false,
+            eval_expression_completion_return: false,
             eval_outer_locals: Vec::new(),
             module_hoisted_functions: Vec::new(),
             strict: false,

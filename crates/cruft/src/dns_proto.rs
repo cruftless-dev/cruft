@@ -12,6 +12,7 @@ pub const T_MX: u16 = 15;
 pub const T_TXT: u16 = 16;
 pub const T_AAAA: u16 = 28;
 pub const T_SRV: u16 = 33;
+pub const T_ANY: u16 = 255;
 
 pub fn system_resolver() -> String {
     std::fs::read_to_string("/etc/resolv.conf")
@@ -34,9 +35,9 @@ fn encode_name(name: &str, out: &mut Vec<u8>) {
     out.push(0);
 }
 
-fn build_query(name: &str, qtype: u16) -> Vec<u8> {
+pub fn build_query(name: &str, qtype: u16, id: u16) -> Vec<u8> {
     let mut p = Vec::with_capacity(64);
-    p.extend_from_slice(&[0x13, 0x37]);
+    p.extend_from_slice(&id.to_be_bytes());
     p.extend_from_slice(&[0x01, 0x00]);
     p.extend_from_slice(&[0x00, 0x01]);
     p.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -87,19 +88,34 @@ fn u16be(b: &[u8], i: usize) -> u16 {
 }
 
 pub enum Rr {
-    A(String),
-    Aaaa(String),
-    Name(String),
+    A {
+        address: String,
+        ttl: u32,
+    },
+    Aaaa {
+        address: String,
+        ttl: u32,
+    },
+    Name {
+        value: String,
+        kind: u16,
+        ttl: u32,
+    },
     Mx {
         priority: u16,
         exchange: String,
+        ttl: u32,
     },
-    Txt(Vec<String>),
+    Txt {
+        entries: Vec<String>,
+        ttl: u32,
+    },
     Srv {
         priority: u16,
         weight: u16,
         port: u16,
         name: String,
+        ttl: u32,
     },
     Soa {
         nsname: String,
@@ -109,11 +125,18 @@ pub enum Rr {
         retry: u32,
         expire: u32,
         minttl: u32,
+        ttl: u32,
+    },
+    Caa {
+        critical: u8,
+        tag: String,
+        value: String,
+        ttl: u32,
     },
 }
 
 pub fn query(server: &str, name: &str, qtype: u16) -> Result<Vec<Rr>, String> {
-    let packet = build_query(name, qtype);
+    let packet = build_query(name, qtype, 0x1337);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     sock.set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
@@ -155,7 +178,7 @@ fn query_tcp(server: &str, packet: &[u8], qtype: u16) -> Result<Vec<Rr>, String>
     parse_response(&msg, qtype)
 }
 
-fn parse_response(msg: &[u8], qtype: u16) -> Result<Vec<Rr>, String> {
+pub fn parse_response(msg: &[u8], qtype: u16) -> Result<Vec<Rr>, String> {
     if msg.len() < 12 {
         return Err("short DNS response".into());
     }
@@ -176,6 +199,9 @@ fn parse_response(msg: &[u8], qtype: u16) -> Result<Vec<Rr>, String> {
     let mut pos = 12;
     for _ in 0..qd {
         let (_n, p) = read_name(msg, pos);
+        if p.checked_add(4).is_none_or(|end| end > msg.len()) {
+            return Err("EBADRESP".into());
+        }
         pos = p + 4;
     }
     let mut out = Vec::new();
@@ -183,36 +209,51 @@ fn parse_response(msg: &[u8], qtype: u16) -> Result<Vec<Rr>, String> {
         let (_name, p) = read_name(msg, pos);
         pos = p;
         if pos + 10 > msg.len() {
-            break;
+            return Err("EBADRESP".into());
         }
         let rtype = u16be(msg, pos);
+        let ttl = ((msg[pos + 4] as u32) << 24)
+            | ((msg[pos + 5] as u32) << 16)
+            | ((msg[pos + 6] as u32) << 8)
+            | msg[pos + 7] as u32;
         let rdlen = u16be(msg, pos + 8) as usize;
         let rdata = pos + 10;
         pos = rdata + rdlen;
         if pos > msg.len() {
-            break;
+            return Err("EBADRESP".into());
         }
-        if rtype != qtype {
+        if qtype != T_ANY && rtype != qtype {
             continue;
         }
         match rtype {
-            T_A if rdlen == 4 => out.push(Rr::A(format!(
-                "{}.{}.{}.{}",
-                msg[rdata],
-                msg[rdata + 1],
-                msg[rdata + 2],
-                msg[rdata + 3]
-            ))),
+            T_A if rdlen == 4 => out.push(Rr::A {
+                address: format!(
+                    "{}.{}.{}.{}",
+                    msg[rdata],
+                    msg[rdata + 1],
+                    msg[rdata + 2],
+                    msg[rdata + 3]
+                ),
+                ttl,
+            }),
             T_AAAA if rdlen == 16 => {
                 let seg: Vec<String> = (0..8)
                     .map(|i| format!("{:x}", u16be(msg, rdata + i * 2)))
                     .collect();
-                out.push(Rr::Aaaa(compress_v6(&seg)));
+                out.push(Rr::Aaaa {
+                    address: compress_v6(&seg),
+                    ttl,
+                });
             }
-            T_CNAME | T_NS | T_PTR => out.push(Rr::Name(read_name(msg, rdata).0)),
+            T_CNAME | T_NS | T_PTR => out.push(Rr::Name {
+                value: read_name(msg, rdata).0,
+                kind: rtype,
+                ttl,
+            }),
             T_MX => out.push(Rr::Mx {
                 priority: u16be(msg, rdata),
                 exchange: read_name(msg, rdata + 2).0,
+                ttl,
             }),
             T_TXT => {
                 let mut strs = Vec::new();
@@ -225,13 +266,14 @@ fn parse_response(msg: &[u8], qtype: u16) -> Result<Vec<Rr>, String> {
                     );
                     i += l;
                 }
-                out.push(Rr::Txt(strs));
+                out.push(Rr::Txt { entries: strs, ttl });
             }
             T_SRV => out.push(Rr::Srv {
                 priority: u16be(msg, rdata),
                 weight: u16be(msg, rdata + 2),
                 port: u16be(msg, rdata + 4),
                 name: read_name(msg, rdata + 6).0,
+                ttl,
             }),
             T_SOA => {
                 let (nsname, p1) = read_name(msg, rdata);
@@ -250,6 +292,16 @@ fn parse_response(msg: &[u8], qtype: u16) -> Result<Vec<Rr>, String> {
                     retry: u32at(p2 + 8),
                     expire: u32at(p2 + 12),
                     minttl: u32at(p2 + 16),
+                    ttl,
+                });
+            }
+            T_CAA if rdlen >= 2 && 2 + msg[rdata + 1] as usize <= rdlen => {
+                let tag_end = rdata + 2 + msg[rdata + 1] as usize;
+                out.push(Rr::Caa {
+                    critical: msg[rdata],
+                    tag: String::from_utf8_lossy(&msg[rdata + 2..tag_end]).into_owned(),
+                    value: String::from_utf8_lossy(&msg[tag_end..rdata + rdlen]).into_owned(),
+                    ttl,
                 });
             }
             _ => {}

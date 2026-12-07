@@ -46,6 +46,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "IFNULL" => ifnull(args),
         "COALESCE" => coalesce(args),
         "LENGTH" => length(args),
+        "OCTET_LENGTH" => octet_length(args),
         "UPPER" => upper(args, true),
         "LOWER" => upper(args, false),
         "TYPEOF" => typeof_fn(args),
@@ -526,6 +527,17 @@ fn length(args: &[Value]) -> Option<Result<Value, String>> {
         Value::Null => ok(Value::Null),
         Value::Blob(b) => ok(Value::Int(b.len() as i64)),
         v => ok(Value::Int(text_of(v).chars().count() as i64)),
+    }
+}
+
+fn octet_length(args: &[Value]) -> Option<Result<Value, String>> {
+    if args.len() != 1 {
+        return err("wrong number of arguments to function octet_length()".into());
+    }
+    match &args[0] {
+        Value::Null => ok(Value::Null),
+        Value::Blob(b) => ok(Value::Int(b.len() as i64)),
+        v => ok(Value::Int(text_of(v).len() as i64)),
     }
 }
 

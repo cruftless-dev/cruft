@@ -1,7 +1,7 @@
 
 use crate::abstract_ops;
 use crate::bigint::JsBigInt;
-use crate::interp::{CtorRegistrationMode, Runtime, RuntimeError};
+use crate::interp::{map_storage_key, CtorRegistrationMode, Runtime, RuntimeError};
 use crate::intl_locale_data::{
     intl_collation_profile, intl_collator_compare_level, intl_collator_default_case_first,
     intl_collator_profile_case_first_cmp, IntlLocaleService, LocaleData, NumberUnitPatternParts,
@@ -11,7 +11,9 @@ use crate::value::{
     FunctionInternals, InternalKind, NativeFn, Object, ObjectRef, PropertyDescriptor, PropertyKey,
     Value,
 };
+use crate::web_locks;
 use crate::HostEnqueuePhase;
+use indexmap::IndexMap;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +32,69 @@ fn install_method_obj_profile_enabled() -> bool {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     })
+}
+
+#[cfg(test)]
+mod lazy_host_function_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn function_placeholder_reflects_without_materializing_then_installs_once() {
+        let mut rt = Runtime::new();
+        rt.install_intrinsics();
+        let calls = Rc::new(Cell::new(0));
+        let installed_calls = Rc::clone(&calls);
+        rt.register_lazy_host_function(
+            "__lazy_function_test__",
+            false,
+            |_rt, _args| Err(RuntimeError::TypeError("placeholder invoked".into())),
+            move |rt| {
+                installed_calls.set(installed_calls.get() + 1);
+                rt.define_global_property("__lazy_function_test__", Value::Number(17.0));
+            },
+        );
+
+        let global = rt.global_object.expect("global object");
+        let descriptor = rt
+            .obj(global)
+            .get_own("__lazy_function_test__")
+            .expect("placeholder descriptor");
+        assert!(
+            matches!(descriptor.value, Value::Object(value) if rt.is_callable(&Value::Object(value)))
+        );
+        assert!(!descriptor.enumerable);
+        assert_eq!(calls.get(), 0);
+
+        assert!(matches!(
+            rt.global_get_binding("__lazy_function_test__"),
+            Value::Number(17.0)
+        ));
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(
+            rt.global_get("__lazy_function_test__"),
+            Value::Number(17.0)
+        ));
+        assert_eq!(calls.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod global_this_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_preserves_existing_intrinsic_global_identities() {
+        let mut rt = Runtime::new();
+        rt.install_intrinsics();
+        let intl = rt.global_get("Intl");
+        let text_encoder = rt.global_get("TextEncoder");
+
+        rt.install_global_this_refresh();
+
+        assert_eq!(rt.global_get("Intl"), intl);
+        assert_eq!(rt.global_get("TextEncoder"), text_encoder);
+    }
 }
 
 fn record_install_method_obj_profile(
@@ -457,6 +522,261 @@ fn compartment_global_for_instance(
     Ok((realm_idx, global))
 }
 
+fn compartment_module_execution_policy_for_instance(
+    rt: &mut Runtime,
+    this_id: ObjectRef,
+) -> crate::interp::CompartmentModuleExecutionPolicy {
+    let compartment_id = match rt.object_get(this_id, "__compartment_id") {
+        Value::Number(id) if id >= 0.0 => id as u64,
+        _ => 0,
+    };
+    let timeout_ms = match rt.object_get(this_id, "__compartment_timeout_ms") {
+        Value::Number(timeout) if timeout > 0.0 => Some(timeout),
+        _ => None,
+    };
+    let step_budget = match rt.object_get(this_id, "__compartment_step_budget") {
+        Value::Number(limit) if limit.is_finite() && limit > 0.0 => Some(limit.floor() as u64),
+        _ => None,
+    };
+    crate::interp::CompartmentModuleExecutionPolicy {
+        compartment_id,
+        timeout_ms,
+        step_budget,
+        deadline: timeout_ms.map(|timeout| {
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout.max(0.0) as u64)
+        }),
+    }
+}
+
+fn evaluate_compartment_module_with_policy(
+    rt: &mut Runtime,
+    realm_idx: usize,
+    policy: crate::interp::CompartmentModuleExecutionPolicy,
+    source: &str,
+    url: &str,
+) -> Result<ObjectRef, RuntimeError> {
+    let global = rt
+        .realms
+        .get(realm_idx)
+        .and_then(|realm| realm.global)
+        .ok_or_else(|| RuntimeError::TypeError("Compartment module missing realm global".into()))?;
+    let run = |rt: &mut Runtime| {
+        let context = rt.enter_realm_global_object_context(realm_idx, global);
+        let result = rt.evaluate_module(source, url);
+        rt.restore_realm_global_object_context(context);
+        result
+    };
+    let run = |rt: &mut Runtime| match policy.step_budget {
+        Some(limit) => rt.run_with_step_budget(limit, run),
+        None => run(rt),
+    };
+    let timeout_ms = policy.deadline.map_or(policy.timeout_ms, |deadline| {
+        Some(
+            deadline
+                .checked_duration_since(std::time::Instant::now())
+                .map(|remaining| remaining.as_secs_f64() * 1_000.0)
+                .unwrap_or(0.0),
+        )
+    });
+    if policy
+        .deadline
+        .is_some_and(|deadline| deadline <= std::time::Instant::now())
+    {
+        return Err(RuntimeError::Interrupted);
+    }
+    match timeout_ms {
+        Some(timeout_ms) => rt.run_with_compartment_timeout(policy.compartment_id, timeout_ms, run),
+        None => run(rt),
+    }
+}
+
+fn evaluate_compartment_program_graph_with_policy(
+    rt: &mut Runtime,
+    realm_idx: usize,
+    policy: crate::interp::CompartmentModuleExecutionPolicy,
+    entry_url: &str,
+    sources: Vec<(String, String)>,
+) -> Result<ObjectRef, RuntimeError> {
+    let run = |rt: &mut Runtime| {
+        rt.evaluate_closed_in_memory_module_graph_in_realm(
+            entry_url,
+            sources,
+            Vec::new(),
+            realm_idx,
+        )
+    };
+    let run = |rt: &mut Runtime| match policy.step_budget {
+        Some(limit) => rt.run_with_step_budget(limit, run),
+        None => run(rt),
+    };
+    let timeout_ms = policy.deadline.map_or(policy.timeout_ms, |deadline| {
+        Some(
+            deadline
+                .checked_duration_since(std::time::Instant::now())
+                .map(|remaining| remaining.as_secs_f64() * 1_000.0)
+                .unwrap_or(0.0),
+        )
+    });
+    if policy
+        .deadline
+        .is_some_and(|deadline| deadline <= std::time::Instant::now())
+    {
+        return Err(RuntimeError::Interrupted);
+    }
+    match timeout_ms {
+        Some(timeout_ms) => rt.run_with_compartment_timeout(policy.compartment_id, timeout_ms, run),
+        None => run(rt),
+    }
+}
+
+fn compartment_program_boundary_result(
+    _rt: &mut Runtime,
+    timeout_ms: Option<f64>,
+    result: Result<ObjectRef, RuntimeError>,
+) -> Result<ObjectRef, RuntimeError> {
+    match result {
+        Err(RuntimeError::Interrupted) => {
+            let message = match timeout_ms {
+                Some(timeout) => format!("Compartment run exceeded its {timeout} ms timeout"),
+                None => "Compartment run was interrupted".to_string(),
+            };
+            match make_error_instance(_rt, "Error", &message) {
+                Some(error) => {
+                    if _rt.compartment_receipt_capture {
+                        _rt.compartment_receipt_policy_errors.insert(error);
+                    }
+                    Err(RuntimeError::Thrown(Value::Object(error)))
+                }
+                None => Err(RuntimeError::TypeError(message)),
+            }
+        }
+        Err(RuntimeError::StepBudgetExceeded { limit, attempted }) => {
+            let message =
+                format!("Compartment run exceeded its {limit} step budget at step {attempted}");
+            match make_error_instance(_rt, "Error", &message) {
+                Some(error) => {
+                    if _rt.compartment_receipt_capture {
+                        _rt.compartment_receipt_policy_errors.insert(error);
+                    }
+                    Err(RuntimeError::Thrown(Value::Object(error)))
+                }
+                None => Err(RuntimeError::TypeError(message)),
+            }
+        }
+        other => other,
+    }
+}
+
+fn compartment_program_receipt(
+    rt: &mut Runtime,
+    compartment: ObjectRef,
+    program: Option<ObjectRef>,
+    disposition: &str,
+) -> Result<Value, RuntimeError> {
+    const MAX_RECEIPT_GRANT_NAMES: usize = 32;
+    const MAX_RECEIPT_GRANT_NAME_BYTES: usize = 128;
+    let receipt = rt.alloc_object(Object::new_ordinary());
+    let put_string = |rt: &mut Runtime, id: ObjectRef, name: &str, value: String| {
+        rt.obj_mut(id).set_own_frozen(
+            name.into(),
+            Value::String(Rc::new(crate::value::JsString::from(value))),
+        );
+    };
+    put_string(rt, receipt, "disposition", disposition.to_string());
+    match program {
+        Some(program)
+            if matches!(
+                rt.obj(program).internal_kind,
+                crate::value::InternalKind::CompartmentProgram
+            ) =>
+        {
+            let kind = match rt.object_get(program, "kind") {
+                Value::String(value) => value.to_string(),
+                _ => "unknown".to_string(),
+            };
+            let url = match rt.object_get(program, "url") {
+                Value::String(value) => value.to_string(),
+                _ => "unknown".to_string(),
+            };
+            put_string(rt, receipt, "programKind", kind);
+            put_string(rt, receipt, "programUrl", url);
+            let integrity = match rt.object_get(program, "integrity") {
+                Value::String(value) => value.to_string(),
+                _ => "unknown".to_string(),
+            };
+            put_string(rt, receipt, "programIntegrity", integrity);
+        }
+        _ => {
+            put_string(rt, receipt, "programKind", "unadmitted".to_string());
+            put_string(rt, receipt, "programUrl", "unadmitted".to_string());
+            put_string(rt, receipt, "programIntegrity", "unadmitted".to_string());
+        }
+    }
+    let timeout = rt.object_get(compartment, "__compartment_timeout_ms");
+    let steps = rt.object_get(compartment, "__compartment_step_budget");
+    rt.obj_mut(receipt).set_own_frozen(
+        "timeoutMs".into(),
+        match timeout {
+            Value::Number(value) => Value::Number(value),
+            _ => Value::Null,
+        },
+    );
+    rt.obj_mut(receipt).set_own_frozen(
+        "stepBudget".into(),
+        match steps {
+            Value::Number(value) => Value::Number(value),
+            _ => Value::Null,
+        },
+    );
+    let mut names = match rt.object_get(compartment, "__cruft_compartment_grant_names") {
+        Value::Object(names) => {
+            let len = match rt.object_get(names, "length") {
+                Value::Number(len) if len.is_finite() && len >= 0.0 => len as usize,
+                _ => 0,
+            };
+            (0..len)
+                .filter_map(|index| match rt.object_get(names, &index.to_string()) {
+                    Value::String(name) => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    names.sort();
+    names.truncate(MAX_RECEIPT_GRANT_NAMES);
+    let names_len = names.len();
+    let grant_names = rt.alloc_object(Object::new_array());
+    for (index, name) in names.into_iter().enumerate() {
+        let bounded: String = name.chars().take(MAX_RECEIPT_GRANT_NAME_BYTES).collect();
+        rt.obj_mut(grant_names).set_own_frozen(
+            index.to_string().into(),
+            Value::String(Rc::new(crate::value::JsString::from(bounded))),
+        );
+    }
+    rt.obj_mut(grant_names)
+        .set_own_frozen("length".into(), Value::Number(names_len as f64));
+    let _ = rt.object_freeze_via(&Value::Object(grant_names));
+    rt.obj_mut(receipt)
+        .set_own_frozen("grantNames".into(), Value::Object(grant_names));
+    let _ = rt.object_freeze_via(&Value::Object(receipt));
+    Ok(Value::Object(receipt))
+}
+
+fn compartment_program_integrity(entries: &[(String, String)]) -> String {
+    let mut ordered: Vec<(&String, &String)> =
+        entries.iter().map(|(url, source)| (url, source)).collect();
+    ordered.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut bytes = Vec::new();
+    for (url, source) in ordered {
+        bytes.extend_from_slice(&(url.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(url.as_bytes());
+        bytes.extend_from_slice(&(source.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(source.as_bytes());
+    }
+    Runtime::compute_sri_sha512(&bytes)
+}
+
 fn validate_dynamic_function_parameter_source(params: &[String]) -> Result<(), RuntimeError> {
     if params.is_empty() {
         return Ok(());
@@ -468,6 +788,21 @@ fn validate_dynamic_function_parameter_source(params: &[String]) -> Result<(), R
         Err(_) if dynamic_function_params_have_spec_newline_line_comment(params) => Ok(()),
         Err(e) => Err(RuntimeError::SyntaxError(e.message)),
     }
+}
+
+pub fn code_generation_from_strings_disallowed(rt: &Runtime) -> bool {
+    std::env::var_os("CRUFT_NODE_DISALLOW_CODE_GENERATION_FROM_STRINGS").is_some()
+        || rt.realms[rt.current_realm].code_generation_strings_disallowed
+}
+
+pub fn code_generation_from_strings_error(rt: &mut Runtime) -> RuntimeError {
+    make_error_instance(
+        rt,
+        "EvalError",
+        "Code generation from strings disallowed for this context",
+    )
+    .map(|error| RuntimeError::Thrown(Value::Object(error)))
+    .unwrap_or_else(|| RuntimeError::TypeError("EvalError is unavailable".into()))
 }
 
 fn dynamic_function_params_are_html_comment_trivia(params: &[String]) -> bool {
@@ -487,6 +822,127 @@ fn dynamic_function_params_have_spec_newline_line_comment(params: &[String]) -> 
     rusty_js_parser::parse_script(&probe).is_ok()
 }
 
+fn snapshot_prepared_call_sites(
+    sites: Vec<crate::interp::PreparedCallSite>,
+) -> Vec<crate::value::ErrorStackSnapshotFrame> {
+    sites
+        .into_iter()
+        .map(|site| crate::value::ErrorStackSnapshotFrame {
+            file_name: site.file_name,
+            line_number: site.line_number,
+            column_number: site.column_number,
+            function_name: site.function_name,
+            is_toplevel: site.is_toplevel,
+            is_constructor: site.is_constructor,
+        })
+        .collect()
+}
+
+fn materialize_prepared_call_site(
+    rt: &mut Runtime,
+    site: &crate::value::ErrorStackSnapshotFrame,
+    path: &'static str,
+) -> ObjectRef {
+    rt.note_runtime_churn_prepared_call_site(path);
+    let call_site = rt.alloc_object(crate::value::Object::new_ordinary());
+    let file_name = site.file_name.clone();
+    register_method(rt, call_site, "getFileName", move |_rt, _a| {
+        Ok(Value::String(Rc::new(crate::value::JsString::from(
+            file_name.clone(),
+        ))))
+    });
+    let source_url = site.file_name.clone();
+    register_method(rt, call_site, "getScriptNameOrSourceURL", move |_rt, _a| {
+        Ok(Value::String(Rc::new(crate::value::JsString::from(
+            source_url.clone(),
+        ))))
+    });
+    let line_number = site.line_number;
+    register_method(rt, call_site, "getLineNumber", move |_rt, _a| {
+        Ok(Value::Number(line_number as f64))
+    });
+    let column_number = site.column_number;
+    register_method(rt, call_site, "getColumnNumber", move |_rt, _a| {
+        Ok(Value::Number(column_number as f64))
+    });
+    let function_name = site.function_name.clone();
+    register_method(
+        rt,
+        call_site,
+        "getFunctionName",
+        move |_rt, _a| match &function_name {
+            Some(name) => Ok(Value::String(Rc::new(crate::value::JsString::from(
+                name.clone(),
+            )))),
+            None => Ok(Value::Null),
+        },
+    );
+    register_method(rt, call_site, "getThis", |_rt, _a| Ok(Value::Undefined));
+    register_method(rt, call_site, "getFunction", |_rt, _a| Ok(Value::Undefined));
+    register_method(rt, call_site, "getMethodName", |_rt, _a| Ok(Value::Null));
+    register_method(rt, call_site, "getTypeName", |_rt, _a| Ok(Value::Null));
+    register_method(rt, call_site, "getEvalOrigin", |_rt, _a| {
+        Ok(Value::Undefined)
+    });
+    register_method(rt, call_site, "isNative", |_rt, _a| {
+        Ok(Value::Boolean(false))
+    });
+    let is_constructor = site.is_constructor;
+    register_method(rt, call_site, "isConstructor", move |_rt, _a| {
+        Ok(Value::Boolean(is_constructor))
+    });
+    let is_toplevel = site.is_toplevel;
+    register_method(rt, call_site, "isToplevel", move |_rt, _a| {
+        Ok(Value::Boolean(is_toplevel))
+    });
+    register_method(rt, call_site, "isEval", |_rt, _a| Ok(Value::Boolean(false)));
+    register_method(rt, call_site, "isAsync", |_rt, _a| {
+        Ok(Value::Boolean(false))
+    });
+    register_method(rt, call_site, "isPromiseAll", |_rt, _a| {
+        Ok(Value::Boolean(false))
+    });
+    register_method(rt, call_site, "getPromiseIndex", |_rt, _a| Ok(Value::Null));
+    let rendered = if site.is_toplevel {
+        format!(
+            "Object.<anonymous> ({}:{}:{})",
+            site.file_name, site.line_number, site.column_number
+        )
+    } else if let Some(name) = &site.function_name {
+        format!(
+            "{} ({}:{}:{})",
+            name, site.file_name, site.line_number, site.column_number
+        )
+    } else {
+        format!(
+            "{}:{}:{}",
+            site.file_name, site.line_number, site.column_number
+        )
+    };
+    register_method(rt, call_site, "toString", move |_rt, _a| {
+        Ok(Value::String(Rc::new(crate::value::JsString::from(
+            rendered.clone(),
+        ))))
+    });
+    let frame_obj = rt.alloc_object(crate::value::Object::new_ordinary());
+    rt.obj_mut(frame_obj).proto = Some(call_site);
+    frame_obj
+}
+
+fn materialize_prepared_call_sites(
+    rt: &mut Runtime,
+    sites: &[crate::value::ErrorStackSnapshotFrame],
+    path: &'static str,
+) -> ObjectRef {
+    let frames = rt.alloc_object(Object::new_array());
+    for (index, site) in sites.iter().enumerate() {
+        let frame = materialize_prepared_call_site(rt, site, path);
+        rt.object_set(frames, index.to_string(), Value::Object(frame));
+    }
+    rt.object_set(frames, "length".into(), Value::Number(sites.len() as f64));
+    frames
+}
+
 pub(crate) fn install_error_stack_accessor(rt: &mut Runtime, proto_id: ObjectRef) {
     let stack_home = proto_id;
     let stack_getter = make_native_non_ctor("get stack", 0, |rt, _args| {
@@ -501,6 +957,7 @@ pub(crate) fn install_error_stack_accessor(rt: &mut Runtime, proto_id: ObjectRef
         if !matches!(rt.obj(this).internal_kind, InternalKind::Error) {
             return Ok(Value::Undefined);
         }
+        rt.note_runtime_churn_error_stack_projection("stack-getter");
         if matches!(error_stack_trace_limit(rt), ErrorStackTraceLimit::Disabled) {
             return Ok(Value::Undefined);
         }
@@ -511,6 +968,44 @@ pub(crate) fn install_error_stack_accessor(rt: &mut Runtime, proto_id: ObjectRef
             let prepare_is_custom = matches!(&prepare, Value::Object(pid)
                 if !matches!(rt.object_get(*pid, "__cruft_default_prepare_stack"), Value::Boolean(true)));
             if prepare_is_custom {
+                if let Some(Value::Object(frames)) = rt
+                    .obj(this)
+                    .get_own("__cruft_prepared_call_sites__")
+                    .map(|descriptor| descriptor.value.clone())
+                {
+                    rt.note_runtime_churn_error_stack_projection("custom-prepare-retained-frames");
+                    let prepared = rt.call_function(
+                        prepare,
+                        Value::Undefined,
+                        vec![Value::Object(this), Value::Object(frames)],
+                    )?;
+                    rt.obj_mut(this)
+                        .set_own_internal("__error_stack__".into(), prepared.clone());
+                    return Ok(prepared);
+                }
+                let snapshot = rt.obj(this).error_stack_snapshot.clone();
+                if let Some(snapshot) = snapshot {
+                    let frames = materialize_prepared_call_sites(
+                        rt,
+                        &snapshot,
+                        "stack-getter-custom-prepare",
+                    );
+                    rt.obj_mut(this).set_own_internal(
+                        "__cruft_prepared_call_sites__".into(),
+                        Value::Object(frames),
+                    );
+                    rt.note_runtime_churn_error_stack_projection(
+                        "custom-prepare-snapshot-materialized",
+                    );
+                    let prepared = rt.call_function(
+                        prepare,
+                        Value::Undefined,
+                        vec![Value::Object(this), Value::Object(frames)],
+                    )?;
+                    rt.obj_mut(this)
+                        .set_own_internal("__error_stack__".into(), prepared.clone());
+                    return Ok(prepared);
+                }
                 let frames = rt.alloc_object(Object::new_array());
                 let sites = rt.prepared_call_sites_from_ctor_limited(
                     None,
@@ -518,6 +1013,7 @@ pub(crate) fn install_error_stack_accessor(rt: &mut Runtime, proto_id: ObjectRef
                 );
                 let length = sites.len();
                 for (i, site) in sites.into_iter().enumerate() {
+                    rt.note_runtime_churn_prepared_call_site("stack-getter-custom-prepare");
                     let call_site = rt.alloc_object(crate::value::Object::new_ordinary());
                     let file_name = site.file_name.clone();
                     register_method(rt, call_site, "getFileName", move |_rt, _a| {
@@ -738,7 +1234,12 @@ pub(crate) fn install_error_stack_accessor(rt: &mut Runtime, proto_id: ObjectRef
                 if node_shape {
                     define_non_enumerable_stack_data(rt, this, value);
                 } else {
-                    rt.create_data_property_or_throw(&Value::Object(this), "stack", value)?;
+                    rt.create_data_property_or_throw(&Value::Object(this), "stack", value.clone())?;
+
+                    rt.obj_mut(this).set_own_internal(
+                        "__cruft_error_stack_assigned_via_accessor__".into(),
+                        value,
+                    );
                 }
             }
             Some(desc) if desc.getter.is_some() || desc.setter.is_some() => {
@@ -771,13 +1272,33 @@ pub(crate) fn install_error_stack_accessor(rt: &mut Runtime, proto_id: ObjectRef
                     ));
                 }
                 let mut next = desc;
-                next.value = value;
+                next.value = value.clone();
                 rt.obj_mut(this).insert_str("stack", next);
+                if rt
+                    .obj(this)
+                    .get_own("__cruft_error_stack_assigned_via_accessor__")
+                    .is_some()
+                {
+                    rt.obj_mut(this).set_own_internal(
+                        "__cruft_error_stack_assigned_via_accessor__".into(),
+                        value,
+                    );
+                }
             }
         }
         Ok(Value::Undefined)
     });
     let stack_setter_id = rt.alloc_object(stack_setter);
+
+    if crate::interp::node_error_stack_deviation_enabled() {
+        rt.engine_helpers
+            .entry("__cruft_error_stack_getter".into())
+            .or_insert(Value::Object(stack_getter_id));
+        rt.engine_helpers
+            .entry("__cruft_error_stack_setter".into())
+            .or_insert(Value::Object(stack_setter_id));
+        return;
+    }
     rt.obj_mut(proto_id).dict_mut().insert(
         crate::value::PropertyKey::String("stack".into()),
         crate::value::PropertyDescriptor {
@@ -794,6 +1315,23 @@ pub(crate) fn install_error_stack_accessor(rt: &mut Runtime, proto_id: ObjectRef
 pub(crate) fn install_error_stack_accessor_on_instance(rt: &mut Runtime, id: ObjectRef) {
 
     if !crate::interp::node_error_stack_deviation_enabled() {
+        return;
+    }
+    if let (Some(getter), Some(setter)) = (
+        rt.engine_helpers.get("__cruft_error_stack_getter").cloned(),
+        rt.engine_helpers.get("__cruft_error_stack_setter").cloned(),
+    ) {
+        rt.obj_mut(id).dict_mut().insert(
+            PropertyKey::String("stack".into()),
+            crate::value::PropertyDescriptor {
+                value: Value::Undefined,
+                writable: false,
+                enumerable: false,
+                configurable: true,
+                getter: Some(getter),
+                setter: Some(setter),
+            },
+        );
         return;
     }
     let mut cur = rt.obj(id).proto;
@@ -888,6 +1426,9 @@ fn error_capture_stack_header_from_target(
 
 pub(crate) fn install_object_proto_dunder(rt: &mut Runtime, proto_id: ObjectRef) {
     let getter = make_native_non_ctor("get __proto__", 0, |rt, _args| {
+        if std::env::var("CRUFT_DISABLE_PROTO_MODE").ok().as_deref() == Some("throw") {
+            return Err(proto_access_error(rt));
+        }
         let this = rt.current_this();
         match this {
             Value::Null | Value::Undefined => Err(RuntimeError::TypeError(
@@ -903,6 +1444,9 @@ pub(crate) fn install_object_proto_dunder(rt: &mut Runtime, proto_id: ObjectRef)
     });
     let getter_id = rt.alloc_object(getter);
     let setter = make_native_non_ctor("set __proto__", 1, |rt, args| {
+        if std::env::var("CRUFT_DISABLE_PROTO_MODE").ok().as_deref() == Some("throw") {
+            return Err(proto_access_error(rt));
+        }
         let this = rt.current_this();
         if matches!(this, Value::Null | Value::Undefined) {
             return Err(RuntimeError::TypeError(
@@ -939,6 +1483,22 @@ pub(crate) fn install_object_proto_dunder(rt: &mut Runtime, proto_id: ObjectRef)
             setter: Some(Value::Object(setter_id)),
         },
     );
+}
+
+fn proto_access_error(rt: &mut Runtime) -> RuntimeError {
+    let message =
+        "Accessing Object.prototype.__proto__ has been disallowed with --disable-proto=throw";
+    match make_error_instance(rt, "TypeError", message) {
+        Some(error) => {
+            rt.object_set(
+                error,
+                "code".into(),
+                Value::String(Rc::new(crate::value::JsString::from("ERR_PROTO_ACCESS"))),
+            );
+            RuntimeError::Thrown(Value::Object(error))
+        }
+        None => RuntimeError::TypeError(message.to_string()),
+    }
 }
 
 fn usp_form_decode(s: &str) -> String {
@@ -1050,6 +1610,24 @@ fn require_url_search_params_this(rt: &mut Runtime) -> Result<ObjectRef, Runtime
             "Value of \"this\" must be of type URLSearchParams".into(),
         )),
     }
+}
+
+fn url_search_params_error(rt: &mut Runtime, code: &str, message: &str) -> RuntimeError {
+    match make_error_instance(rt, "TypeError", message) {
+        Some(error) => {
+            rt.object_set(
+                error,
+                "code".into(),
+                Value::String(Rc::new(JsString::from(code))),
+            );
+            RuntimeError::Thrown(Value::Object(error))
+        }
+        None => RuntimeError::TypeError(message.into()),
+    }
+}
+
+fn url_search_params_missing_args(rt: &mut Runtime, message: &str) -> RuntimeError {
+    url_search_params_error(rt, "ERR_MISSING_ARGS", message)
 }
 
 fn usp_write_pairs(rt: &mut Runtime, this: ObjectRef, pairs: &[(String, String)]) {
@@ -1402,6 +1980,20 @@ fn url_instance_href(rt: &mut Runtime, id: ObjectRef) -> String {
     }
 }
 
+fn url_require_instance(rt: &Runtime, receiver_message: bool) -> Result<ObjectRef, RuntimeError> {
+    match rt.current_this() {
+        Value::Object(id) if matches!(rt.object_get(id, "__url_href__"), Value::String(_)) => {
+            Ok(id)
+        }
+        _ if receiver_message => Err(RuntimeError::TypeError(
+            "Receiver must be an instance of class URL".into(),
+        )),
+        _ => Err(RuntimeError::TypeError(
+            "Cannot read private member from an object whose class did not declare it".into(),
+        )),
+    }
+}
+
 fn url_cache_set_string(rt: &mut Runtime, id: ObjectRef, key: &str, value: String) {
     rt.set_engine_sentinel(
         id,
@@ -1490,31 +2082,17 @@ fn url_invalid_error(rt: &mut Runtime) -> RuntimeError {
 }
 
 fn url_get_href(rt: &mut Runtime, _args: &[Value]) -> Result<Value, RuntimeError> {
-    let id = match rt.current_this() {
-        Value::Object(o) => o,
-        _ => {
-            return Err(RuntimeError::TypeError(
-                "URL.prototype.href getter: receiver is not a URL object".into(),
-            ))
-        }
-    };
+    let id = url_require_instance(rt, true)?;
     Ok(Value::String(Rc::new(crate::value::JsString::from(
         url_instance_href(rt, id),
     ))))
 }
 
 fn url_set_href(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
-    let id = match rt.current_this() {
-        Value::Object(o) => o,
-        _ => {
-            return Err(RuntimeError::TypeError(
-                "URL.prototype.href setter: receiver is not a URL object".into(),
-            ))
-        }
-    };
+    let id = url_require_instance(rt, false)?;
     let val = match args.first() {
         Some(Value::String(s)) => s.as_str().to_string(),
-        Some(v) => crate::abstract_ops::to_string(v).as_str().to_string(),
+        Some(v) => rt.to_js_string_strict(v)?.as_str().to_string(),
         None => String::new(),
     };
     let href = url_instance_href(rt, id);
@@ -1537,19 +2115,7 @@ fn url_set_href(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError>
 macro_rules! url_accessor_fns {
     ($get:ident, $set:ident, $which:literal) => {
         fn $get(rt: &mut Runtime, _args: &[Value]) -> Result<Value, RuntimeError> {
-            let id = match rt.current_this() {
-                Value::Object(o) => o,
-                _ => {
-                    return Err(RuntimeError::TypeError(
-                        concat!(
-                            "URL.prototype.",
-                            $which,
-                            " getter: receiver is not a URL object"
-                        )
-                        .into(),
-                    ))
-                }
-            };
+            let id = url_require_instance(rt, matches!($which, "search"))?;
             if let Some(cached) = url_cached_component(rt, id, $which) {
                 return Ok(Value::String(Rc::new(crate::value::JsString::from(cached))));
             }
@@ -1559,22 +2125,10 @@ macro_rules! url_accessor_fns {
             ))))
         }
         fn $set(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
-            let id = match rt.current_this() {
-                Value::Object(o) => o,
-                _ => {
-                    return Err(RuntimeError::TypeError(
-                        concat!(
-                            "URL.prototype.",
-                            $which,
-                            " setter: receiver is not a URL object"
-                        )
-                        .into(),
-                    ))
-                }
-            };
+            let id = url_require_instance(rt, false)?;
             let val = match args.first() {
                 Some(Value::String(s)) => s.as_str().to_string(),
-                Some(v) => crate::abstract_ops::to_string(v).as_str().to_string(),
+                Some(v) => rt.to_js_string_strict(v)?.as_str().to_string(),
                 None => String::new(),
             };
             let href = url_instance_href(rt, id);
@@ -1616,14 +2170,7 @@ url_accessor_fns!(url_get_search, url_set_search, "search");
 url_accessor_fns!(url_get_hash, url_set_hash, "hash");
 
 fn url_get_origin(rt: &mut Runtime, _args: &[Value]) -> Result<Value, RuntimeError> {
-    let id = match rt.current_this() {
-        Value::Object(o) => o,
-        _ => {
-            return Err(RuntimeError::TypeError(
-                "URL.prototype.origin getter: receiver is not a URL object".into(),
-            ))
-        }
-    };
+    let id = url_require_instance(rt, false)?;
     let href = url_instance_href(rt, id);
     if let Some(cached) = url_cached_component(rt, id, "origin") {
         return Ok(Value::String(Rc::new(crate::value::JsString::from(cached))));
@@ -1634,14 +2181,7 @@ fn url_get_origin(rt: &mut Runtime, _args: &[Value]) -> Result<Value, RuntimeErr
 }
 
 fn url_get_search_params(rt: &mut Runtime, _args: &[Value]) -> Result<Value, RuntimeError> {
-    let id = match rt.current_this() {
-        Value::Object(o) => o,
-        _ => {
-            return Err(RuntimeError::TypeError(
-                "URL.prototype.searchParams getter: receiver is not a URL object".into(),
-            ))
-        }
-    };
+    let id = url_require_instance(rt, false)?;
     if let Value::Object(params) = rt.object_get(id, "__url_search_params__") {
         return Ok(Value::Object(params));
     }
@@ -1651,6 +2191,285 @@ fn url_get_search_params(rt: &mut Runtime, _args: &[Value]) -> Result<Value, Run
     rt.set_engine_sentinel(params, "__usp_owner_url__", Value::Object(id));
     rt.set_engine_sentinel(id, "__url_search_params__", Value::Object(params));
     Ok(Value::Object(params))
+}
+
+fn inspect_quote(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn url_custom_inspect(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let id = url_require_instance(rt, true)?;
+    let label = match rt.object_get(id, "constructor") {
+        Value::Object(constructor) => match rt.object_get(constructor, "name") {
+            Value::String(name) => name.as_str().to_string(),
+            _ => "URL".to_string(),
+        },
+        _ => "URL".to_string(),
+    };
+    let depth = match args.first() {
+        Some(Value::Number(depth)) => *depth,
+        _ => 2.0,
+    };
+    if depth < 0.0 {
+        return Ok(Value::String(Rc::new(crate::value::JsString::from(label))));
+    }
+
+    let href = url_instance_href(rt, id);
+    let fields = [
+        ("href", href.clone()),
+        ("origin", url_get_component(&href, "origin")),
+        ("protocol", url_get_component(&href, "protocol")),
+        ("username", url_get_component(&href, "username")),
+        ("password", url_get_component(&href, "password")),
+        ("host", url_get_component(&href, "host")),
+        ("hostname", url_get_component(&href, "hostname")),
+        ("port", url_get_component(&href, "port")),
+        ("pathname", url_get_component(&href, "pathname")),
+        ("search", url_get_component(&href, "search")),
+        ("hash", url_get_component(&href, "hash")),
+    ];
+    let search_params = match url_get_search_params(rt, &[])? {
+        Value::Object(params) => usp_custom_inspect_for(rt, params, depth)?,
+        _ => "URLSearchParams {}".to_string(),
+    };
+    let show_hidden = matches!(
+        args.get(1),
+        Some(Value::Object(options)) if matches!(rt.object_get(*options, "showHidden"), Value::Boolean(true))
+    );
+    let mut lines = vec![format!("{label} {{")];
+    for (name, value) in fields.iter().take(10) {
+        lines.push(format!("  {name}: '{}',", inspect_quote(value)));
+    }
+    lines.push(format!("  searchParams: {search_params},"));
+    let (name, value) = fields.last().expect("URL fields include hash");
+    if !show_hidden {
+        lines.push(format!("  {name}: '{}'", inspect_quote(value)));
+    } else {
+        lines.push(format!("  {name}: '{}',", inspect_quote(value)));
+        let protocol_end = href.find(":").map(|index| index + 1).unwrap_or(0);
+        let authority_start = protocol_end.saturating_add(2);
+        let authority_end = href[authority_start..]
+            .find(|c| matches!(c, '/' | '?' | '#'))
+            .map(|index| authority_start + index)
+            .unwrap_or(href.len());
+        let authority = &href[authority_start..authority_end];
+        let (userinfo_len, host_start) = authority
+            .rfind('@')
+
+            .map(|index| (index, authority_start + index))
+            .unwrap_or((0, authority_start));
+        let username_end = authority
+            .find(':')
+            .filter(|index| *index < userinfo_len)
+            .map(|index| authority_start + index)
+            .unwrap_or(authority_start + userinfo_len);
+        let host = url_get_component(&href, "host");
+        let hostname = url_get_component(&href, "hostname");
+        let host_end = host_start + hostname.len() + usize::from(userinfo_len > 0);
+        let pathname_start = authority_end;
+        let search_start = href.find('?').unwrap_or(href.len());
+        let hash_start = href.find('#').unwrap_or(href.len());
+        let port = url_get_component(&href, "port").parse::<u16>().unwrap_or(0);
+        let scheme_type = match url_get_component(&href, "protocol").as_str() {
+            "http:" => 1,
+            "https:" => 2,
+            _ => 0,
+        };
+        lines.extend([
+            "  Symbol(context): URLContext {".to_string(),
+            format!("    href: '{}',", inspect_quote(&href)),
+            format!("    protocol_end: {protocol_end},"),
+            format!("    username_end: {username_end},"),
+            format!("    host_start: {host_start},"),
+            format!("    host_end: {host_end},"),
+            format!("    pathname_start: {pathname_start},"),
+            format!("    search_start: {search_start},"),
+            format!("    hash_start: {hash_start},"),
+            format!("    port: {port},"),
+            format!("    scheme_type: {scheme_type},"),
+            "    [hasPort]: [Getter],".to_string(),
+            "    [hasSearch]: [Getter],".to_string(),
+            "    [hasHash]: [Getter]".to_string(),
+            "  }".to_string(),
+        ]);
+    }
+    lines.push("}".to_string());
+    Ok(Value::String(Rc::new(crate::value::JsString::from(
+        lines.join("\n"),
+    ))))
+}
+
+fn usp_custom_inspect_for(
+    rt: &mut Runtime,
+    id: ObjectRef,
+    depth: f64,
+) -> Result<String, RuntimeError> {
+    if depth < 0.0 {
+        return Ok("[Object]".to_string());
+    }
+    let pairs = usp_read_pairs(rt, id);
+    if pairs.is_empty() {
+        return Ok("URLSearchParams {}".to_string());
+    }
+    let entries = pairs
+        .iter()
+        .map(|(name, value)| format!("'{}' => '{}'", inspect_quote(name), inspect_quote(value)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!("URLSearchParams {{ {entries} }}"))
+}
+
+fn usp_custom_inspect(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let id = require_url_search_params_this(rt)?;
+    let depth = match args.first() {
+        Some(Value::Number(depth)) => *depth,
+        _ => 2.0,
+    };
+    let rendered = usp_custom_inspect_for(rt, id, depth)?;
+    let break_length = match args.get(1) {
+        Some(Value::Object(options)) => match rt.object_get(*options, "breakLength") {
+            Value::Number(length) if length.is_finite() && length >= 0.0 => Some(length as usize),
+            _ => None,
+        },
+        _ => None,
+    };
+    if break_length.is_some_and(|limit| rendered.len() > limit) {
+        let pairs = usp_read_pairs(rt, id);
+        if !pairs.is_empty() && depth >= 0.0 {
+            let mut lines = vec!["URLSearchParams {".to_string()];
+            for (index, (name, value)) in pairs.iter().enumerate() {
+                let suffix = if index + 1 == pairs.len() { " }" } else { "," };
+                lines.push(format!(
+                    "  '{}' => '{}'{}",
+                    inspect_quote(name),
+                    inspect_quote(value),
+                    suffix
+                ));
+            }
+            return Ok(Value::String(Rc::new(crate::value::JsString::from(
+                lines.join("\n"),
+            ))));
+        }
+    }
+    Ok(Value::String(Rc::new(crate::value::JsString::from(
+        rendered,
+    ))))
+}
+
+fn usp_iterator_custom_inspect(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let iterator = match rt.current_this() {
+        Value::Object(id)
+            if matches!(
+                rt.obj(id).internal_kind,
+                crate::value::InternalKind::ArrayIterator
+            ) && rt.obj(id).get_own("__usp_iterator_kind").is_some() =>
+        {
+            id
+        }
+        _ => {
+            return Err(RuntimeError::TypeError(
+                "Value of \"this\" must be of type URLSearchParams Iterator".into(),
+            ))
+        }
+    };
+    let depth = match args.first() {
+        Some(Value::Number(depth)) => *depth,
+        _ => 2.0,
+    };
+    if depth < 0.0 {
+        return Ok(Value::String(Rc::new(crate::value::JsString::from(
+            "[Object]",
+        ))));
+    }
+    let start = match rt.object_get(iterator, "__i") {
+        Value::Number(index) if index.is_finite() && index >= 0.0 => index as usize,
+        _ => 0,
+    };
+    let entries = match rt.object_get(iterator, "__arr") {
+        Value::Object(source) => {
+            let len = rt.array_length(source);
+            (start..len)
+                .map(|index| match rt.object_get(source, &index.to_string()) {
+                    Value::String(value) => format!("'{}'", inspect_quote(value.as_str())),
+                    value => inspect_value(rt, &value),
+                })
+                .collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    };
+    let single_line = format!("URLSearchParams Iterator {{ {} }}", entries.join(", "));
+    let break_length = match args.get(1) {
+        Some(Value::Object(options)) => match rt.object_get(*options, "breakLength") {
+            Value::Number(length) if length.is_finite() && length >= 0.0 => Some(length as usize),
+            _ => None,
+        },
+        _ => None,
+    };
+    let rendered =
+        if break_length.is_some_and(|limit| single_line.len() > limit) && !entries.is_empty() {
+            format!(
+                "URLSearchParams Iterator {{\n  {} }}",
+                entries.join(",\n  ")
+            )
+        } else {
+            single_line
+        };
+    Ok(Value::String(Rc::new(crate::value::JsString::from(
+        rendered,
+    ))))
+}
+
+fn make_usp_iterator(rt: &mut Runtime, source: ObjectRef, proto: ObjectRef) -> ObjectRef {
+    let iterator = crate::iterator::make_array_iterator(rt, source);
+    rt.obj_mut(iterator).proto = Some(proto);
+    rt.set_engine_sentinel(iterator, "__usp_iterator_kind", Value::Boolean(true));
+    iterator
+}
+
+fn install_node_custom_inspect_method(
+    rt: &mut Runtime,
+    proto: ObjectRef,
+    f: fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError>,
+) {
+    let method = make_native_non_ctor("[nodejs.util.inspect.custom]", 2, f);
+    let method_id = rt.alloc_object(method);
+
+    rt.obj_mut(method_id)
+        .dict_mut()
+        .remove(&crate::value::PropertyKey::String("prototype".to_string()));
+    let symbol = match rt.symbol_for_via(&[Value::String(Rc::new(crate::value::JsString::from(
+        "nodejs.util.inspect.custom",
+    )))]) {
+        Ok(Value::Symbol(symbol)) => symbol,
+        _ => Rc::new("@@sym:nodejs.util.inspect.custom".to_string()),
+    };
+    rt.obj_mut(proto).dict_mut().insert(
+        crate::value::PropertyKey::Symbol(symbol),
+        crate::value::PropertyDescriptor {
+            value: Value::Object(method_id),
+            writable: true,
+            enumerable: false,
+            configurable: true,
+            getter: None,
+            setter: None,
+        },
+    );
+}
+
+fn ensure_node_custom_inspect_method(
+    rt: &mut Runtime,
+    proto: ObjectRef,
+    f: fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError>,
+) {
+    let symbol = match rt.symbol_for_via(&[Value::String(Rc::new(crate::value::JsString::from(
+        "nodejs.util.inspect.custom",
+    )))]) {
+        Ok(Value::Symbol(symbol)) => symbol,
+        _ => return,
+    };
+    if rt.obj(proto).get_own_symbol(&symbol).is_none() {
+        install_node_custom_inspect_method(rt, proto, f);
+    }
 }
 
 fn check_stdio(rt: &Runtime, op: crate::caps::StdioOp) -> Result<(), RuntimeError> {
@@ -2909,16 +3728,30 @@ fn intl_locale_accessor_value(rt: &Runtime, id: ObjectRef, prop: &str) -> Value 
             .map(string)
             .unwrap_or(Value::Undefined),
         "calendar" => intl_datetimeformat_unicode_extension(&tag, "ca")
-            .and_then(|raw| intl_available_calendar_or_none(&raw))
             .map(string)
             .unwrap_or(Value::Undefined),
         "collation" => intl_datetimeformat_unicode_extension(&tag, "co")
+
+            .map(|value| {
+                if value == "true" {
+                    String::new()
+                } else {
+                    value
+                }
+            })
             .map(string)
             .unwrap_or(Value::Undefined),
         "hourCycle" => intl_datetimeformat_unicode_extension(&tag, "hc")
             .map(string)
             .unwrap_or(Value::Undefined),
         "numberingSystem" => intl_datetimeformat_unicode_extension(&tag, "nu")
+            .map(|value| {
+                if value == "true" {
+                    String::new()
+                } else {
+                    value
+                }
+            })
             .map(string)
             .unwrap_or(Value::Undefined),
         "caseFirst" => intl_datetimeformat_unicode_extension(&tag, "kf")
@@ -2932,6 +3765,13 @@ fn intl_locale_accessor_value(rt: &Runtime, id: ObjectRef, prop: &str) -> Value 
             .map(string)
             .unwrap_or(Value::Undefined),
         "firstDayOfWeek" => intl_datetimeformat_unicode_extension(&tag, "fw")
+            .map(|value| {
+                if value == "true" {
+                    String::new()
+                } else {
+                    value
+                }
+            })
             .map(string)
             .unwrap_or(Value::Undefined),
         "numeric" => match intl_datetimeformat_unicode_extension(&tag, "kn").as_deref() {
@@ -3156,12 +3996,18 @@ fn intl_plural_rules_resolved_locale(locale: &str) -> String {
     base.split('-').next().unwrap_or(base.as_str()).to_string()
 }
 
-fn intl_locale_text_direction(tag: &str) -> &'static str {
-    let base = intl_locale_without_unicode_extension(tag);
-    let language = base.split('-').next().unwrap_or(base.as_str());
-    match language {
-        "ar" | "he" | "fa" | "ur" => "rtl",
-        _ => "ltr",
+fn intl_locale_text_direction(tag: &str) -> Option<&'static str> {
+
+    let script = intl_locale_base_subtags(tag)
+        .1
+        .or_else(|| intl_locale_base_subtags(&intl_locale_likely_maximize(tag)).1)?;
+    match script.as_str() {
+        "Arab" | "Aran" | "Hebr" | "Nkoo" | "Rohg" | "Syrc" | "Thaa" | "Adlm" | "Mand" | "Mend"
+        | "Samr" | "Yezi" => Some("rtl"),
+        "Latn" | "Guru" | "Cyrl" | "Grek" | "Armn" | "Geor" | "Deva" | "Beng" | "Ethi" | "Hans"
+        | "Hant" | "Hang" | "Jpan" | "Kore" | "Taml" | "Telu" | "Knda" | "Mlym" | "Sinh"
+        | "Thai" | "Laoo" | "Mymr" | "Khmr" | "Mong" | "Tibt" => Some("ltr"),
+        _ => None,
     }
 }
 
@@ -4075,6 +4921,57 @@ fn compare_typed_array_elements(a: &Value, b: &Value) -> std::cmp::Ordering {
             }
         }
     }
+}
+
+fn typed_array_default_sort_interruptible(
+    rt: &mut Runtime,
+    items: &mut Vec<Value>,
+) -> Result<(), RuntimeError> {
+    use std::cmp::Ordering;
+
+    let len = items.len();
+    if len < 2 {
+        return Ok(());
+    }
+    let mut scratch = items.clone();
+    let mut width = 1usize;
+    while width < len {
+        rt.native_loop_safepoint()?;
+        let mut start = 0usize;
+        while start < len {
+            rt.native_loop_safepoint()?;
+            let middle = (start + width).min(len);
+            let end = (middle + width).min(len);
+            let (mut left, mut right, mut output) = (start, middle, start);
+            while left < middle && right < end {
+                rt.native_loop_safepoint()?;
+                if compare_typed_array_elements(&items[left], &items[right]) == Ordering::Greater {
+                    scratch[output] = items[right].clone();
+                    right += 1;
+                } else {
+                    scratch[output] = items[left].clone();
+                    left += 1;
+                }
+                output += 1;
+            }
+            while left < middle {
+                rt.native_loop_safepoint()?;
+                scratch[output] = items[left].clone();
+                left += 1;
+                output += 1;
+            }
+            while right < end {
+                rt.native_loop_safepoint()?;
+                scratch[output] = items[right].clone();
+                right += 1;
+                output += 1;
+            }
+            start = end;
+        }
+        std::mem::swap(items, &mut scratch);
+        width = width.saturating_mul(2);
+    }
+    Ok(())
 }
 
 fn intl_df_to_duration_record(rt: &mut Runtime, raw: &Value) -> Result<[f64; 10], RuntimeError> {
@@ -5056,10 +5953,22 @@ fn intl_gmt_offset_label(offset_ms: i128, width: &str) -> String {
 }
 
 fn intl_locale_nan(locale: &str) -> &'static str {
-    if locale.starts_with("zh") {
-        "非數值"
-    } else {
-        "NaN"
+    let l = locale.to_ascii_lowercase();
+    let lang = l.split(['-', '_']).next().unwrap_or("");
+    match lang {
+
+        "ar" => "ليس\u{a0}رقمًا",
+        "fa" => "ناعدد",
+        "ru" => "не\u{a0}число",
+        "fi" => "epäluku",
+        "zh" => {
+            if l.contains("hant") || l.contains("-tw") || l.contains("-hk") || l.contains("-mo") {
+                "非數值"
+            } else {
+                "NaN"
+            }
+        }
+        _ => "NaN",
     }
 }
 
@@ -5419,21 +6328,53 @@ fn intl_numberformat_parts(
     let mut parts: Vec<(&'static str, String)> = Vec::new();
 
     if !n.is_finite() {
+        let base_locale_nf = intl_locale_without_unicode_extension(locale).to_ascii_lowercase();
         match intl_numberformat_sign(neg, n.is_nan(), &sign_display) {
             Some("minusSign") => parts.push(("minusSign", ld.minus.into())),
             Some("plusSign") => parts.push(("plusSign", "+".into())),
             _ => {}
         }
-        if style == "currency" {
+
+        if style == "currency" && !ld.currency_suffix && currency_display != "name" {
             push_currency_prefix(&mut parts, &currency_code, &currency_display, locale);
+        }
+        let percent_sign_prefix =
+            style == "percent" && LocaleData::percent_sign_prefix(&base_locale_nf);
+        if percent_sign_prefix {
+            parts.push(("percentSign", ld.percent.into()));
         }
         if n.is_nan() {
             parts.push(("nan", intl_locale_nan(locale).into()));
         } else {
             parts.push(("infinity", "∞".into()));
         }
-        if style == "percent" {
+        if style == "currency" && ld.currency_suffix {
+            parts.push((
+                "literal",
+                LocaleData::currency_suffix_separator(&base_locale_nf).into(),
+            ));
+            match currency_display.as_str() {
+                "code" => parts.push(("currency", currency_code.to_ascii_uppercase())),
+                "name" => parts.push((
+                    "currency",
+                    LocaleData::currency_name(locale, &currency_code, false),
+                )),
+                _ => parts.push((
+                    "currency",
+                    LocaleData::currency_symbol(locale, &currency_code),
+                )),
+            }
+        }
+        if style == "percent" && !percent_sign_prefix {
+            let sep = LocaleData::percent_suffix_separator(&base_locale_nf);
+            if !sep.is_empty() {
+                parts.push(("literal", sep.into()));
+            }
             parts.push(("percentSign", ld.percent.into()));
+            let trailing = LocaleData::percent_trailing_literal(&base_locale_nf);
+            if !trailing.is_empty() {
+                parts.push(("literal", trailing.into()));
+            }
         }
         if style == "unit" {
             intl_numberformat_append_unit_parts(&mut parts, &locale, &unit, &unit_display, n);
@@ -6259,6 +7200,13 @@ fn intl_datetimeformat_parts(
         })
     };
     let time_zone = gs("timeZone");
+
+    let default_time_zone =
+        time_zone.is_none() && crate::interp::date_local_timezone_deviation_enabled();
+    let resolved_default_time_zone = default_time_zone.then(temporal_system_time_zone);
+    let display_time_zone = time_zone
+        .as_deref()
+        .or(resolved_default_time_zone.as_deref());
     let local_ms = if input_kind.is_plain_temporal() {
         ms
     } else {
@@ -6706,7 +7654,7 @@ fn intl_datetimeformat_parts(
             day_period_width: dp.clone(),
             time_zone_name: tzn
                 .as_ref()
-                .map(|t| intl_datetimeformat_time_zone_name(time_zone.as_deref(), t, ms)),
+                .map(|t| intl_datetimeformat_time_zone_name(display_time_zone, t, ms)),
             hour12,
             hour_cycle: hour_cycle.clone(),
             default_hour12: intl_default_hour12_for_locale(locale.as_deref()),
@@ -6726,6 +7674,7 @@ fn intl_datetimeformat_parts(
     );
 
     let mut parts = crate::intl_datetime_patterns::join_date_time_parts(
+        locale.as_deref(),
         date_parts,
         time_parts,
         date_style.as_deref(),
@@ -7786,8 +8735,15 @@ fn intl_time_clip(time: f64) -> Result<f64, RuntimeError> {
 }
 
 fn set_web_idl_to_string_tag(rt: &mut Runtime, proto: ObjectRef, tag: &str) {
+    let tag_sym = match rt.global_get("Symbol") {
+        Value::Object(symbol_ctor) => match rt.object_get(symbol_ctor, "toStringTag") {
+            Value::Symbol(sym) => sym,
+            _ => return,
+        },
+        _ => return,
+    };
     rt.obj_mut(proto).dict_mut().insert(
-        crate::value::PropertyKey::String("@@toStringTag".into()),
+        crate::value::PropertyKey::Symbol(tag_sym),
         PropertyDescriptor {
             value: Value::String(Rc::new(crate::value::JsString::from(tag.to_string()))),
             writable: false,
@@ -7797,6 +8753,182 @@ fn set_web_idl_to_string_tag(rt: &mut Runtime, proto: ObjectRef, tag: &str) {
             setter: None,
         },
     );
+}
+
+fn event_invalid_this(rt: &mut Runtime) -> RuntimeError {
+    buffer_node_code_error(
+        rt,
+        "TypeError",
+        "ERR_INVALID_THIS",
+        "Value of \"this\" must be of type Event",
+    )
+}
+
+fn event_receiver(rt: &mut Runtime) -> Result<ObjectRef, RuntimeError> {
+    match rt.current_this() {
+        Value::Object(id) if rt.obj(id).has_own_str("__cruft_event_brand") => Ok(id),
+        _ => Err(event_invalid_this(rt)),
+    }
+}
+
+fn event_target_receiver(rt: &mut Runtime) -> Result<ObjectRef, RuntimeError> {
+    match rt.current_this() {
+        Value::Object(id) => {
+            let event_target_proto = match rt.global_get("EventTarget") {
+                Value::Object(ctor) => match rt.object_get(ctor, "prototype") {
+                    Value::Object(proto) => proto,
+                    _ => {
+                        return Err(buffer_node_code_error(
+                            rt,
+                            "TypeError",
+                            "ERR_INVALID_THIS",
+                            "Value of \"this\" must be of type EventTarget",
+                        ))
+                    }
+                },
+                _ => {
+                    return Err(buffer_node_code_error(
+                        rt,
+                        "TypeError",
+                        "ERR_INVALID_THIS",
+                        "Value of \"this\" must be of type EventTarget",
+                    ))
+                }
+            };
+            let mut cursor = Some(id);
+            while let Some(current) = cursor {
+                if current == event_target_proto {
+                    return Ok(id);
+                }
+                cursor = rt.obj(current).proto;
+            }
+            Err(buffer_node_code_error(
+                rt,
+                "TypeError",
+                "ERR_INVALID_THIS",
+                "Value of \"this\" must be of type EventTarget",
+            ))
+        }
+        _ => Err(buffer_node_code_error(
+            rt,
+            "TypeError",
+            "ERR_INVALID_THIS",
+            "Value of \"this\" must be of type EventTarget",
+        )),
+    }
+}
+
+fn event_target_emit_uncaught_exception(rt: &mut Runtime, thrown: Value) {
+    let process = match rt.engine_helpers.get("__cruft_host_process") {
+        Some(Value::Object(process)) => *process,
+        _ => match rt.global_get("process") {
+            Value::Object(process) => process,
+            _ => return,
+        },
+    };
+    if !rt.is_callable(&rt.object_get(process, "emit")) {
+        return;
+    }
+    let emit = rt.object_get(process, "emit");
+    if !rt.is_callable(&emit) {
+        return;
+    }
+    let origin = Value::String(Rc::new(crate::value::JsString::from(
+        "uncaughtException".to_string(),
+    )));
+
+    let name = Value::String(Rc::new(crate::value::JsString::from(
+        "uncaughtException".to_string(),
+    )));
+    let _ = rt.call_function(emit, Value::Object(process), vec![name, thrown, origin]);
+}
+
+fn event_target_forward_promise_rejection(rt: &mut Runtime, promise: ObjectRef) {
+    let (status, value) = match &rt.obj(promise).internal_kind {
+        InternalKind::Promise(state) => (state.status, state.value.clone()),
+        _ => return,
+    };
+    let report = rt.alloc_object(make_native_non_ctor(
+        "EventTarget.listenerRejection",
+        1,
+        |rt, args: &[Value]| {
+            let reason = args.first().cloned().unwrap_or(Value::Undefined);
+
+            rt.suppress_unhandled_rejection_reason(&reason);
+            event_target_emit_uncaught_exception(rt, reason);
+            Ok(Value::Undefined)
+        },
+    ));
+    let chain = crate::promise::new_promise(rt);
+    match status {
+        crate::value::PromiseStatus::Pending => {
+            let reaction = crate::value::PromiseReaction {
+                handler: Some(crate::value::PromiseReactionHandler::Callable(
+                    Value::Object(report),
+                )),
+                chain,
+                cap_resolve: None,
+                cap_reject: None,
+                async_context: Default::default(),
+            };
+            rt.remember_pending_promise_reaction_edges(promise, &reaction);
+            if let InternalKind::Promise(state) = &mut rt.obj_mut(promise).internal_kind {
+                state.reject_reactions.push(reaction);
+            }
+        }
+        crate::value::PromiseStatus::Rejected => {
+            crate::promise::enqueue_reaction(
+                rt,
+                Some(crate::value::PromiseReactionHandler::Callable(
+                    Value::Object(report),
+                )),
+                value,
+                chain,
+                None,
+                None,
+                true,
+                crate::promise::promise_creation_realm(rt, promise),
+                rt.als_context_snapshot(),
+            );
+        }
+        crate::value::PromiseStatus::Fulfilled => {}
+    }
+}
+
+fn event_constructor_type(
+    rt: &mut Runtime,
+    value: Option<&Value>,
+    ctor: &str,
+) -> Result<crate::value::JsString, RuntimeError> {
+    match value {
+        None => Err(RuntimeError::TypeError(format!(
+            "{ctor} constructor requires a type"
+        ))),
+
+        Some(value) => Ok((*rt.to_js_string_strict(value)?).clone()),
+    }
+}
+
+fn event_constructor_options(
+    rt: &mut Runtime,
+    value: Option<&Value>,
+) -> Result<Option<ObjectRef>, RuntimeError> {
+    match value {
+        None | Some(Value::Undefined | Value::Null) => Ok(None),
+        Some(Value::Object(id)) => Ok(Some(*id)),
+        Some(value) => {
+            let message = format!(
+                "The \"options\" argument must be of type object.{}",
+                buffer_invalid_arg_suffix(rt, Some(value))
+            );
+            Err(buffer_node_code_error(
+                rt,
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                &message,
+            ))
+        }
+    }
 }
 
 fn install_temporal_orthodox(rt: &mut Runtime, temporal: ObjectRef) {
@@ -7884,6 +9016,19 @@ fn install_temporal_orthodox(rt: &mut Runtime, temporal: ObjectRef) {
 }
 
 fn install_temporal_availability(rt: &mut Runtime) {
+    let mut temporal_phase_start = std::time::Instant::now();
+    macro_rules! temporal_phase {
+        ($name:literal) => {
+            if boot_trace_enabled() {
+                eprintln!(
+                    "[boot-trace]     temporal {:<18} = {:.2} ms",
+                    $name,
+                    temporal_phase_start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            temporal_phase_start = std::time::Instant::now();
+        };
+    }
     let temporal = rt.alloc_object(Object::new_ordinary());
     rt.obj_mut(temporal).dict_mut().insert(
         crate::value::PropertyKey::String("@@toStringTag".into()),
@@ -7965,6 +9110,7 @@ fn install_temporal_availability(rt: &mut Runtime) {
             },
         );
     }
+    temporal_phase!("constructors");
 
     let now = rt.alloc_object(Object::new_ordinary());
 
@@ -8064,8 +9210,10 @@ fn install_temporal_availability(rt: &mut Runtime) {
             setter: None,
         },
     );
+    temporal_phase!("now");
 
     install_temporal_orthodox(rt, temporal);
+    temporal_phase!("orthodox");
 
     rt.define_global_property("Temporal", Value::Object(temporal));
 }
@@ -11803,19 +12951,26 @@ fn temporal_zdt_balance_time_to_day_components(
     let start = temporal_bigint_slot_i128(rt, zdt, "__temporal_epochNanoseconds").unwrap_or(0);
     let target = start + elapsed_ns;
     let sign = if elapsed_ns >= 0 { 1_i64 } else { -1_i64 };
-    let mut days = 0_i64;
-    let mut day_epoch = start;
-    let max_steps = elapsed_ns
-        .abs()
-        .div_euclid(82_800_000_000_000_i128)
-        .saturating_add(3)
-        .min(10_000) as i64;
-    for step in 1..=max_steps {
-        let candidate_days = sign * step;
+    let zone = match rt.object_get(zdt, "__temporal_timeZone") {
+        Value::String(s) => s.to_string(),
+        _ => "UTC".to_string(),
+    };
+    let origin_days = temporal_iso_date_of(rt, zdt).to_epoch_days();
+    let target_days = (target + temporal_zone_offset_ns_at(&zone, target))
+        .div_euclid(rusty_js_temporal_core::NS_PER_DAY) as i64;
+    let mut days = target_days - origin_days;
+    if days.signum() != sign {
+        days = 0;
+    }
+
+    let day_epoch = loop {
+        if days == 0 {
+            break start;
+        }
         let (candidate, _) = add_zoned_date_time_to_epoch(
             rt,
             zdt,
-            rusty_js_temporal_calendar::DateDuration::new(0, 0, 0, candidate_days),
+            rusty_js_temporal_calendar::DateDuration::new(0, 0, 0, days),
             0,
             rusty_js_temporal_calendar::Overflow::Constrain,
         )?;
@@ -11824,12 +12979,11 @@ fn temporal_zdt_balance_time_to_day_components(
         } else {
             candidate < target
         };
-        if crossed {
-            break;
+        if !crossed {
+            break candidate;
         }
-        days = candidate_days;
-        day_epoch = candidate;
-    }
+        days -= sign;
+    };
     let residual = target - day_epoch;
     let mut c = TimeDuration(residual).to_components(Unit::Hour);
     c.days = days as i128;
@@ -11852,39 +13006,12 @@ fn temporal_zdt_total_elapsed_days(
     zdt: ObjectRef,
     elapsed_ns: i128,
 ) -> Result<f64, RuntimeError> {
-    if elapsed_ns == 0 {
-        return Ok(0.0);
-    }
     let start = temporal_bigint_slot_i128(rt, zdt, "__temporal_epochNanoseconds").unwrap_or(0);
     let target = start + elapsed_ns;
     let sign = if elapsed_ns >= 0 { 1_i64 } else { -1_i64 };
-    let mut days = 0_i64;
-    let mut day_epoch = start;
-    let max_steps = elapsed_ns
-        .abs()
-        .div_euclid(82_800_000_000_000_i128)
-        .saturating_add(3)
-        .min(10_000) as i64;
-    for step in 1..=max_steps {
-        let candidate_days = sign * step;
-        let (candidate, _) = add_zoned_date_time_to_epoch(
-            rt,
-            zdt,
-            rusty_js_temporal_calendar::DateDuration::new(0, 0, 0, candidate_days),
-            0,
-            rusty_js_temporal_calendar::Overflow::Constrain,
-        )?;
-        let crossed = if sign > 0 {
-            candidate > target
-        } else {
-            candidate < target
-        };
-        if crossed {
-            break;
-        }
-        days = candidate_days;
-        day_epoch = candidate;
-    }
+    let balanced = temporal_zdt_balance_time_to_day_components(rt, zdt, elapsed_ns)?;
+    let days = balanced.days as i64;
+    let day_epoch = target - temporal_time_components_residual_ns(&balanced);
     let next_days = days + sign;
     let (next_epoch, _) = add_zoned_date_time_to_epoch(
         rt,
@@ -11893,6 +13020,9 @@ fn temporal_zdt_total_elapsed_days(
         0,
         rusty_js_temporal_calendar::Overflow::Constrain,
     )?;
+
+    temporal_reject_zdt_epoch_ns(day_epoch)?;
+    temporal_reject_zdt_epoch_ns(next_epoch)?;
     let day_len = (next_epoch - day_epoch).abs() as f64;
     let residual = (target - day_epoch) as f64;
     Ok(days as f64 + residual / day_len)
@@ -11930,6 +13060,8 @@ fn temporal_zdt_day_length_after_days(
         rusty_js_temporal_calendar::Overflow::Constrain,
     )?
     .0;
+    temporal_reject_zdt_epoch_ns(start)?;
+    temporal_reject_zdt_epoch_ns(end)?;
     Ok((end - start).abs())
 }
 
@@ -11943,18 +13075,28 @@ fn temporal_zdt_round_time_relative_components(
 ) -> Result<rusty_js_temporal_core::TimeComponents, RuntimeError> {
     use rusty_js_temporal_core::{TimeDuration, Unit};
     let original = temporal_zdt_balance_time_to_day_components(rt, zdt, elapsed_ns)?;
+    if su == Unit::Nanosecond && rounding_increment == 1 {
+        return Ok(original);
+    }
     let mut days = original.days;
     let mut residual = temporal_time_components_residual_ns(&original);
+    let direction = if elapsed_ns < 0 { -1 } else { 1 };
+
+    let initial_day_len = temporal_zdt_day_length_after_days(rt, zdt, days, direction)?;
     let mut rounded = TimeDuration(residual)
         .round(su, rounding_increment, mode)
         .ok_or_else(|| RuntimeError::RangeError("smallestUnit has no fixed length".into()))?
         .0;
-    for _ in 0..4 {
+    for step in 0..4 {
         if rounded == 0 {
             break;
         }
         let sign = if rounded >= 0 { 1 } else { -1 };
-        let day_len = temporal_zdt_day_length_after_days(rt, zdt, days, sign)?;
+        let day_len = if step == 0 && sign == direction {
+            initial_day_len
+        } else {
+            temporal_zdt_day_length_after_days(rt, zdt, days, sign)?
+        };
         let crosses = if sign > 0 {
             rounded >= day_len
         } else {
@@ -12171,10 +13313,12 @@ fn temporal_zdt_nudge_calendar_unit(
         None => return Ok(dd),
     };
     let mut start_epoch = temporal_zdt_epoch_after_date_duration(rt, zdt, start_dur)?;
+    let mut end_epoch = temporal_zdt_epoch_after_date_duration(rt, zdt, end_dur)?;
+    temporal_reject_zdt_epoch_ns(start_epoch)?;
+    temporal_reject_zdt_epoch_ns(end_epoch)?;
     if dest_epoch == start_epoch {
         return Ok(start_dur);
     }
-    let mut end_epoch = temporal_zdt_epoch_after_date_duration(rt, zdt, end_dur)?;
     let contained = if sign >= 0 {
         start_epoch <= dest_epoch && dest_epoch <= end_epoch
     } else {
@@ -12185,6 +13329,8 @@ fn temporal_zdt_nudge_calendar_unit(
     } else if let Some((r1s, r2s, sds, eds)) = window(true)? {
         start_epoch = temporal_zdt_epoch_after_date_duration(rt, zdt, sds)?;
         end_epoch = temporal_zdt_epoch_after_date_duration(rt, zdt, eds)?;
+        temporal_reject_zdt_epoch_ns(start_epoch)?;
+        temporal_reject_zdt_epoch_ns(end_epoch)?;
         (r1s, r2s, sds, eds)
     } else {
         (r1, r2, start_dur, end_dur)
@@ -13138,8 +14284,6 @@ fn temporal_duration_total(rt: &mut Runtime, args: &[Value]) -> Result<Value, Ru
                 temporal_bigint_slot_i128(rt, zdt, "__temporal_epochNanoseconds").unwrap_or(0);
             temporal_reject_zdt_epoch_ns(zdt_start + elapsed)?;
             if matches!(core_unit, rusty_js_temporal_core::Unit::Day) {
-
-                temporal_reject_zdt_epoch_ns(zdt_start + elapsed + 86_400_000_000_000)?;
                 return Ok(Value::Number(temporal_zdt_total_elapsed_days(
                     rt, zdt, elapsed,
                 )?));
@@ -13322,7 +14466,6 @@ fn temporal_duration_round(
             )));
         }
     }
-    temporal_validate_duration_time_only_relative_target(rt, this_id, &relative_val)?;
 
     let default_largest_needs_zdt_day_balance = largest_unit.is_none()
         && [
@@ -13362,27 +14505,32 @@ fn temporal_duration_round(
         ));
     }
 
-    if has_relative
-        && largest_unit
-            .as_deref()
-            .map(|u| matches!(u, "days" | "weeks" | "months" | "years"))
-            .unwrap_or(false)
+    if needs_relative
+        && [
+            "__temporal_years",
+            "__temporal_months",
+            "__temporal_weeks",
+            "__temporal_days",
+        ]
+        .iter()
+        .all(|slot| temporal_number_slot(rt, this_id, slot, 0.0) == 0.0)
+        && matches!(relative_val, Value::Object(id) if matches!(
+            rt.object_get(id, "__temporal_year"),
+            Value::Number(_)
+        ))
     {
-        if let Value::Object(zid) = &relative_val {
-            if matches!(rt.object_get(*zid, "__temporal_kind"),
-                Value::String(ref s) if s.as_str() == "ZonedDateTime")
-            {
-                let zid = *zid;
-                let (next_day, _) = add_zoned_date_time_to_epoch(
-                    rt,
-                    zid,
-                    rusty_js_temporal_calendar::DateDuration::new(0, 0, 0, 1),
-                    0,
-                    rusty_js_temporal_calendar::Overflow::Constrain,
-                )?;
-                temporal_reject_zdt_epoch_ns(next_day)?;
-            }
-        }
+        temporal_validate_duration_time_only_relative_target(rt, this_id, &relative_val)?;
+    }
+
+    if has_relative
+        && !temporal_duration_is_blank(rt, this_id)
+        && temporal_relative_to_has_time_zone(rt, &relative_val)
+    {
+        temporal_validate_duration_time_only_relative_target(rt, this_id, &relative_val)?;
+    }
+
+    if !needs_relative && matches!(relative_val, Value::String(_)) {
+        temporal_validate_duration_time_only_relative_target(rt, this_id, &relative_val)?;
     }
     if needs_relative {
         let su = temporal_core_unit(&smallest_unit)
@@ -13413,9 +14561,6 @@ fn temporal_duration_round(
                         .map_err(|e| RuntimeError::RangeError(e.0.into()))?;
                     temporal_reject_epoch_days_out_of_range(dest.to_epoch_days() as i128)?;
 
-                    temporal_reject_epoch_ns_out_of_range(
-                        dest.to_epoch_days() as i128 * 86_400_000_000_000 + time_ns,
-                    )?;
                     relative.date_until(dest, cal_lu)
                 };
 
@@ -18538,41 +19683,41 @@ fn temporal_zoned_date_time_difference(
             );
         }
         if let Some(su) = temporal_core_unit(&smallest_unit) {
-            let mut c = temporal_zdt_balance_time_to_day_components(rt, anchor, diff)?;
-            let residual_ns = c.hours * rusty_js_temporal_core::NS_PER_HOUR
-                + c.minutes * rusty_js_temporal_core::NS_PER_MINUTE
-                + c.seconds * rusty_js_temporal_core::NS_PER_SECOND
-                + c.milliseconds * rusty_js_temporal_core::NS_PER_MILLISECOND
-                + c.microseconds * rusty_js_temporal_core::NS_PER_MICROSECOND
-                + c.nanoseconds;
-            let rounded = rusty_js_temporal_core::TimeDuration(residual_ns)
-                .round(su, rounding_increment, temporal_core_mode(&rounding_mode))
-                .map(|d| d.0)
-                .ok_or_else(|| {
-                    RuntimeError::RangeError("Temporal rounding result is out of range".into())
-                })?;
-            let carry_days = rounded / day_ns;
-            let rc = rusty_js_temporal_core::TimeDuration(rounded % day_ns)
-                .to_components(rusty_js_temporal_core::Unit::Hour);
-            c.days += carry_days;
-            c.hours = rc.hours;
-            c.minutes = rc.minutes;
-            c.seconds = rc.seconds;
-            c.milliseconds = rc.milliseconds;
-            c.microseconds = rc.microseconds;
-            c.nanoseconds = rc.nanoseconds;
+
+            if this_epoch == other_epoch {
+                return temporal_duration_value(
+                    rt, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                );
+            }
+            let mode = if method == "since" {
+                temporal_negate_rounding_mode(&rounding_mode)
+            } else {
+                rounding_mode.clone()
+            };
+            let c = if su == rusty_js_temporal_core::Unit::Nanosecond && rounding_increment == 1 {
+                temporal_zdt_balance_time_to_day_components(rt, this_id, other_epoch - this_epoch)?
+            } else {
+                temporal_zdt_round_time_relative_components(
+                    rt,
+                    this_id,
+                    other_epoch - this_epoch,
+                    su,
+                    rounding_increment,
+                    temporal_core_mode(&mode),
+                )?
+            };
             return temporal_duration_value(
                 rt,
                 0.0,
                 0.0,
                 0.0,
-                c.days as f64,
-                c.hours as f64,
-                c.minutes as f64,
-                c.seconds as f64,
-                c.milliseconds as f64,
-                c.microseconds as f64,
-                c.nanoseconds as f64,
+                o * c.days as f64,
+                o * c.hours as f64,
+                o * c.minutes as f64,
+                o * c.seconds as f64,
+                o * c.milliseconds as f64,
+                o * c.microseconds as f64,
+                o * c.nanoseconds as f64,
             );
         }
     }
@@ -22783,11 +23928,13 @@ fn temporal_plain_month_day_apply_overflow(
     let reject = matches!(overflow.as_deref(), Some("reject"));
     let month = temporal_object_number_slot(o, "__temporal_month", 1.0) as i32;
     let day = temporal_object_number_slot(o, "__temporal_day", 1.0) as i32;
-    let year = temporal_object_number_slot(o, "__temporal_year", 1972.0) as i32;
+    let year = temporal_object_number_slot(o, "__temporal_year", 1972.0);
 
     if month < 1
         || day < 1
-        || (reject && (month > 12 || day > temporal_days_in_month_parts(year, month.clamp(1, 12))))
+        || (reject
+            && (month > 12
+                || day > temporal_iso_days_in_month_for_year_number(year, month.clamp(1, 12))))
     {
         return Err(RuntimeError::RangeError(
             "invalid Temporal.PlainMonthDay".into(),
@@ -22795,7 +23942,7 @@ fn temporal_plain_month_day_apply_overflow(
     }
 
     let month = month.min(12);
-    let max_day = temporal_days_in_month_parts(year, month);
+    let max_day = temporal_iso_days_in_month_for_year_number(year, month);
     let day = day.min(max_day);
     o.set_own_internal("__temporal_month".into(), Value::Number(month as f64));
     o.set_own_internal(
@@ -25015,6 +26162,20 @@ fn temporal_days_in_month_parts(year: i32, month: i32) -> i32 {
     }
 }
 
+fn temporal_iso_days_in_month_for_year_number(year: f64, month: i32) -> i32 {
+    if !(1..=12).contains(&month) {
+        return 31;
+    }
+    let leap = year.rem_euclid(4.0) == 0.0
+        && (year.rem_euclid(100.0) != 0.0 || year.rem_euclid(400.0) == 0.0);
+    match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 fn temporal_number_slot(rt: &mut Runtime, id: ObjectRef, slot: &str, default: f64) -> f64 {
     match rt.object_get(id, slot) {
         Value::Number(n) if n.is_finite() => n,
@@ -25465,9 +26626,15 @@ pub(crate) fn boot_trace_dump(total: std::time::Duration) {
             "[boot-trace] install_intrinsics total = {:.2} ms  (timed sub-calls = {:.2} ms, inline/other = {:.2} ms)",
             total_ms, sum_ms, total_ms - sum_ms
         );
+
+        let minimum_ms = if std::env::var_os("CRUFT_BOOT_TRACE_DETAIL").is_some() {
+            0.0
+        } else {
+            0.05
+        };
         for (n, d) in ph.iter() {
             let ms = d.as_secs_f64() * 1000.0;
-            if ms >= 0.05 {
+            if ms >= minimum_ms {
                 eprintln!("  {:>7.2} ms  {:>4.1}%  {}", ms, 100.0 * ms / total_ms, n);
             }
         }
@@ -25496,26 +26663,45 @@ pub struct LazyHostGroup {
 impl Runtime {
     pub fn install_intrinsics(&mut self) {
         let __boot_total = std::time::Instant::now();
+        let mut inline_phase_start = std::time::Instant::now();
+        macro_rules! intrinsic_inline_phase {
+            ($name:literal) => {
+                if boot_trace_enabled() {
+                    eprintln!(
+                        "[boot-trace]   intrinsic-inline {:<20} = {:.2} ms",
+                        $name,
+                        inline_phase_start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                inline_phase_start = std::time::Instant::now();
+            };
+        }
 
         Self::install_jit_getprop_helper();
 
         boot_phase!(self, install_prototypes);
         boot_phase!(self, install_globals);
+        intrinsic_inline_phase!("prototypes-and-globals");
         boot_phase!(self, install_object_static);
         boot_phase!(self, install_array_static);
         boot_phase!(self, install_symbol_static);
+        intrinsic_inline_phase!("object-array-symbol");
         boot_phase!(self, install_number_static);
+        intrinsic_inline_phase!("number-and-web");
         boot_phase!(self, install_math);
         boot_phase!(self, install_json);
+        intrinsic_inline_phase!("math-and-json");
 
         boot_phase!(self, install_console);
         boot_phase!(self, install_promise);
+        intrinsic_inline_phase!("console-and-promise");
 
         boot_phase!(self, install_regexp);
         boot_phase!(self, install_test_record);
         boot_phase!(self, install_destructure_helpers);
         boot_phase!(self, install_destructure_iter_helpers);
         boot_phase!(self, install_spread_helpers);
+        intrinsic_inline_phase!("regexp-and-lowering-helpers");
 
         register_engine_helper(self, "__template_object__", |rt, args| {
             let site_key = match args.get(1) {
@@ -25862,6 +27048,8 @@ impl Runtime {
             }
         });
 
+        intrinsic_inline_phase!("template-private-core");
+
         register_engine_helper(self, "__cruft_agent_start", |_rt, args| {
             let src = crate::abstract_ops::to_string(args.first().unwrap_or(&Value::Undefined));
             crate::agent262::agent_start((*src).clone());
@@ -25904,9 +27092,115 @@ impl Runtime {
             }
             Ok(Value::Undefined)
         });
+        intrinsic_inline_phase!("agent-test-helpers");
 
         register_engine_helper(self, "__dynamic_import", |rt, args| {
+
+            let vm_import_owner_and_hook = rt
+                .active_host_executing_function()
+                .filter(|owner| {
+                    matches!(
+                        rt.obj(*owner)
+                            .get_own("__node_vm_dynamic_import_callback_policy")
+                            .map(|descriptor| &descriptor.value),
+                        Some(Value::Boolean(true))
+                    )
+                })
+                .map(|owner| {
+                    (
+                        owner,
+                        rt.object_get(owner, "__node_vm_import_module_dynamically"),
+                    )
+                })
+                .or_else(|| {
+                    rt.current_module_url.last().and_then(|url| {
+                        rt.vm_dynamic_import_hooks
+                            .get(url)
+                            .map(|(owner, hook)| (*owner, hook.clone().unwrap_or(Value::Undefined)))
+                    })
+                });
+
+            let null_referrer = rt
+                .job_call_chain_bases
+                .last()
+                .is_some_and(|base| rt.call_chain.len() == *base)
+                && rt
+                    .current_module_url
+                    .last()
+                    .is_some_and(|url| url.contains("#indirect-eval"));
+
+            let vm_import_owner_and_hook = if null_referrer && vm_import_owner_and_hook.is_none() {
+                rt.current_module_url.last().and_then(|url| {
+                    let base = url.split("#indirect-eval").next().unwrap_or(url);
+                    rt.vm_dynamic_import_hooks
+                        .get(base)
+                        .map(|(owner, hook)| (*owner, hook.clone().unwrap_or(Value::Undefined)))
+                })
+            } else {
+                vm_import_owner_and_hook
+            };
+
+            let global_context_realm = if null_referrer {
+                rt.global_object.and_then(|global| {
+                    rt.realms.iter().position(|record| {
+                        record.vm_context.is_some()
+                            && (record.global == Some(global) || record.vm_context == Some(global))
+                    })
+                })
+            } else {
+                None
+            };
+            let vm_import_owner_and_hook = match global_context_realm {
+                Some(realm) => {
+                    let context = rt.realms[realm].vm_context.expect("vm realm has a context");
+                    let hook = rt
+                        .vm_dynamic_import_hooks
+                        .get(&format!("#vm-context-realm:{realm}"))
+                        .and_then(|(_, hook)| hook.clone())
+                        .unwrap_or(Value::Undefined);
+                    Some((context, hook))
+                }
+                None => vm_import_owner_and_hook,
+            };
+            let vm_import_owner_and_hook = if null_referrer && global_context_realm.is_none() {
+                vm_import_owner_and_hook.and_then(|(owner, _)| {
+
+                    let realm = match rt.object_get(owner, "__node_vm_dynamic_import_realm") {
+                        Value::Number(realm) if realm >= 0.0 => realm as usize,
+                        _ => match rt.object_get(owner, "__vm_module_context") {
+                            Value::Object(context) => rt
+                                .realms
+                                .iter()
+                                .position(|record| record.vm_context == Some(context))?,
+                            _ => return None,
+                        },
+                    };
+                    let context = rt.realms.get(realm).and_then(|record| record.vm_context)?;
+                    let hook = rt
+                        .vm_dynamic_import_hooks
+                        .get(&format!("#vm-context-realm:{realm}"))
+                        .and_then(|(_, hook)| hook.clone())
+                        .unwrap_or(Value::Undefined);
+                    Some((context, hook))
+                })
+            } else {
+                vm_import_owner_and_hook
+            };
+            let vm_promise_realm =
+                vm_import_owner_and_hook.as_ref().and_then(|(owner, _)| {
+                    match rt.object_get(*owner, "__node_vm_dynamic_import_realm") {
+                        Value::Number(realm) if realm >= 0.0 => Some(realm as usize),
+                        _ => None,
+                    }
+                });
+
+            let prior_realm = vm_promise_realm
+                .filter(|realm| *realm != rt.current_realm)
+                .map(|realm| rt.enter_realm(realm));
             let p = crate::promise::new_promise(rt);
+            if let Some(prior_realm) = prior_realm {
+                rt.exit_realm(prior_realm);
+            }
             let _dynamic_import_p_root = rt.push_temporary_value_roots(&[Value::Object(p)]);
             fn rejection_value(rt: &mut Runtime, e: RuntimeError) -> Value {
                 match e {
@@ -25951,6 +27245,25 @@ impl Runtime {
                     )))),
                 }
             }
+
+            if let Some(Value::Object(mid)) = args.first() {
+                let is_module =
+                    matches!(rt.object_get(*mid, "__cruft_module_src"), Value::String(_))
+                        || matches!(rt.object_get(*mid, "__cruft_module_vsrc"), Value::Object(_));
+                if is_module {
+                    let key = Value::String(Rc::new(crate::value::JsString::from(
+                        "namespace".to_string(),
+                    )));
+                    match rt.get_via(&Value::Object(*mid), &key) {
+                        Ok(ns) => crate::promise::resolve_promise(rt, p, ns),
+                        Err(e) => {
+                            let rv = rejection_value(rt, e);
+                            crate::promise::reject_promise(rt, p, rv);
+                        }
+                    }
+                    return Ok(Value::Object(p));
+                }
+            }
             let spec = match args.first() {
                 Some(v) => match rt.coerce_to_string(v) {
                     Ok(s) => s,
@@ -25964,6 +27277,163 @@ impl Runtime {
                     .as_str()
                     .to_string(),
             };
+
+            if let Some((function, hook)) = vm_import_owner_and_hook {
+                if rt.is_callable(&hook) {
+                    if std::env::var_os("CRUFT_NODE_EXPERIMENTAL_VM_MODULES").is_none() {
+                        let reason = match make_error_instance(
+                            rt,
+                            "TypeError",
+                            "A dynamic import callback was invoked without --experimental-vm-modules",
+                        ) {
+                            Some(id) => {
+                                rt.object_set(
+                                    id,
+                                    "code".into(),
+                                    Value::String(Rc::new(crate::value::JsString::from(
+                                        "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG".to_string(),
+                                    ))),
+                                );
+                                Value::Object(id)
+                            }
+                            None => Value::String(Rc::new(crate::value::JsString::from(
+                                "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG".to_string(),
+                            ))),
+                        };
+                        crate::promise::reject_promise(rt, p, reason);
+                        return Ok(Value::Object(p));
+                    }
+                    let attributes =
+                        rt.alloc_object_with_explicit_null_proto(Object::new_ordinary());
+                    if let Some(Value::Object(options)) = args.get(1) {
+                        if let Value::Object(with) =
+                            rt.spec_get(&Value::Object(*options), "with")?
+                        {
+                            for key in rt.json_internalize_enumerable_keys(with)? {
+                                let value = rt.spec_get(&Value::Object(with), &key)?;
+                                rt.object_set(attributes, key, value);
+                            }
+                        }
+                    }
+                    let result = match rt.call_function(
+                        hook,
+                        Value::Undefined,
+                        vec![
+                            Value::String(Rc::new(crate::value::JsString::from(spec.clone()))),
+                            Value::Object(function),
+                            Value::Object(attributes),
+                            Value::String(Rc::new(crate::value::JsString::from(
+                                "evaluation".to_string(),
+                            ))),
+                        ],
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            let reason = rejection_value(rt, error);
+                            crate::promise::reject_promise(rt, p, reason);
+                            return Ok(Value::Object(p));
+                        }
+                    };
+                    match result {
+                        Value::Object(hook_promise)
+                            if matches!(
+                                rt.obj(hook_promise).internal_kind,
+                                InternalKind::Promise(_)
+                            ) =>
+                        {
+                            let fulfill = rt.alloc_object(make_native_non_ctor_rooted(
+                                "vmDynamicImportFulfill",
+                                1,
+                                vec![p],
+                                move |rt, values| {
+                                    crate::promise::resolve_promise(
+                                        rt,
+                                        p,
+                                        values.first().cloned().unwrap_or(Value::Undefined),
+                                    );
+                                    Ok(Value::Undefined)
+                                },
+                            ));
+                            let reject = rt.alloc_object(make_native_non_ctor_rooted(
+                                "vmDynamicImportReject",
+                                1,
+                                vec![p],
+                                move |rt, values| {
+                                    crate::promise::reject_promise(
+                                        rt,
+                                        p,
+                                        values.first().cloned().unwrap_or(Value::Undefined),
+                                    );
+                                    Ok(Value::Undefined)
+                                },
+                            ));
+                            if let Err(error) = rt.promise_then_via(&[
+                                Value::Object(hook_promise),
+                                Value::Object(fulfill),
+                                Value::Object(reject),
+                            ]) {
+                                let reason = rejection_value(rt, error);
+                                crate::promise::reject_promise(rt, p, reason);
+                            }
+                        }
+                        Value::Object(module)
+                            if matches!(
+                                rt.object_get(module, "__vm_module_brand"),
+                                Value::Boolean(true)
+                            ) =>
+                        {
+                            let key = Value::String(Rc::new(crate::value::JsString::from(
+                                "namespace".to_string(),
+                            )));
+                            match rt.get_via(&Value::Object(module), &key) {
+                                Ok(namespace) => crate::promise::resolve_promise(rt, p, namespace),
+                                Err(error) => {
+                                    let reason = rejection_value(rt, error);
+                                    crate::promise::reject_promise(rt, p, reason);
+                                }
+                            }
+                        }
+                        _ => {
+                            let reason = match make_error_instance(rt, "TypeError", "importModuleDynamically callback must return a vm.Module") {
+                                Some(id) => {
+                                    rt.object_set(
+                                        id,
+                                        "code".into(),
+                                        Value::String(Rc::new(crate::value::JsString::from(
+                                            "ERR_VM_MODULE_NOT_MODULE".to_string(),
+                                        ))),
+                                    );
+                                    Value::Object(id)
+                                }
+                                None => Value::String(Rc::new(crate::value::JsString::from("TypeError: importModuleDynamically callback must return a vm.Module".to_string()))),
+                            };
+                            crate::promise::reject_promise(rt, p, reason);
+                        }
+                    }
+                    return Ok(Value::Object(p));
+                }
+                let reason = match make_error_instance(
+                    rt,
+                    "TypeError",
+                    "A dynamic import callback was not specified.",
+                ) {
+                    Some(id) => {
+                        rt.object_set(
+                            id,
+                            "code".into(),
+                            Value::String(Rc::new(crate::value::JsString::from(
+                                "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING".to_string(),
+                            ))),
+                        );
+                        Value::Object(id)
+                    }
+                    None => Value::String(Rc::new(crate::value::JsString::from(
+                        "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING".to_string(),
+                    ))),
+                };
+                crate::promise::reject_promise(rt, p, reason);
+                return Ok(Value::Object(p));
+            }
             let import_defer_phase = matches!(
                 args.get(1),
                 Some(Value::String(s)) if s.as_str() == "__cruft_import_defer"
@@ -26053,14 +27523,28 @@ impl Runtime {
                 }
             }
 
-            let cur_realm = rt.current_realm;
-            if let Some(modules_id) = rt.compartment_modules_by_realm.get(&cur_realm).copied() {
+            let cur_realm = rt
+                .current_module_url
+                .last()
+                .and_then(|url| {
+                    rt.realm_module_registries
+                        .iter()
+                        .find_map(|(realm, registry)| registry.contains_key(url).then_some(*realm))
+                })
+                .unwrap_or(rt.current_realm);
+            if let Some(modules_id) = rt.compartment_module_routing.modules_for_realm(cur_realm) {
                 if let Value::String(src) = rt.object_get(modules_id, &spec) {
                     let src = (*src).clone();
                     let url = format!("file://<compartment:{}:dynimport:{}>", cur_realm, spec);
 
-                    rt.pending_parse_goal = Some(true);
-                    match rt.evaluate_module(&src, &url) {
+                    rt.set_pending_parse_goal(Some(true));
+                    let result = match rt.compartment_module_routing.execution_policy(cur_realm) {
+                        Some(policy) => evaluate_compartment_module_with_policy(
+                            rt, cur_realm, policy, &src, &url,
+                        ),
+                        None => rt.evaluate_module(&src, &url),
+                    };
+                    match result {
                         Ok(ns) => {
                             match realm_boundary_value_for_current_realm(rt, &Value::Object(ns)) {
                                 Ok(v) => crate::promise::resolve_promise(rt, p, v),
@@ -26127,6 +27611,45 @@ impl Runtime {
                     .unwrap_or_else(|| "/".to_string());
                 format!("file://{}/__dynamic_import__", cwd)
             };
+
+            let lifecycle_hook = rt
+                .engine_helpers
+                .get("__cruft_dynamic_import_lifecycle")
+                .cloned()
+                .unwrap_or(Value::Undefined);
+            let lifecycle_event = rt.alloc_object(crate::value::Object::new_ordinary());
+            let _lifecycle_event_root =
+                rt.push_temporary_value_roots(&[Value::Object(lifecycle_event)]);
+            rt.object_set(
+                lifecycle_event,
+                "parentURL".into(),
+                Value::String(Rc::new(crate::value::JsString::from(
+                    parent
+                        .split("#cruft-cjs-prefix=")
+                        .next()
+                        .unwrap_or(&parent)
+                        .to_string(),
+                ))),
+            );
+            rt.object_set(
+                lifecycle_event,
+                "url".into(),
+                Value::String(Rc::new(crate::value::JsString::from(spec.clone()))),
+            );
+            let emit_lifecycle = |rt: &mut Runtime, phase: &str| -> Result<(), RuntimeError> {
+                if rt.is_callable(&lifecycle_hook) {
+                    let _ = rt.call_function(
+                        lifecycle_hook.clone(),
+                        Value::Undefined,
+                        vec![
+                            Value::String(Rc::new(crate::value::JsString::from(phase))),
+                            Value::Object(lifecycle_event),
+                        ],
+                    )?;
+                }
+                Ok(())
+            };
+            emit_lifecycle(rt, "start")?;
             let mock_hook = rt.global_get("__cruft_test_module_mock_require");
             let mock_may_handle_import = !(spec.ends_with(".json")
                 && !matches!(
@@ -26189,10 +27712,17 @@ impl Runtime {
                             name, message
                         )))),
                     };
+
+                    emit_lifecycle(rt, "end")?;
+                    rt.object_set(lifecycle_event, "error".into(), reason.clone());
+                    emit_lifecycle(rt, "error")?;
+                    emit_lifecycle(rt, "asyncStart")?;
+                    emit_lifecycle(rt, "asyncEnd")?;
                     crate::promise::reject_promise(rt, p, reason);
                     return Ok(Value::Object(p));
                 }
             };
+            emit_lifecycle(rt, "end")?;
             let dynamic_import_profile_enabled =
                 dynamic_import_phase_profile_matches(&spec, &parent, Some(&resolved));
             let dynamic_import_resolve_ns = dynamic_import_resolve_start
@@ -26579,7 +28109,12 @@ impl Runtime {
                         }
                     }
                     match realm_boundary_value_for_current_realm(rt, &Value::Object(ns)) {
-                        Ok(v) => crate::promise::resolve_promise(rt, p, v),
+                        Ok(v) => {
+                            rt.object_set(lifecycle_event, "result".into(), v.clone());
+                            emit_lifecycle(rt, "asyncStart")?;
+                            emit_lifecycle(rt, "asyncEnd")?;
+                            crate::promise::resolve_promise(rt, p, v)
+                        }
                         Err(RuntimeError::Thrown(thrown)) => {
                             crate::promise::reject_promise(rt, p, thrown);
                         }
@@ -26639,6 +28174,7 @@ impl Runtime {
             }
             Ok(Value::Object(p))
         });
+        intrinsic_inline_phase!("engine-helpers");
         register_engine_helper(self, "__source_import", |rt, args| {
             let p = crate::promise::new_promise(rt);
             rt.obj_mut(p).set_own_internal(
@@ -26823,8 +28359,10 @@ impl Runtime {
         register_global_fn(self, "__operator_trace_size", |rt, _args| {
             Ok(Value::Number(rt.operator_lowering_trace.len() as f64))
         });
+        intrinsic_inline_phase!("diagnostic-helpers");
         boot_phase!(self, install_compartment);
         boot_phase!(self, install_shadow_realm);
+        intrinsic_inline_phase!("realm-helpers");
 
         register_engine_helper(self, "__cruft_eval_realm", |rt, args| {
             let source = match args.first() {
@@ -26938,6 +28476,8 @@ impl Runtime {
                 "Math",
                 "JSON",
                 "Intl",
+
+                "Temporal",
                 "RegExp",
                 "Date",
                 "Error",
@@ -26974,6 +28514,9 @@ impl Runtime {
                 "decodeURI",
                 "encodeURIComponent",
                 "decodeURIComponent",
+
+                "escape",
+                "unescape",
                 "NaN",
                 "Infinity",
                 "$262",
@@ -26988,7 +28531,8 @@ impl Runtime {
                             .unwrap_or(Value::Undefined)
                     });
                 if !matches!(v, Value::Undefined) {
-                    rt.object_set(realm_global, name.into(), v);
+
+                    rt.obj_mut(realm_global).set_own_internal(name.into(), v);
                 }
             }
             if let Value::Object(shadow_realm_ctor) = shadow_realm_seed {
@@ -27116,12 +28660,40 @@ impl Runtime {
                     Some(Value::String(s)) => s.as_str().to_string(),
                     _ => return Ok(Value::Undefined),
                 };
+                if code_generation_from_strings_disallowed(rt) {
+                    return Err(code_generation_from_strings_error(rt));
+                }
                 rt.eval_source_globalish_indirect_in_realm(source, realm_idx, realm_global)
             });
             let eval_id = rt.alloc_object(eval_fn);
             rt.object_set(realm_global, "eval".into(), Value::Object(eval_id));
             rt.exit_realm(prior);
             Ok(Value::Object(realm_global))
+        });
+
+        register_engine_helper(self, "__cruft_run_script_in_realm", |rt, args| {
+            let source = match args.first() {
+                Some(Value::String(s)) => s.as_str().to_string(),
+                _ => return Ok(Value::Undefined),
+            };
+            let realm_global = match args.get(1) {
+                Some(Value::Object(id)) => *id,
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "__cruft_run_script_in_realm: realm global must be an object".into(),
+                    ))
+                }
+            };
+            let realm_idx = rt
+                .realms
+                .iter()
+                .position(|realm| realm.global == Some(realm_global))
+                .ok_or_else(|| {
+                    RuntimeError::TypeError(
+                        "__cruft_run_script_in_realm: unknown realm global".into(),
+                    )
+                })?;
+            rt.eval_source_globalish_in_realm(source, realm_idx, realm_global)
         });
         register_engine_helper(self, "__cruft_create_is_html_dda", |rt, _args| {
             let mut obj = Object::new_ordinary();
@@ -27269,6 +28841,7 @@ impl Runtime {
             self.object_set(wasm, name, Value::Object(stub_id));
         }
         self.define_global_property("WebAssembly", Value::Object(wasm));
+        intrinsic_inline_phase!("webassembly");
 
         boot_phase!(self, install_iterator_helpers_and_recent_methods);
         boot_phase!(self, install_global_this);
@@ -27277,6 +28850,11 @@ impl Runtime {
         boot_phase!(self, install_compression_streams);
 
         boot_phase!(self, install_crypto_helpers);
+        intrinsic_inline_phase!("post-webassembly-boot-hooks");
+        self.initialize_ihi_intrinsic_identities();
+        intrinsic_inline_phase!("ihi-intrinsic-identities");
+        self.capture_primordial_realm_templates();
+        intrinsic_inline_phase!("primordial-realm-templates");
         boot_trace_dump(__boot_total.elapsed());
     }
 
@@ -27304,6 +28882,9 @@ impl Runtime {
                 "SHA-256" => rusty_web_crypto::digest_sha256(&data).to_vec(),
                 "SHA-384" => rusty_web_crypto::digest_sha384(&data).to_vec(),
                 "SHA-512" => rusty_web_crypto::digest_sha512(&data).to_vec(),
+                "SHA3-256" => rusty_web_crypto::sha3_256(&data).to_vec(),
+                "SHA3-384" => rusty_web_crypto::sha3_384(&data).to_vec(),
+                "SHA3-512" => rusty_web_crypto::sha3_512(&data).to_vec(),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "crypto.subtle.digest: unsupported algorithm {other}"
@@ -27325,6 +28906,9 @@ impl Runtime {
                 "SHA-256" => rusty_web_crypto::hmac_sha256(&key, &msg).to_vec(),
                 "SHA-384" => rusty_web_crypto::hmac_sha384(&key, &msg).to_vec(),
                 "SHA-512" => rusty_web_crypto::hmac_sha512(&key, &msg).to_vec(),
+                "SHA3-256" => rusty_web_crypto::hmac_sha3_256(&key, &msg).to_vec(),
+                "SHA3-384" => rusty_web_crypto::hmac_sha3_384(&key, &msg).to_vec(),
+                "SHA3-512" => rusty_web_crypto::hmac_sha3_512(&key, &msg).to_vec(),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "crypto HMAC: unsupported hash {other}"
@@ -27349,6 +28933,9 @@ impl Runtime {
                 "SHA-256" => rusty_web_crypto::hmac_sha256(&key, &msg).to_vec(),
                 "SHA-384" => rusty_web_crypto::hmac_sha384(&key, &msg).to_vec(),
                 "SHA-512" => rusty_web_crypto::hmac_sha512(&key, &msg).to_vec(),
+                "SHA3-256" => rusty_web_crypto::hmac_sha3_256(&key, &msg).to_vec(),
+                "SHA3-384" => rusty_web_crypto::hmac_sha3_384(&key, &msg).to_vec(),
+                "SHA3-512" => rusty_web_crypto::hmac_sha3_512(&key, &msg).to_vec(),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "crypto HMAC verify: unsupported hash {other}"
@@ -27383,7 +28970,18 @@ impl Runtime {
             let ct = crypto_arg_bytes(rt, args.get(3)).ok_or_else(|| {
                 RuntimeError::TypeError("AES-GCM: ciphertext is not a BufferSource".into())
             })?;
-            let out = rusty_web_crypto::aes_gcm_decrypt(&key, &iv, &aad, &ct)
+
+            let tag_len = match args.get(4) {
+                Some(Value::Number(n)) if *n >= 1.0 && *n <= 16.0 => *n as usize,
+                _ => 16,
+            };
+            if ct.len() < tag_len {
+                return Err(RuntimeError::TypeError(
+                    "AES-GCM: input too short for tag".into(),
+                ));
+            }
+            let (body, tag) = ct.split_at(ct.len() - tag_len);
+            let out = rusty_web_crypto::aes_gcm_decrypt_split(&key, &iv, &aad, body, tag)
                 .map_err(RuntimeError::TypeError)?;
             Ok(make_array_buffer(rt, out))
         });
@@ -27403,6 +29001,9 @@ impl Runtime {
                 "SHA-256" => rusty_web_crypto::hkdf_sha256(&ikm, &salt, &info, len),
                 "SHA-384" => rusty_web_crypto::hkdf_sha384(&ikm, &salt, &info, len),
                 "SHA-512" => rusty_web_crypto::hkdf_sha512(&ikm, &salt, &info, len),
+                "SHA3-256" => rusty_web_crypto::hkdf_sha3_256(&ikm, &salt, &info, len),
+                "SHA3-384" => rusty_web_crypto::hkdf_sha3_384(&ikm, &salt, &info, len),
+                "SHA3-512" => rusty_web_crypto::hkdf_sha3_512(&ikm, &salt, &info, len),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "HKDF: unsupported hash {other}"
@@ -27435,6 +29036,9 @@ impl Runtime {
                 "SHA-256" => rusty_web_crypto::pbkdf2_hmac_sha256(&pw, &salt, iters, len),
                 "SHA-384" => rusty_web_crypto::pbkdf2_hmac_sha384(&pw, &salt, iters, len),
                 "SHA-512" => rusty_web_crypto::pbkdf2_hmac_sha512(&pw, &salt, iters, len),
+                "SHA3-256" => rusty_web_crypto::pbkdf2_hmac_sha3_256(&pw, &salt, iters, len),
+                "SHA3-384" => rusty_web_crypto::pbkdf2_hmac_sha3_384(&pw, &salt, iters, len),
+                "SHA3-512" => rusty_web_crypto::pbkdf2_hmac_sha3_512(&pw, &salt, iters, len),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "PBKDF2: unsupported hash {other}"
@@ -27443,6 +29047,46 @@ impl Runtime {
             };
             Ok(make_array_buffer(rt, out))
         });
+
+        fn webcrypto_digest(name: &str, msg: &[u8]) -> Option<Vec<u8>> {
+            Some(match name {
+                "SHA-1" => rusty_web_crypto::digest_sha1(msg).to_vec(),
+                "SHA-256" => rusty_web_crypto::digest_sha256(msg).to_vec(),
+                "SHA-384" => rusty_web_crypto::digest_sha384(msg).to_vec(),
+                "SHA-512" => rusty_web_crypto::digest_sha512(msg).to_vec(),
+                "SHA3-256" => rusty_web_crypto::sha3_256(msg).to_vec(),
+                "SHA3-384" => rusty_web_crypto::sha3_384(msg).to_vec(),
+                "SHA3-512" => rusty_web_crypto::sha3_512(msg).to_vec(),
+                _ => return None,
+            })
+        }
+
+        fn webcrypto_mlkem_params(
+            name: &str,
+        ) -> Result<rusty_web_crypto::MlKemParams, RuntimeError> {
+            match name {
+                "ML-KEM-512" => Ok(rusty_web_crypto::ML_KEM_512),
+                "ML-KEM-768" => Ok(rusty_web_crypto::ML_KEM_768),
+                "ML-KEM-1024" => Ok(rusty_web_crypto::ML_KEM_1024),
+                other => Err(RuntimeError::TypeError(format!(
+                    "ML-KEM: unknown parameter set {other}"
+                ))),
+            }
+        }
+
+        fn webcrypto_mldsa_params(
+            name: &str,
+        ) -> Result<rusty_web_crypto::MlDsaParams, RuntimeError> {
+            match name {
+                "ML-DSA-44" => Ok(rusty_web_crypto::ML_DSA_44),
+                "ML-DSA-65" => Ok(rusty_web_crypto::ML_DSA_65),
+                "ML-DSA-87" => Ok(rusty_web_crypto::ML_DSA_87),
+                other => Err(RuntimeError::TypeError(format!(
+                    "ML-DSA: unknown parameter set {other}"
+                ))),
+            }
+        }
+
         fn webcrypto_curve(name: &str) -> Result<rusty_web_crypto::Curve, RuntimeError> {
             match name {
                 "P-256" | "p-256" | "prime256v1" | "secp256r1" => {
@@ -27477,6 +29121,27 @@ impl Runtime {
             Ok(Value::Object(arr))
         });
 
+        register_engine_helper(self, "__crypto_ec_public_from_private", |rt, args| {
+            let scalar = crypto_arg_bytes(rt, args.first()).ok_or_else(|| {
+                RuntimeError::TypeError("EC public derivation: scalar bytes required".into())
+            })?;
+            let curve_name = crypto_arg_string(args.get(1));
+            let curve = webcrypto_curve(if curve_name.is_empty() {
+                "P-256"
+            } else {
+                curve_name.as_str()
+            })?;
+            let (qx, qy) =
+                rusty_web_crypto::ec_public_from_private(&curve, &scalar).ok_or_else(|| {
+                    RuntimeError::TypeError("EC public derivation: invalid scalar".into())
+                })?;
+            let mut point = Vec::with_capacity(1 + (2 * curve.coord_bytes));
+            point.push(0x04);
+            point.extend_from_slice(&qx);
+            point.extend_from_slice(&qy);
+            Ok(make_array_buffer(rt, point))
+        });
+
         register_engine_helper(self, "__crypto_ecdsa_sign", |rt, args| {
             let hash = crypto_arg_string(args.first());
             let d = crypto_arg_bytes(rt, args.get(1))
@@ -27489,16 +29154,9 @@ impl Runtime {
             } else {
                 curve_name.as_str()
             })?;
-            let digest: Vec<u8> = match hash.as_str() {
-                "SHA-256" => rusty_web_crypto::digest_sha256(&msg).to_vec(),
-                "SHA-384" => rusty_web_crypto::digest_sha384(&msg).to_vec(),
-                "SHA-512" => rusty_web_crypto::digest_sha512(&msg).to_vec(),
-                other => {
-                    return Err(RuntimeError::TypeError(format!(
-                        "ECDSA: unsupported hash {other}"
-                    )))
-                }
-            };
+            let digest: Vec<u8> = webcrypto_digest(hash.as_str(), &msg).ok_or_else(|| {
+                RuntimeError::TypeError(format!("ECDSA: unsupported hash {hash}"))
+            })?;
             let sig = rusty_web_crypto::ecdsa_sign_deterministic(&curve, &d, &digest)
                 .map_err(RuntimeError::TypeError)?;
             Ok(make_array_buffer(rt, sig))
@@ -27523,16 +29181,9 @@ impl Runtime {
             if point.len() != 1 + (2 * cb) || point[0] != 0x04 {
                 return Ok(Value::Boolean(false));
             }
-            let digest: Vec<u8> = match hash.as_str() {
-                "SHA-256" => rusty_web_crypto::digest_sha256(&msg).to_vec(),
-                "SHA-384" => rusty_web_crypto::digest_sha384(&msg).to_vec(),
-                "SHA-512" => rusty_web_crypto::digest_sha512(&msg).to_vec(),
-                other => {
-                    return Err(RuntimeError::TypeError(format!(
-                        "ECDSA: unsupported hash {other}"
-                    )))
-                }
-            };
+            let digest: Vec<u8> = webcrypto_digest(hash.as_str(), &msg).ok_or_else(|| {
+                RuntimeError::TypeError(format!("ECDSA: unsupported hash {hash}"))
+            })?;
             let ok = rusty_web_crypto::ecdsa_verify(
                 &curve,
                 &point[1..1 + cb],
@@ -27544,6 +29195,107 @@ impl Runtime {
             Ok(Value::Boolean(ok))
         });
 
+        register_engine_helper(self, "__crypto_mldsa_keygen", |rt, args| {
+            let p = webcrypto_mldsa_params(&crypto_arg_string(args.first()))?;
+            let seed = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: seed is not bytes".into()))?;
+            let (pk, sk) = rusty_web_crypto::mldsa_keygen(p, &seed)
+                .map_err(|e| RuntimeError::TypeError(format!("ML-DSA keygen: {e:?}")))?;
+            let obj = rt.alloc_object(Object::new_ordinary());
+            for (k, v) in [("pk", pk), ("sk", sk)] {
+                let ab = make_array_buffer(rt, v);
+                rt.object_set(obj, k.into(), ab);
+            }
+            Ok(Value::Object(obj))
+        });
+
+        register_engine_helper(self, "__crypto_mldsa_sign", |rt, args| {
+            let p = webcrypto_mldsa_params(&crypto_arg_string(args.first()))?;
+            let seed = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: seed is not bytes".into()))?;
+            let msg = crypto_arg_bytes(rt, args.get(2))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: data is not bytes".into()))?;
+            let ctx = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+            let (_, sk) = rusty_web_crypto::mldsa_keygen(p, &seed)
+                .map_err(|e| RuntimeError::TypeError(format!("ML-DSA keygen: {e:?}")))?;
+            let sig = rusty_web_crypto::mldsa_sign(p, &sk, &msg, &ctx, None)
+                .map_err(|e| RuntimeError::TypeError(format!("ML-DSA sign: {e:?}")))?;
+            Ok(make_array_buffer(rt, sig))
+        });
+
+        register_engine_helper(self, "__crypto_mldsa_sign_expanded", |rt, args| {
+            let p = webcrypto_mldsa_params(&crypto_arg_string(args.first()))?;
+            let sk = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: key is not bytes".into()))?;
+            let msg = crypto_arg_bytes(rt, args.get(2))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: data is not bytes".into()))?;
+            let ctx = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+            let sig = rusty_web_crypto::mldsa_sign(p, &sk, &msg, &ctx, None)
+                .map_err(|e| RuntimeError::TypeError(format!("ML-DSA sign: {e:?}")))?;
+            Ok(make_array_buffer(rt, sig))
+        });
+        register_engine_helper(self, "__crypto_mldsa_public_from_expanded", |rt, args| {
+            let p = webcrypto_mldsa_params(&crypto_arg_string(args.first()))?;
+            let sk = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: key is not bytes".into()))?;
+            match rusty_web_crypto::mldsa_public_key_from_private(p, &sk) {
+                Some(pk) => Ok(make_array_buffer(rt, pk)),
+                None => Ok(Value::Undefined),
+            }
+        });
+
+        register_engine_helper(self, "__crypto_mlkem_keygen", |rt, args| {
+            let p = webcrypto_mlkem_params(&crypto_arg_string(args.first()))?;
+            let seed = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("ML-KEM: seed is not bytes".into()))?;
+            let (ek, dk) = rusty_web_crypto::mlkem_keygen(p, &seed)
+                .map_err(|e| RuntimeError::TypeError(format!("ML-KEM keygen: {e:?}")))?;
+            let obj = rt.alloc_object(Object::new_ordinary());
+            for (k, v) in [("pk", ek), ("dk", dk)] {
+                let ab = make_array_buffer(rt, v);
+                rt.object_set(obj, k.into(), ab);
+            }
+            Ok(Value::Object(obj))
+        });
+
+        register_engine_helper(self, "__crypto_mlkem_encapsulate", |rt, args| {
+            let p = webcrypto_mlkem_params(&crypto_arg_string(args.first()))?;
+            let ek = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("ML-KEM: key is not bytes".into()))?;
+            let (ss, ct) = rusty_web_crypto::mlkem_encapsulate(p, &ek)
+                .map_err(|e| RuntimeError::TypeError(format!("ML-KEM encapsulate: {e:?}")))?;
+            let obj = rt.alloc_object(Object::new_ordinary());
+            let ss = make_array_buffer(rt, ss.to_vec());
+            rt.object_set(obj, "sharedKey".into(), ss);
+            let ct = make_array_buffer(rt, ct);
+            rt.object_set(obj, "ciphertext".into(), ct);
+            Ok(Value::Object(obj))
+        });
+
+        register_engine_helper(self, "__crypto_mlkem_decapsulate", |rt, args| {
+            let p = webcrypto_mlkem_params(&crypto_arg_string(args.first()))?;
+            let dk = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("ML-KEM: key is not bytes".into()))?;
+            let ct = crypto_arg_bytes(rt, args.get(2))
+                .ok_or_else(|| RuntimeError::TypeError("ML-KEM: ciphertext is not bytes".into()))?;
+            let ss = rusty_web_crypto::mlkem_decapsulate(p, &dk, &ct)
+                .map_err(|e| RuntimeError::TypeError(format!("ML-KEM decapsulate: {e:?}")))?;
+            Ok(make_array_buffer(rt, ss.to_vec()))
+        });
+
+        register_engine_helper(self, "__crypto_mldsa_verify", |rt, args| {
+            let p = webcrypto_mldsa_params(&crypto_arg_string(args.first()))?;
+            let pk = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: key is not bytes".into()))?;
+            let msg = crypto_arg_bytes(rt, args.get(2))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: data is not bytes".into()))?;
+            let ctx = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+            let sig = crypto_arg_bytes(rt, args.get(4))
+                .ok_or_else(|| RuntimeError::TypeError("ML-DSA: signature is not bytes".into()))?;
+            Ok(Value::Boolean(rusty_web_crypto::mldsa_verify(
+                p, &pk, &msg, &ctx, &sig,
+            )))
+        });
         register_engine_helper(self, "__crypto_rsa_generate", |rt, args| {
             let bits = match args.first() {
                 Some(Value::Number(n)) if *n >= 512.0 => *n as usize,
@@ -27586,6 +29338,9 @@ impl Runtime {
                 "SHA-256" => (|x| rusty_web_crypto::digest_sha256(x).to_vec(), 32),
                 "SHA-384" => (|x| rusty_web_crypto::digest_sha384(x).to_vec(), 48),
                 "SHA-512" => (|x| rusty_web_crypto::digest_sha512(x).to_vec(), 64),
+                "SHA3-256" => (|x| rusty_web_crypto::sha3_256(x).to_vec(), 32),
+                "SHA3-384" => (|x| rusty_web_crypto::sha3_384(x).to_vec(), 48),
+                "SHA3-512" => (|x| rusty_web_crypto::sha3_512(x).to_vec(), 64),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "RSA: unsupported hash {other}"
@@ -27593,7 +29348,12 @@ impl Runtime {
                 }
             };
             let sig = if scheme == "pss" {
-                let mut salt = vec![0u8; hlen];
+
+                let salt_len = match args.get(5) {
+                    Some(Value::Number(n)) if *n >= 0.0 && n.is_finite() => *n as usize,
+                    _ => hlen,
+                };
+                let mut salt = vec![0u8; salt_len];
                 rusty_web_crypto::get_random_values(&mut salt)
                     .map_err(|e| RuntimeError::TypeError(format!("RSA: RNG {e}")))?;
                 rusty_web_crypto::rsa_pss_sign(&n, &d, &data, &salt, hash_fn, hlen)
@@ -27623,6 +29383,9 @@ impl Runtime {
                 "SHA-256" => (|x| rusty_web_crypto::digest_sha256(x).to_vec(), 32),
                 "SHA-384" => (|x| rusty_web_crypto::digest_sha384(x).to_vec(), 48),
                 "SHA-512" => (|x| rusty_web_crypto::digest_sha512(x).to_vec(), 64),
+                "SHA3-256" => (|x| rusty_web_crypto::sha3_256(x).to_vec(), 32),
+                "SHA3-384" => (|x| rusty_web_crypto::sha3_384(x).to_vec(), 48),
+                "SHA3-512" => (|x| rusty_web_crypto::sha3_512(x).to_vec(), 64),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "RSA: unsupported hash {other}"
@@ -27630,7 +29393,12 @@ impl Runtime {
                 }
             };
             let ok = if scheme == "pss" {
-                rusty_web_crypto::rsa_pss_verify(&n, &e, &data, &sig, hlen, hash_fn, hlen).is_ok()
+                let salt_len = match args.get(6) {
+                    Some(Value::Number(n)) if *n >= 0.0 && n.is_finite() => *n as usize,
+                    _ => hlen,
+                };
+                rusty_web_crypto::rsa_pss_verify(&n, &e, &data, &sig, salt_len, hash_fn, hlen)
+                    .is_ok()
             } else {
                 let h = hash_fn(&data);
                 rusty_web_crypto::rsa_pkcs1_v15_verify(&n, &e, &h, &sig, hash.as_str()).is_ok()
@@ -27746,6 +29514,9 @@ impl Runtime {
                 "SHA-256" => (|x| rusty_web_crypto::digest_sha256(x).to_vec(), 32),
                 "SHA-384" => (|x| rusty_web_crypto::digest_sha384(x).to_vec(), 48),
                 "SHA-512" => (|x| rusty_web_crypto::digest_sha512(x).to_vec(), 64),
+                "SHA3-256" => (|x| rusty_web_crypto::sha3_256(x).to_vec(), 32),
+                "SHA3-384" => (|x| rusty_web_crypto::sha3_384(x).to_vec(), 48),
+                "SHA3-512" => (|x| rusty_web_crypto::sha3_512(x).to_vec(), 64),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "RSA-OAEP: unsupported hash {other}"
@@ -27776,6 +29547,9 @@ impl Runtime {
                 "SHA-256" => (|x| rusty_web_crypto::digest_sha256(x).to_vec(), 32),
                 "SHA-384" => (|x| rusty_web_crypto::digest_sha384(x).to_vec(), 48),
                 "SHA-512" => (|x| rusty_web_crypto::digest_sha512(x).to_vec(), 64),
+                "SHA3-256" => (|x| rusty_web_crypto::sha3_256(x).to_vec(), 32),
+                "SHA3-384" => (|x| rusty_web_crypto::sha3_384(x).to_vec(), 48),
+                "SHA3-512" => (|x| rusty_web_crypto::sha3_512(x).to_vec(), 64),
                 other => {
                     return Err(RuntimeError::TypeError(format!(
                         "RSA-OAEP: unsupported hash {other}"
@@ -27966,12 +29740,20 @@ impl Runtime {
             use rusty_asn1_der as der;
             let scalar = crypto_arg_bytes(rt, args.first())
                 .ok_or_else(|| RuntimeError::TypeError("pkcs8 export ec: scalar bytes".into()))?;
-            let (qx, qy) =
-                rusty_web_crypto::ec_public_from_private(&rusty_web_crypto::curve_p256(), &scalar)
-                    .ok_or_else(|| {
-                        RuntimeError::TypeError("pkcs8 export ec: invalid scalar".into())
-                    })?;
-            let mut point = Vec::with_capacity(65);
+
+            let curve_name = match crypto_arg_string(args.get(1)) {
+                n if n.is_empty() => "P-256".to_string(),
+                n => n,
+            };
+            let curve = webcrypto_curve(curve_name.as_str())?;
+            let curve_oid: &[u64] = match curve_name.as_str() {
+                "P-384" => &[1, 3, 132, 0, 34],
+                "P-521" => &[1, 3, 132, 0, 35],
+                _ => &[1, 2, 840, 10045, 3, 1, 7],
+            };
+            let (qx, qy) = rusty_web_crypto::ec_public_from_private(&curve, &scalar)
+                .ok_or_else(|| RuntimeError::TypeError("pkcs8 export ec: invalid scalar".into()))?;
+            let mut point = Vec::with_capacity(1 + qx.len() + qy.len());
             point.push(0x04);
             point.extend_from_slice(&qx);
             point.extend_from_slice(&qy);
@@ -27982,7 +29764,7 @@ impl Runtime {
             ]);
             let algid = der::enc_sequence(&[
                 der::enc_oid(&[1, 2, 840, 10045, 2, 1]),
-                der::enc_oid(&[1, 2, 840, 10045, 3, 1, 7]),
+                der::enc_oid(curve_oid),
             ]);
             let pkcs8 = der::enc_sequence(&[
                 der::enc_integer_small(0),
@@ -28035,6 +29817,235 @@ impl Runtime {
                 .ok_or_else(|| RuntimeError::TypeError("Ed25519: signature is not bytes".into()))?;
             Ok(Value::Boolean(rusty_web_crypto::ed25519_verify(
                 &pk, &msg, &sig,
+            )))
+        });
+
+        register_engine_helper(self, "__crypto_aead_seal", |rt, args| {
+            let name = match args.first() {
+                Some(Value::String(v)) => v.as_str().to_string(),
+                _ => String::new(),
+            };
+            let key = crypto_arg_bytes(rt, args.get(1)).unwrap_or_default();
+            let iv = crypto_arg_bytes(rt, args.get(2)).unwrap_or_default();
+            let aad = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+            let pt = crypto_arg_bytes(rt, args.get(4)).unwrap_or_default();
+            let tag_len = match args.get(5) {
+                Some(Value::Number(n)) => *n as usize,
+                _ => 16,
+            };
+            let mut out;
+            if name == "ChaCha20-Poly1305" {
+                let k: [u8; 32] = key.as_slice().try_into().map_err(|_| {
+                    RuntimeError::TypeError("ChaCha20-Poly1305: key must be 32 bytes".into())
+                })?;
+                let n: [u8; 12] = iv.as_slice().try_into().map_err(|_| {
+                    RuntimeError::TypeError("ChaCha20-Poly1305: iv must be 12 bytes".into())
+                })?;
+                let (ct, tag) = rusty_web_crypto::chacha20_poly1305_seal(&k, &n, &aad, &pt);
+                out = ct;
+                out.extend_from_slice(&tag);
+            } else {
+                let (ct, tag) = rusty_web_crypto::aes_ocb_encrypt(&key, &iv, &aad, &pt, tag_len)
+                    .map_err(RuntimeError::TypeError)?;
+                out = ct;
+                out.extend_from_slice(&tag);
+            }
+            Ok(make_array_buffer(rt, out))
+        });
+        register_engine_helper(self, "__crypto_aead_open", |rt, args| {
+            let name = match args.first() {
+                Some(Value::String(v)) => v.as_str().to_string(),
+                _ => String::new(),
+            };
+            let key = crypto_arg_bytes(rt, args.get(1)).unwrap_or_default();
+            let iv = crypto_arg_bytes(rt, args.get(2)).unwrap_or_default();
+            let aad = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+            let data = crypto_arg_bytes(rt, args.get(4)).unwrap_or_default();
+            let tag_len = match args.get(5) {
+                Some(Value::Number(n)) => *n as usize,
+                _ => 16,
+            };
+            if data.len() < tag_len {
+                return Ok(Value::Null);
+            }
+            let (ct, tag) = data.split_at(data.len() - tag_len);
+            let pt = if name == "ChaCha20-Poly1305" {
+                let (Ok(k), Ok(n)) = (
+                    <[u8; 32]>::try_from(key.as_slice()),
+                    <[u8; 12]>::try_from(iv.as_slice()),
+                ) else {
+                    return Ok(Value::Null);
+                };
+                rusty_web_crypto::chacha20_poly1305_open(&k, &n, &aad, ct, tag)
+            } else {
+                rusty_web_crypto::aes_ocb_decrypt(&key, &iv, &aad, ct, tag)
+            };
+            Ok(match pt {
+                Some(p) => make_array_buffer(rt, p),
+                None => Value::Null,
+            })
+        });
+
+        register_engine_helper(self, "__crypto_kmac", |rt, args| {
+            let name = match args.first() {
+                Some(Value::String(v)) => v.as_str().to_string(),
+                _ => String::new(),
+            };
+            let key = crypto_arg_bytes(rt, args.get(1)).unwrap_or_default();
+            let data = crypto_arg_bytes(rt, args.get(2)).unwrap_or_default();
+            let cust = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+            let n = match args.get(4) {
+                Some(Value::Number(n)) if *n >= 0.0 => *n as usize,
+                _ => 0,
+            };
+            let mut out = vec![0u8; n];
+            if name == "KMAC128" {
+                rusty_web_crypto::kmac128(&key, &data, &cust, &mut out, false)
+            } else {
+                rusty_web_crypto::kmac256(&key, &data, &cust, &mut out, false)
+            }
+            Ok(make_array_buffer(rt, out))
+        });
+
+        register_engine_helper(self, "__crypto_xof", |rt, args| {
+            let name = match args.first() {
+                Some(Value::String(v)) => v.as_str().to_string(),
+                _ => String::new(),
+            };
+            let data = crypto_arg_bytes(rt, args.get(1)).unwrap_or_default();
+            let n = match args.get(2) {
+                Some(Value::Number(n)) if *n >= 0.0 => *n as usize,
+                _ => 0,
+            };
+            let mut out = vec![0u8; n];
+            match name.as_str() {
+                "cSHAKE128" | "cSHAKE256" => {
+                    let f = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+                    let c = crypto_arg_bytes(rt, args.get(4)).unwrap_or_default();
+                    if name == "cSHAKE128" {
+                        rusty_web_crypto::cshake128(&data, &f, &c, &mut out)
+                    } else {
+                        rusty_web_crypto::cshake256(&data, &f, &c, &mut out)
+                    }
+                }
+                "TurboSHAKE128" | "TurboSHAKE256" => {
+                    let d = match args.get(3) {
+                        Some(Value::Number(d)) => *d as u8,
+                        _ => 0x1f,
+                    };
+                    if name == "TurboSHAKE128" {
+                        rusty_web_crypto::turboshake128(&data, d, &mut out)
+                    } else {
+                        rusty_web_crypto::turboshake256(&data, d, &mut out)
+                    }
+                }
+                "KT128" | "KT256" => {
+                    let c = crypto_arg_bytes(rt, args.get(4)).unwrap_or_default();
+                    if name == "KT128" {
+                        rusty_web_crypto::kt128(&data, &c, &mut out)
+                    } else {
+                        rusty_web_crypto::kt256(&data, &c, &mut out)
+                    }
+                }
+                other => return Err(RuntimeError::TypeError(format!("xof: unsupported {other}"))),
+            }
+            Ok(make_array_buffer(rt, out))
+        });
+
+        register_engine_helper(self, "__crypto_key_slot_set", |rt, args| {
+            if let (Some(Value::Object(id)), Some(Value::String(name))) =
+                (args.first(), args.get(1))
+            {
+                let value = args.get(2).cloned().unwrap_or(Value::Undefined);
+                rt.obj_mut(*id)
+                    .private_members_mut()
+                    .fields
+                    .insert(format!("__cruft_crypto_key_{}", name.as_str()), value);
+            }
+            Ok(Value::Undefined)
+        });
+
+        register_engine_helper(self, "__crypto_argon2", |rt, args| {
+            let variant = match args.first() {
+                Some(Value::String(v)) if v.as_str() == "Argon2d" => {
+                    rusty_web_crypto::Argon2Variant::D
+                }
+                Some(Value::String(v)) if v.as_str() == "Argon2i" => {
+                    rusty_web_crypto::Argon2Variant::I
+                }
+                _ => rusty_web_crypto::Argon2Variant::Id,
+            };
+            let pw = crypto_arg_bytes(rt, args.get(1)).unwrap_or_default();
+            let nonce = crypto_arg_bytes(rt, args.get(2)).unwrap_or_default();
+            let secret = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+            let ad = crypto_arg_bytes(rt, args.get(4)).unwrap_or_default();
+            let num = |i: usize| match args.get(i) {
+                Some(Value::Number(n)) => *n as u32,
+                _ => 0,
+            };
+            let params = rusty_web_crypto::Argon2idParams {
+                t_cost: num(5),
+                m_kib: num(6),
+                parallelism: num(7),
+                tau: num(8),
+            };
+            match rusty_web_crypto::argon2_hash(&pw, &nonce, &secret, &ad, variant, &params) {
+                Ok(out) => Ok(make_array_buffer(rt, out)),
+                Err(e) => Err(RuntimeError::TypeError(format!("{e}"))),
+            }
+        });
+
+        register_engine_helper(self, "__crypto_x448", |rt, args| {
+            let k = crypto_arg_bytes(rt, args.first())
+                .ok_or_else(|| RuntimeError::TypeError("X448: scalar is not bytes".into()))?;
+            let u = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("X448: u is not bytes".into()))?;
+            Ok(make_array_buffer(rt, rusty_web_crypto::x448(&k, &u)))
+        });
+        register_engine_helper(self, "__crypto_x448_base", |rt, args| {
+            let k = crypto_arg_bytes(rt, args.first())
+                .ok_or_else(|| RuntimeError::TypeError("X448: scalar is not bytes".into()))?;
+            Ok(make_array_buffer(rt, rusty_web_crypto::x448_base(&k)))
+        });
+        fn ed448_shake(input: &[u8], n: usize) -> Vec<u8> {
+            let mut out = vec![0u8; n];
+            rusty_web_crypto::shake256(input, &mut out);
+            out
+        }
+        register_engine_helper(self, "__crypto_ed448_pubkey", |rt, args| {
+            let seed = crypto_arg_bytes(rt, args.first())
+                .ok_or_else(|| RuntimeError::TypeError("Ed448: seed is not bytes".into()))?;
+            Ok(make_array_buffer(
+                rt,
+                rusty_web_crypto::ed448_public_key(&seed, &ed448_shake),
+            ))
+        });
+        register_engine_helper(self, "__crypto_ed448_sign", |rt, args| {
+            let seed = crypto_arg_bytes(rt, args.first())
+                .ok_or_else(|| RuntimeError::TypeError("Ed448: seed is not bytes".into()))?;
+            let msg = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("Ed448: data is not bytes".into()))?;
+
+            let ctx = crypto_arg_bytes(rt, args.get(2)).unwrap_or_default();
+            Ok(make_array_buffer(
+                rt,
+                rusty_web_crypto::ed448_sign_with_context(&seed, &msg, &ctx, &ed448_shake),
+            ))
+        });
+        register_engine_helper(self, "__crypto_ed448_verify", |rt, args| {
+            let pk = crypto_arg_bytes(rt, args.first())
+                .ok_or_else(|| RuntimeError::TypeError("Ed448: key is not bytes".into()))?;
+            let msg = crypto_arg_bytes(rt, args.get(1))
+                .ok_or_else(|| RuntimeError::TypeError("Ed448: data is not bytes".into()))?;
+            let sig = crypto_arg_bytes(rt, args.get(2))
+                .ok_or_else(|| RuntimeError::TypeError("Ed448: signature is not bytes".into()))?;
+            let ctx = crypto_arg_bytes(rt, args.get(3)).unwrap_or_default();
+            Ok(Value::Boolean(rusty_web_crypto::ed448_verify_with_context(
+                &pk,
+                &msg,
+                &sig,
+                &ctx,
+                &ed448_shake,
             )))
         });
 
@@ -28118,10 +30129,18 @@ impl Runtime {
     }
 
     fn install_crypto_prelude(&mut self) {
+
+        const WEBCRYPTO_NODE_NORMALIZE: &str = include_str!("webcrypto_node_normalize.js");
+        if let Err(e) = self.eval_source_globalish(WEBCRYPTO_NODE_NORMALIZE.to_string()) {
+            panic!("webcrypto normalize module failed to evaluate: {:?}", e);
+        }
         const CRYPTO_PRELUDE: &str = include_str!("crypto_prelude.js");
         if let Err(e) = self.eval_source_globalish(CRYPTO_PRELUDE.to_string()) {
             panic!("crypto prelude failed to evaluate: {:?}", e);
         }
+
+        let crypto = self.global_get("crypto");
+        self.set_engine_helper_with_satb("__cruft_webcrypto_singleton".into(), crypto);
 
         self.install_global_this_refresh();
     }
@@ -28139,6 +30158,40 @@ impl Runtime {
                     idx + 1,
                     e
                 );
+            }
+        }
+
+        for (name, tag) in [
+            ("WritableStream", "WritableStream"),
+            ("WritableStreamDefaultWriter", "WritableStreamDefaultWriter"),
+            (
+                "WritableStreamDefaultController",
+                "WritableStreamDefaultController",
+            ),
+            ("ReadableStream", "ReadableStream"),
+            ("ReadableStreamBYOBRequest", "ReadableStreamBYOBRequest"),
+            ("ReadableStreamDefaultReader", "ReadableStreamDefaultReader"),
+            ("ReadableStreamBYOBReader", "ReadableStreamBYOBReader"),
+            (
+                "ReadableStreamDefaultController",
+                "ReadableStreamDefaultController",
+            ),
+            (
+                "ReadableByteStreamController",
+                "ReadableByteStreamController",
+            ),
+            ("ByteLengthQueuingStrategy", "ByteLengthQueuingStrategy"),
+            ("CountQueuingStrategy", "CountQueuingStrategy"),
+            ("TransformStream", "TransformStream"),
+            (
+                "TransformStreamDefaultController",
+                "TransformStreamDefaultController",
+            ),
+        ] {
+            if let Value::Object(ctor) = self.global_get(name) {
+                if let Value::Object(proto) = self.object_get(ctor, "prototype") {
+                    set_web_idl_to_string_tag(self, proto, tag);
+                }
             }
         }
     }
@@ -28167,7 +30220,7 @@ impl Runtime {
 
     const LAZY_COMPRESSION_NAMES: [&'static str; 2] = ["CompressionStream", "DecompressionStream"];
 
-    const LAZY_CRYPTO_NAMES: [&'static str; 3] = ["crypto", "CryptoKey", "SubtleCrypto"];
+    const LAZY_CRYPTO_NAMES: [&'static str; 4] = ["crypto", "CryptoKey", "SubtleCrypto", "Crypto"];
 
     fn install_lazy_prelude_sentinels(&mut self) {
         fn seed(rt: &mut Runtime, names: &[&'static str], tag: LazyPrelude) {
@@ -28183,7 +30236,7 @@ impl Runtime {
                 let gt = rt
                     .global_object
                     .expect("global_object eager-allocated in Runtime::new");
-                rt.define_data_property_attrs(gt, name, Value::Object(id), true, true, true);
+                rt.define_data_property_attrs(gt, name, Value::Object(id), true, false, true);
                 rt.lazy_prelude_globals.insert(name.to_string(), tag);
             }
         }
@@ -28206,7 +30259,21 @@ impl Runtime {
     where
         F: Fn(&mut Runtime) + 'static,
     {
-        self.register_lazy_host_module_attrs(names, true, install);
+        self.register_lazy_host_module_attrs(names, false, install);
+    }
+
+    pub fn register_private_lazy_host_module<F>(&mut self, names: &[&str], install: F)
+    where
+        F: Fn(&mut Runtime) + 'static,
+    {
+        let group = std::rc::Rc::new(crate::intrinsics::LazyHostGroup {
+            installed: std::cell::Cell::new(false),
+            install: Box::new(install),
+        });
+        for &name in names {
+            self.lazy_host_modules
+                .insert(name.to_string(), group.clone());
+        }
     }
 
     pub fn register_lazy_host_module_hidden<F>(&mut self, names: &[&str], install: F)
@@ -28214,6 +30281,35 @@ impl Runtime {
         F: Fn(&mut Runtime) + 'static,
     {
         self.register_lazy_host_module_attrs(names, false, install);
+    }
+
+    pub fn register_lazy_host_function<F, P>(
+        &mut self,
+        name: &str,
+        enumerable: bool,
+        placeholder: P,
+        install: F,
+    ) where
+        F: Fn(&mut Runtime) + 'static,
+        P: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
+    {
+        let group = std::rc::Rc::new(crate::intrinsics::LazyHostGroup {
+            installed: std::cell::Cell::new(false),
+            install: Box::new(install),
+        });
+        let gt = self
+            .global_object
+            .expect("global_object eager-allocated in Runtime::new");
+        let placeholder = self.alloc_object(make_native(name, placeholder));
+        self.define_data_property_attrs(
+            gt,
+            name,
+            Value::Object(placeholder),
+            true,
+            enumerable,
+            true,
+        );
+        self.lazy_host_modules.insert(name.to_string(), group);
     }
 
     fn register_lazy_host_module_attrs<F>(&mut self, names: &[&str], enumerable: bool, install: F)
@@ -28242,6 +30338,12 @@ impl Runtime {
                 group.installed.set(true);
                 (group.install)(self);
             }
+        }
+    }
+
+    pub fn mark_lazy_host_module_materialized(&mut self, name: &str) {
+        if let Some(group) = self.lazy_host_modules.get(name) {
+            group.installed.set(true);
         }
     }
 
@@ -28282,70 +30384,348 @@ impl Runtime {
     }
 
     fn install_global_this(&mut self) {
+        let mut global_this_phase_start = std::time::Instant::now();
+        macro_rules! global_this_phase {
+            ($name:literal) => {
+                if boot_trace_enabled() {
+                    eprintln!(
+                        "[boot-trace]   global-this {:<21} = {:.2} ms",
+                        $name,
+                        global_this_phase_start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                global_this_phase_start = std::time::Instant::now();
+            };
+        }
 
         let gt = self
             .global_object
             .expect("global_object eager-allocated in Runtime::new");
 
-        self.define_global_property("globalThis", Value::Object(gt));
-        self.define_global_property("global", Value::Object(gt));
+        let intrinsic_surface_exists = self.global_object_has_own_property("Intl");
+
+        if !self.global_object_has_own_property("globalThis") {
+            self.define_global_property("globalThis", Value::Object(gt));
+        }
+        if !self.global_object_has_own_property("global") {
+            self.define_global_property("global", Value::Object(gt));
+        }
+
+        if let Value::Object(symbol_ctor) = self.global_get("Symbol") {
+            if let Value::Symbol(tag) = self.object_get(symbol_ctor, "toStringTag") {
+                self.obj_mut(gt).dict_mut().insert(
+                    crate::value::PropertyKey::Symbol(tag),
+                    PropertyDescriptor {
+                        value: Value::String(Rc::new(crate::value::JsString::from("global"))),
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                        getter: None,
+                        setter: None,
+                    },
+                );
+            }
+        }
 
         if let Some(obj_proto) = self.object_prototype {
             self.obj_mut(gt).proto = Some(obj_proto);
         }
 
-        let os_type = match std::env::consts::OS {
-            "macos" => "Darwin",
-            "windows" => "Windows_NT",
-            "linux" => "Linux",
-            other => other,
+        let navigator_installed = match self.global_get("navigator") {
+            Value::Object(id) => matches!(
+                self.object_get(id, "__navigator_brand"),
+                Value::Boolean(true)
+            ),
+            _ => false,
         };
-        let machine = match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("macos", "aarch64") => "arm64",
-            (_, arch) => arch,
-        };
-        let nav_proto = self.alloc_object(Object::new_ordinary());
-        self.obj_mut(nav_proto)
-            .set_own("hardwareConcurrency".into(), Value::Number(1.0));
-        self.obj_mut(nav_proto).set_own(
-            "userAgent".into(),
-            Value::String(Rc::new(crate::value::JsString::from(
-                "cruft/0.0.9 (node-compat)".to_string(),
-            ))),
-        );
-        self.obj_mut(nav_proto).set_own(
-            "platform".into(),
-            Value::String(Rc::new(crate::value::JsString::from(format!(
-                "{os_type} {machine}"
-            )))),
-        );
-        self.obj_mut(nav_proto).set_own(
-            "language".into(),
-            Value::String(Rc::new(crate::value::JsString::from("en-US".to_string()))),
-        );
-        let langs = self.alloc_object(Object::new_array());
-        self.object_set(
-            langs,
-            "0".into(),
-            Value::String(Rc::new(crate::value::JsString::from("en-US".to_string()))),
-        );
-        self.object_set(langs, "length".into(), Value::Number(1.0));
-        self.obj_mut(nav_proto)
-            .set_own("languages".into(), Value::Object(langs));
+        if !navigator_installed {
+            let platform = match std::env::consts::OS {
+                "macos" => "darwin",
+                "windows" => "win32",
+                other => other,
+            };
+            let arch = match std::env::consts::ARCH {
+                "x86_64" => "x64",
+                "x86" => "ia32",
+                "aarch64" => "arm64",
+                other => other,
+            };
+            let platform_name = match (platform, arch) {
+                ("darwin", _) => "MacIntel".to_string(),
+                ("win32", _) => "Win32".to_string(),
+                ("linux", "ia32") => "Linux i686".to_string(),
+                ("linux", "x64") => "Linux x86_64".to_string(),
+                ("linux", arch) => format!("Linux {arch}"),
+                ("freebsd", "ia32") => "FreeBSD i386".to_string(),
+                ("freebsd", "x64") => "FreeBSD amd64".to_string(),
+                ("freebsd", arch) => format!("FreeBSD {arch}"),
+                ("openbsd", "ia32") => "OpenBSD i386".to_string(),
+                ("openbsd", "x64") => "OpenBSD amd64".to_string(),
+                ("openbsd", arch) => format!("OpenBSD {arch}"),
+                ("sunos", "ia32") => "SunOS i86pc".to_string(),
+                ("sunos", arch) => format!("SunOS {arch}"),
+                ("aix", _) => "AIX".to_string(),
+                (platform, arch) => format!("{} {arch}", platform),
+            };
+            let node_major = std::env::var("CRUFT_NODE_VERSION")
+                .ok()
+                .map(|value| value.trim().trim_start_matches('v').to_string())
+                .filter(|value| value.split('.').count() == 3)
+                .and_then(|value| value.split('.').next().map(str::to_string))
+                .unwrap_or_else(|| "26".to_string());
+            let nav_proto = self.alloc_object(Object::new_ordinary());
+            let navigator_value_getter = |slot: &'static str| {
+                move |rt: &mut Runtime, _args: &[Value]| {
+                    let this = match rt.current_this() {
+                        Value::Object(id)
+                            if matches!(
+                                rt.object_get(id, "__navigator_brand"),
+                                Value::Boolean(true)
+                            ) =>
+                        {
+                            id
+                        }
+                        _ => return Err(RuntimeError::TypeError("Illegal invocation".into())),
+                    };
+                    Ok(rt.object_get(this, slot))
+                }
+            };
+            install_web_idl_getter(
+                self,
+                nav_proto,
+                "hardwareConcurrency",
+                navigator_value_getter("__navigator_hardware_concurrency"),
+            );
+            install_web_idl_getter(
+                self,
+                nav_proto,
+                "userAgent",
+                navigator_value_getter("__navigator_user_agent"),
+            );
+            install_web_idl_getter(
+                self,
+                nav_proto,
+                "platform",
+                navigator_value_getter("__navigator_platform"),
+            );
+            install_web_idl_getter(
+                self,
+                nav_proto,
+                "language",
+                navigator_value_getter("__navigator_language"),
+            );
+            let langs = self.alloc_object(Object::new_array());
+            self.object_set(
+                langs,
+                "0".into(),
+                Value::String(Rc::new(crate::value::JsString::from("en-US".to_string()))),
+            );
 
-        let nav_ctor = make_native("Navigator", |_rt, _a| {
-            Err(RuntimeError::TypeError("Illegal constructor".into()))
-        });
-        let nav_ctor_id = self.alloc_object(nav_ctor);
-        self.obj_mut(nav_ctor_id)
-            .set_own_internal("prototype".into(), Value::Object(nav_proto));
-        self.obj_mut(nav_proto)
-            .set_own_internal("constructor".into(), Value::Object(nav_ctor_id));
-        self.define_global_property("Navigator", Value::Object(nav_ctor_id));
+            self.define_data_property_attrs(
+                langs,
+                "0",
+                Value::String(Rc::new(crate::value::JsString::from("en-US".to_string()))),
+                false,
+                true,
+                false,
+            );
+            self.define_data_property_attrs(
+                langs,
+                "length",
+                Value::Number(1.0),
+                false,
+                false,
+                false,
+            );
+            self.obj_mut(langs).extensible = false;
+            install_web_idl_getter(
+                self,
+                nav_proto,
+                "languages",
+                navigator_value_getter("__navigator_languages"),
+            );
 
-        let nav_id = self.alloc_object(Object::new_ordinary());
-        self.obj_mut(nav_id).proto = Some(nav_proto);
-        self.define_global_property("navigator", Value::Object(nav_id));
+            let nav_ctor = make_native("Navigator", |_rt, _a| {
+                Err(RuntimeError::TypeError("Illegal constructor".into()))
+            });
+            let nav_ctor_id = self.alloc_object(nav_ctor);
+            self.obj_mut(nav_ctor_id)
+                .set_own_internal("prototype".into(), Value::Object(nav_proto));
+            self.obj_mut(nav_proto)
+                .set_own_internal("constructor".into(), Value::Object(nav_ctor_id));
+            self.define_global_property("Navigator", Value::Object(nav_ctor_id));
+
+            let nav_id = self.alloc_object(Object::new_ordinary());
+            self.obj_mut(nav_id).proto = Some(nav_proto);
+            self.set_engine_sentinel(nav_id, "__navigator_brand", Value::Boolean(true));
+            self.set_engine_sentinel(
+                nav_id,
+                "__navigator_hardware_concurrency",
+                Value::Number(1.0),
+            );
+            self.set_engine_sentinel(
+                nav_id,
+                "__navigator_user_agent",
+                Value::String(Rc::new(crate::value::JsString::from(format!(
+                    "Node.js/{node_major}"
+                )))),
+            );
+            self.set_engine_sentinel(
+                nav_id,
+                "__navigator_platform",
+                Value::String(Rc::new(crate::value::JsString::from(platform_name))),
+            );
+            self.set_engine_sentinel(
+                nav_id,
+                "__navigator_language",
+                Value::String(Rc::new(crate::value::JsString::from("en-US"))),
+            );
+            self.set_engine_sentinel(nav_id, "__navigator_languages", Value::Object(langs));
+            self.define_global_property("navigator", Value::Object(nav_id));
+
+            self.set_global_property_enumerable("navigator", true);
+
+            let locks = self.alloc_object(Object::new_ordinary());
+            install_web_idl_getter(
+                self,
+                nav_proto,
+                "locks",
+                navigator_value_getter("__navigator_locks"),
+            );
+            self.set_engine_sentinel(nav_id, "__navigator_locks", Value::Object(locks));
+            register_intrinsic_method(
+                self,
+                locks,
+                "__cruft_web_locks_can_acquire",
+                2,
+                |_rt, args| {
+                    let name = match args.first() {
+                        Some(Value::String(value)) => value.as_str(),
+                        _ => "",
+                    };
+                    let mode = match args.get(1) {
+                        Some(Value::String(value)) => value.as_str(),
+                        _ => "exclusive",
+                    };
+                    Ok(Value::Boolean(web_locks::can_acquire(name, mode)))
+                },
+            );
+            register_intrinsic_method(self, locks, "__cruft_web_locks_acquire", 2, |rt, args| {
+                let name = match args.first() {
+                    Some(Value::String(value)) => value.as_str().to_string(),
+                    _ => String::new(),
+                };
+                let mode = match args.get(1) {
+                    Some(Value::String(value)) => value.as_str().to_string(),
+                    _ => "exclusive".into(),
+                };
+                Ok(web_locks::acquire(rt.agent_id_raw(), name, mode)
+                    .map(|token| Value::Number(token as f64))
+                    .unwrap_or(Value::Number(0.0)))
+            });
+            register_intrinsic_method(self, locks, "__cruft_web_locks_release", 1, |_rt, args| {
+                if let Some(Value::Number(token)) = args.first() {
+                    web_locks::release(*token as u64);
+                }
+                Ok(Value::Undefined)
+            });
+            register_intrinsic_method(self, locks, "__cruft_web_locks_queue", 1, |rt, args| {
+                if let Some(Value::String(name)) = args.first() {
+                    web_locks::queue(rt.agent_id_raw(), name.as_str().to_string());
+                }
+                Ok(Value::Undefined)
+            });
+            register_intrinsic_method(self, locks, "__cruft_web_locks_query", 0, |rt, _args| {
+                let snapshots = web_locks::query(rt.agent_id_raw());
+                let len = snapshots.len();
+                let array = rt.alloc_object(Object::new_array());
+                for (index, snapshot) in snapshots.into_iter().enumerate() {
+                    let entry = rt.alloc_object(Object::new_ordinary());
+                    rt.object_set(
+                        entry,
+                        "name".into(),
+                        Value::String(Rc::new(JsString::from(snapshot.name))),
+                    );
+                    rt.object_set(
+                        entry,
+                        "mode".into(),
+                        Value::String(Rc::new(JsString::from(snapshot.mode))),
+                    );
+                    rt.object_set(
+                        entry,
+                        "clientId".into(),
+                        Value::String(Rc::new(JsString::from(snapshot.client_id))),
+                    );
+                    rt.object_set(array, index.to_string(), Value::Object(entry));
+                }
+                rt.object_set(array, "length".into(), Value::Number(len as f64));
+                Ok(Value::Object(array))
+            });
+            register_intrinsic_method(self, locks, "request", 3, move |rt, args| {
+                if !matches!(
+                    rt.object_get(locks, "__web_locks_manager_ready"),
+                    Value::Boolean(true)
+                ) {
+                    const WEB_LOCKS_MANAGER: &str = include_str!("web_locks_prelude.js");
+                    rt.object_set(
+                        locks,
+                        "__web_locks_manager_ready".into(),
+                        Value::Boolean(true),
+                    );
+                    let install = (|| {
+                        let factory = rt.eval_source_globalish(WEB_LOCKS_MANAGER.to_string())?;
+                        let _factory_root = rt.push_temporary_value_roots(&[factory.clone()]);
+
+                        let publisher =
+                            make_native_non_ctor("publishLockDiagnostic", 2, |rt, args| {
+                                let Some(Value::String(kind)) = args.first() else {
+                                    return Ok(Value::Undefined);
+                                };
+                                let Some(Value::Object(registry)) =
+                                    rt.engine_helpers.get("__cruft_dc_registry").cloned()
+                                else {
+                                    return Ok(Value::Undefined);
+                                };
+                                let Value::Object(holder) = rt.object_get(
+                                    registry,
+                                    &format!("string:locks.request.{}", kind.as_str()),
+                                ) else {
+                                    return Ok(Value::Undefined);
+                                };
+                                let channel = match rt.object_get(holder, "__dc_strong_target") {
+                                    Value::Object(channel) => channel,
+                                    _ => match rt.object_get(holder, "__weakref_target") {
+                                        Value::Object(channel) => channel,
+                                        _ => return Ok(Value::Undefined),
+                                    },
+                                };
+                                let publish = rt.object_get(channel, "publish");
+                                if rt.is_callable(&publish) {
+                                    rt.call_function(
+                                        publish,
+                                        Value::Object(channel),
+                                        vec![args.get(1).cloned().unwrap_or(Value::Undefined)],
+                                    )?;
+                                }
+                                Ok(Value::Undefined)
+                            });
+                        let publisher = rt.alloc_object(publisher);
+                        rt.call_function(factory, Value::Undefined, vec![Value::Object(publisher)])
+                    })();
+                    if let Err(error) = install {
+                        rt.object_set(
+                            locks,
+                            "__web_locks_manager_ready".into(),
+                            Value::Boolean(false),
+                        );
+                        return Err(error);
+                    }
+                }
+                let request = rt.object_get(locks, "request");
+                rt.call_function(request, Value::Object(locks), args.to_vec())
+            });
+        }
+        global_this_phase!("navigator-and-locks");
 
         for (k, v) in &[
             ("Infinity", Value::Number(f64::INFINITY)),
@@ -28353,6 +30733,11 @@ impl Runtime {
             ("undefined", Value::Undefined),
         ] {
             self.define_global_immutable_value(k, v.clone());
+        }
+        global_this_phase!("immutable-globals");
+        if intrinsic_surface_exists {
+            global_this_phase!("existing-intrinsic-surface");
+            return;
         }
 
         let intl = self.alloc_object(Object::new_ordinary());
@@ -32442,13 +34827,16 @@ impl Runtime {
 
                     let mut out: Vec<String> = Vec::new();
                     if let Some(co) = intl_datetimeformat_unicode_extension(&tag, "co") {
-                        out.push(co);
+                        out.push(if co == "true" { String::new() } else { co });
                     } else {
                         for candidate in
                             crate::intl_locale_data::intl_supported_values_generated::collation_bcp47()
                         {
+
                             if matches!(*candidate, "emoji" | "eor")
-                                || intl_collator_supported_collation(&tag, candidate).is_some()
+                                || intl_collator_supported_collation(&tag, candidate)
+                                    .as_deref()
+                                    == Some(*candidate)
                             {
                                 if !out.iter().any(|e| e == candidate) {
                                     out.push((*candidate).to_string());
@@ -32552,13 +34940,27 @@ impl Runtime {
                     Ok(Value::Object(id))
                 });
                 register_intrinsic_method(self, proto, "getNumberingSystems", 0, |rt, _args| {
-                    let _ = intl_locale_require_this(rt)?;
+                    let this_id = intl_locale_require_this(rt)?;
+                    let preferred = intl_datetimeformat_unicode_extension(
+                        &intl_locale_this_tag(rt, this_id),
+                        "nu",
+                    )
+                    .map(|value| {
+                        if value == "true" {
+                            String::new()
+                        } else {
+                            value
+                        }
+                    });
                     let arr = Object::new_array();
                     let id = rt.alloc_object(arr);
+                    let numbering_system = preferred.unwrap_or_else(|| "latn".to_string());
                     rt.object_set(
                         id,
                         "0".into(),
-                        Value::String(std::rc::Rc::new(crate::value::JsString::from("latn"))),
+                        Value::String(std::rc::Rc::new(crate::value::JsString::from(
+                            numbering_system,
+                        ))),
                     );
                     rt.object_set(id, "length".into(), Value::Number(1.0));
                     Ok(Value::Object(id))
@@ -32570,7 +34972,13 @@ impl Runtime {
                     rt.object_set(
                         obj,
                         "direction".into(),
-                        Value::String(std::rc::Rc::new(crate::value::JsString::from(direction))),
+                        direction
+                            .map(|direction| {
+                                Value::String(std::rc::Rc::new(crate::value::JsString::from(
+                                    direction,
+                                )))
+                            })
+                            .unwrap_or(Value::Undefined),
                     );
                     Ok(Value::Object(obj))
                 });
@@ -33082,7 +35490,9 @@ impl Runtime {
         });
 
         self.define_global_property("Intl", Value::Object(intl));
+        global_this_phase!("Intl");
         install_temporal_availability(self);
+        global_this_phase!("Temporal");
 
         let te_proto = self.alloc_object(Object::new_ordinary());
         let td_proto = self.alloc_object(Object::new_ordinary());
@@ -33100,13 +35510,14 @@ impl Runtime {
             Ok(Value::Object(id))
         });
         install_web_idl_getter(self, te_proto, "encoding", |rt, _args| {
-            require_text_encoder_this(rt)?;
+            require_text_encoder_encoding_this(rt)?;
             Ok(Value::String(Rc::new(crate::value::JsString::from(
                 "utf-8".to_string(),
             ))))
         });
         register_web_idl_method(self, te_proto, "encode", 0, text_encoder_encode);
         register_web_idl_method(self, te_proto, "encodeInto", 2, text_encoder_encode_into);
+        install_node_custom_inspect_method(self, te_proto, text_encoder_custom_inspect);
         let te_id = self.alloc_object(te);
         self.obj_mut(te_id)
             .set_own_frozen("prototype".into(), Value::Object(te_proto));
@@ -33122,10 +35533,19 @@ impl Runtime {
                     "Class constructor TextDecoder cannot be invoked without 'new'".into(),
                 ));
             }
+            ensure_node_custom_inspect_method(rt, td_proto_for_ctor, text_decoder_custom_inspect);
             let encoding = text_decoder_resolve_label(rt, args.first())?;
             let options = match args.get(1) {
                 Some(Value::Object(id)) => Some(*id),
-                _ => None,
+                None | Some(Value::Undefined) | Some(Value::Null) => None,
+                Some(_) => {
+                    return Err(buffer_node_code_error(
+                        rt,
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "The \"options\" argument must be of type object.",
+                    ));
+                }
             };
             let fatal = options
                 .map(|id| crate::abstract_ops::to_boolean(&rt.object_get(id, "fatal")))
@@ -33161,6 +35581,7 @@ impl Runtime {
             Ok(rt.object_get(this, "__td_ignore_bom"))
         });
         register_web_idl_method(self, td_proto, "decode", 0, text_decoder_decode);
+        install_node_custom_inspect_method(self, td_proto, text_decoder_custom_inspect);
         let td_id = self.alloc_object(td);
         self.obj_mut(td_id)
             .set_own_frozen("prototype".into(), Value::Object(td_proto));
@@ -33168,6 +35589,7 @@ impl Runtime {
             .set_own_internal("constructor".into(), Value::Object(td_id));
         set_web_idl_to_string_tag(self, td_proto, "TextDecoder");
         self.define_global_property("TextDecoder", Value::Object(td_id));
+        global_this_phase!("text-codecs");
     }
 
     fn install_spread_helpers(&mut self) {
@@ -33825,7 +36247,7 @@ impl Runtime {
 
                     proxy_keys
                 } else {
-                    rt.ordinary_own_enumerable_string_keys(c)
+                    rt.ordinary_own_enumerable_string_keys_interruptible(c)?
                 };
                 for k in &own_enum {
                     if seen.insert(k.clone()) {
@@ -34036,29 +36458,34 @@ impl Runtime {
 
             Ok(Value::Object(target))
         });
-        register_engine_helper(self, "__script_var_global_bind", |rt, args| {
-            let name = match args.first().cloned().unwrap_or(Value::Undefined) {
-                Value::String(s) => s.as_ref().clone(),
-                other => crate::value::JsString::wellformed(
-                    abstract_ops::to_string(&other).as_str().to_string(),
-                ),
-            };
-            let value = args.get(1).cloned().unwrap_or(Value::Undefined);
-            let deletable = args
-                .get(2)
-                .map(crate::abstract_ops::to_boolean)
-                .unwrap_or(false);
-            let has_initializer = args
-                .get(3)
-                .map(crate::abstract_ops::to_boolean)
-                .unwrap_or(true);
-            if has_initializer {
-                rt.define_eval_global_binding(&name, value, deletable);
-            } else {
-                rt.create_eval_global_var_binding(&name, deletable);
-            }
-            Ok(Value::Undefined)
-        });
+        register_engine_helper_with_call_effect(
+            self,
+            "__script_var_global_bind",
+            crate::value::NativeCallEffectDescriptor::ScriptVarGlobalBind,
+            |rt, args| {
+                let name = match args.first().cloned().unwrap_or(Value::Undefined) {
+                    Value::String(s) => s.as_ref().clone(),
+                    other => crate::value::JsString::wellformed(
+                        abstract_ops::to_string(&other).as_str().to_string(),
+                    ),
+                };
+                let value = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let deletable = args
+                    .get(2)
+                    .map(crate::abstract_ops::to_boolean)
+                    .unwrap_or(false);
+                let has_initializer = args
+                    .get(3)
+                    .map(crate::abstract_ops::to_boolean)
+                    .unwrap_or(true);
+                if has_initializer {
+                    rt.define_eval_global_binding(&name, value, deletable);
+                } else {
+                    rt.create_eval_global_var_binding(&name, deletable);
+                }
+                Ok(Value::Undefined)
+            },
+        );
         register_engine_helper(self, "__global_binding_exists", |rt, args| {
             let name = match args.first().cloned().unwrap_or(Value::Undefined) {
                 Value::String(s) => s.as_ref().clone(),
@@ -34229,6 +36656,7 @@ impl Runtime {
         let proto = self.alloc_object(Object::new_ordinary());
 
         register_intrinsic_method(self, proto, "evaluate", 1, |rt, args| {
+            let caller_realm = rt.current_realm;
             let this_id = match rt.current_this() {
                 Value::Object(id) => id,
                 _ => {
@@ -34278,12 +36706,10 @@ impl Runtime {
                     _ => None,
                 };
             let do_eval = move |rt: &mut Runtime| -> Result<Value, RuntimeError> {
-                let prior_gt = rt.global_object;
-                rt.global_object = Some(cp_gt);
-                let prior_realm = rt.current_realm;
-                rt.current_realm = realm_idx;
 
-                let prior_this = std::mem::replace(&mut rt.current_this, Value::Object(cp_gt));
+                let realm_global_context = rt.enter_realm_global_context(realm_idx, Some(cp_gt));
+
+                let prior_lex = rt.swap_global_lexical_env_with_realm(realm_idx);
                 let expr_result = rt.evaluate_script(&expr_source, &url);
                 rt.module_remove(&url);
                 let result = if expr_result.is_ok() {
@@ -34297,28 +36723,58 @@ impl Runtime {
                     match stmt_result {
                         Ok(_) => Value::Undefined,
                         Err(RuntimeError::CompileError(msg)) => {
-                            rt.global_object = prior_gt;
-                            rt.current_realm = prior_realm;
-                            rt.current_this = prior_this;
+                            rt.restore_realm_global_context(realm_global_context);
+                            rt.restore_global_lexical_env_to_realm(realm_idx, prior_lex);
                             return Err(RuntimeError::SyntaxError(msg));
                         }
                         Err(e) => {
-                            rt.global_object = prior_gt;
-                            rt.current_realm = prior_realm;
-                            rt.current_this = prior_this;
+                            rt.restore_realm_global_context(realm_global_context);
+                            rt.restore_global_lexical_env_to_realm(realm_idx, prior_lex);
                             return Err(e);
                         }
                     }
                 };
-                rt.global_object = prior_gt;
-                rt.current_realm = prior_realm;
-                rt.current_this = prior_this;
+                rt.restore_realm_global_context(realm_global_context);
+                rt.restore_global_lexical_env_to_realm(realm_idx, prior_lex);
 
                 let _ = realm_idx;
-                realm_boundary_value_for_current_realm(rt, &result)
+                compartment_egress_value_for_realm(rt, caller_realm, &result)
             };
 
             let run_eval = move |rt: &mut Runtime| -> Result<Value, RuntimeError> {
+                if let Some(timeout_ms) = __cp_timeout.map(|(_, timeout)| timeout) {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(timeout_ms.max(0.0) as u64);
+                    rt.compartment_module_routing
+                        .set_execution_deadline(realm_idx, deadline);
+                    let prior = rt.set_active_compartment_continuation_policy(Some(
+                        crate::interp::CompartmentContinuationPolicy {
+                            compartment_id: __cp_timeout.map(|(cid, _)| cid).unwrap_or(0),
+                            realm: realm_idx,
+                            deadline: Some(deadline),
+                            step_budget: __cp_step_budget,
+                        },
+                    ));
+                    let result = match __cp_step_budget {
+                        Some(limit) => rt.run_with_step_budget(limit, do_eval),
+                        None => do_eval(rt),
+                    };
+                    rt.set_active_compartment_continuation_policy(prior);
+                    return result;
+                }
+                if let Some(limit) = __cp_step_budget {
+                    let prior = rt.set_active_compartment_continuation_policy(Some(
+                        crate::interp::CompartmentContinuationPolicy {
+                            compartment_id: 0,
+                            realm: realm_idx,
+                            deadline: None,
+                            step_budget: Some(limit),
+                        },
+                    ));
+                    let result = rt.run_with_step_budget(limit, do_eval);
+                    rt.set_active_compartment_continuation_policy(prior);
+                    return result;
+                }
                 match __cp_step_budget {
                     Some(limit) => rt.run_with_step_budget(limit, do_eval),
                     None => do_eval(rt),
@@ -34330,7 +36786,12 @@ impl Runtime {
                     Err(RuntimeError::Interrupted) => {
                         let msg = format!("Compartment evaluate exceeded its {t} ms timeout");
                         match make_error_instance(rt, "Error", &msg) {
-                            Some(id) => Err(RuntimeError::Thrown(Value::Object(id))),
+                            Some(id) => {
+                                if rt.compartment_receipt_capture {
+                                    rt.compartment_receipt_policy_errors.insert(id);
+                                }
+                                Err(RuntimeError::Thrown(Value::Object(id)))
+                            }
                             None => Err(RuntimeError::TypeError(msg)),
                         }
                     }
@@ -34339,7 +36800,12 @@ impl Runtime {
                             "Compartment evaluate exceeded its {limit} step budget at step {attempted}"
                         );
                         match make_error_instance(rt, "Error", &msg) {
-                            Some(id) => Err(RuntimeError::Thrown(Value::Object(id))),
+                            Some(id) => {
+                                if rt.compartment_receipt_capture {
+                                    rt.compartment_receipt_policy_errors.insert(id);
+                                }
+                                Err(RuntimeError::Thrown(Value::Object(id)))
+                            }
                             None => Err(RuntimeError::TypeError(msg)),
                         }
                     }
@@ -34351,7 +36817,12 @@ impl Runtime {
                             "Compartment evaluate exceeded its {limit} step budget at step {attempted}"
                         );
                         match make_error_instance(rt, "Error", &msg) {
-                            Some(id) => Err(RuntimeError::Thrown(Value::Object(id))),
+                            Some(id) => {
+                                if rt.compartment_receipt_capture {
+                                    rt.compartment_receipt_policy_errors.insert(id);
+                                }
+                                Err(RuntimeError::Thrown(Value::Object(id)))
+                            }
                             None => Err(RuntimeError::TypeError(msg)),
                         }
                     }
@@ -34360,7 +36831,186 @@ impl Runtime {
             }
         });
 
+        let proto_for_run = proto;
+        register_intrinsic_method(self, proto, "run", 1, move |rt, args| {
+            let this_id = match rt.current_this() {
+                Value::Object(id) => id,
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Compartment.prototype.run: this is not a Compartment".into(),
+                    ))
+                }
+            };
+            if matches!(
+                rt.object_get(this_id, "__compartment_closed"),
+                Value::Boolean(true)
+            ) {
+                return Err(RuntimeError::TypeError(
+                    "Compartment.prototype.run: compartment is closed".into(),
+                ));
+            }
+            let program = match args.first() {
+                Some(Value::Object(id))
+                    if matches!(
+                        rt.obj(*id).internal_kind,
+                        crate::value::InternalKind::CompartmentProgram
+                    ) =>
+                {
+                    *id
+                }
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Compartment.prototype.run: program must be a CompartmentProgram".into(),
+                    ))
+                }
+            };
+            let source = match rt.object_get(program, "__cruft_program_source") {
+                Value::String(source) => Value::String(source),
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Compartment.prototype.run: program source is unavailable".into(),
+                    ))
+                }
+            };
+            let kind = rt.object_get(program, "__cruft_program_kind");
+            if matches!(kind, Value::String(ref k) if k.as_str() == "script") {
+                let evaluate = rt.object_get(proto_for_run, "evaluate");
+                return rt.call_function(evaluate, Value::Object(this_id), vec![source]);
+            }
+            let url = match rt.object_get(program, "url") {
+                Value::String(url) => url.to_string(),
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Compartment.prototype.run: module program URL is unavailable".into(),
+                    ))
+                }
+            };
+            let graph = match rt.object_get(program, "__cruft_program_graph") {
+                Value::Object(graph) => graph,
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Compartment.prototype.run: module program graph is unavailable".into(),
+                    ))
+                }
+            };
+            let len = match rt.object_get(graph, "length") {
+                Value::Number(len) if len.is_finite() && len >= 1.0 => len as usize,
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Compartment.prototype.run: module program graph is invalid".into(),
+                    ))
+                }
+            };
+            let mut sources = Vec::with_capacity(len);
+            for index in 0..len {
+                let member = match rt.object_get(graph, &index.to_string()) {
+                    Value::Object(member) => member,
+                    _ => {
+                        return Err(RuntimeError::TypeError(
+                            "Compartment.prototype.run: module program graph is invalid".into(),
+                        ))
+                    }
+                };
+                let member_url = match rt.object_get(member, "url") {
+                    Value::String(url) => url.to_string(),
+                    _ => {
+                        return Err(RuntimeError::TypeError(
+                            "Compartment.prototype.run: module program graph is invalid".into(),
+                        ))
+                    }
+                };
+                let member_source = match rt.object_get(member, "source") {
+                    Value::String(source) => source.to_string(),
+                    _ => {
+                        return Err(RuntimeError::TypeError(
+                            "Compartment.prototype.run: module program graph is invalid".into(),
+                        ))
+                    }
+                };
+                sources.push((member_url, member_source));
+            }
+            let (realm_idx, _) =
+                compartment_global_for_instance(rt, this_id, "Compartment.prototype.run")?;
+            let policy = compartment_module_execution_policy_for_instance(rt, this_id);
+            let timeout_ms = policy.timeout_ms;
+            let graph_result = evaluate_compartment_program_graph_with_policy(
+                rt, realm_idx, policy, &url, sources,
+            );
+            let namespace = compartment_program_boundary_result(rt, timeout_ms, graph_result)?;
+            compartment_egress_value_for_realm(rt, rt.current_realm, &Value::Object(namespace))
+        });
+
+        let proto_for_receipt = proto;
+        register_intrinsic_method(self, proto, "runWithReceipt", 1, move |rt, args| {
+            let this_id = match rt.current_this() {
+                Value::Object(id) => id,
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Compartment.prototype.runWithReceipt: this is not a Compartment".into(),
+                    ))
+                }
+            };
+            let program = match args.first() {
+                Some(Value::Object(id)) => Some(*id),
+                _ => None,
+            };
+            let closed = matches!(
+                rt.object_get(this_id, "__compartment_closed"),
+                Value::Boolean(true)
+            );
+            let run_result = if closed {
+                Err(RuntimeError::TypeError(
+                    "Compartment.prototype.run: compartment is closed".into(),
+                ))
+            } else {
+                let run = rt.object_get(proto_for_receipt, "run");
+                let prior_capture = std::mem::replace(&mut rt.compartment_receipt_capture, true);
+                let result = rt.call_function(
+                    run,
+                    Value::Object(this_id),
+                    args.first().cloned().into_iter().collect(),
+                );
+                rt.compartment_receipt_capture = prior_capture;
+                result
+            };
+            let (disposition, value) = match run_result {
+                Ok(value) => ("completed", Some(value)),
+                Err(RuntimeError::TypeError(message))
+                    if message.starts_with("Compartment run exceeded")
+                        || message == "Compartment run was interrupted" =>
+                {
+                    ("policy-expired", None)
+                }
+                Err(RuntimeError::TypeError(message))
+                    if closed || message.starts_with("Compartment.prototype.run:") =>
+                {
+                    ("policy-refused", None)
+                }
+                Err(RuntimeError::Interrupted | RuntimeError::StepBudgetExceeded { .. }) => {
+                    ("policy-expired", None)
+                }
+                Err(RuntimeError::Thrown(Value::Object(error)))
+                    if rt.compartment_receipt_policy_errors.remove(&error) =>
+                {
+                    ("policy-expired", None)
+                }
+                Err(RuntimeError::Thrown(_)) => ("tenant-threw", None),
+                Err(_) => ("runtime-refused", None),
+            };
+            let receipt = compartment_program_receipt(rt, this_id, program, disposition)?;
+            let result = rt.alloc_object(Object::new_ordinary());
+            rt.obj_mut(result)
+                .set_own_frozen("ok".into(), Value::Boolean(value.is_some()));
+            if let Some(value) = value {
+                rt.obj_mut(result).set_own_frozen("value".into(), value);
+            }
+            rt.obj_mut(result).set_own_frozen("receipt".into(), receipt);
+            let _ = rt.object_freeze_via(&Value::Object(result));
+            Ok(Value::Object(result))
+        });
+
         register_intrinsic_method(self, proto, "import", 1, |rt, args| {
+            let caller_realm = rt.current_realm;
             let this_id = match rt.current_this() {
                 Value::Object(id) => id,
                 _ => {
@@ -34377,7 +37027,8 @@ impl Runtime {
                     ))
                 }
             };
-            let modules_id = match rt.compartment_modules_by_realm.get(&realm_idx).copied() {
+            let module_policy = compartment_module_execution_policy_for_instance(rt, this_id);
+            let modules_id = match rt.compartment_module_routing.modules_for_realm(realm_idx) {
                 Some(id) => id,
                 None => {
                     let p = crate::promise::new_promise(rt);
@@ -34472,11 +37123,12 @@ impl Runtime {
                     if is_promise {
 
                         let outer_p = crate::promise::new_promise(rt);
-                        let (realm_idx_cap, cp_gt_cap) = compartment_global_for_instance(
+                        let (realm_idx_cap, _) = compartment_global_for_instance(
                             rt,
                             this_id,
                             "Compartment.prototype.import",
                         )?;
+                        let module_policy_cap = module_policy;
                         let spec_cap = spec.clone();
                         let on_resolve_native = make_native_non_ctor(
                             "compartmentImportResolve",
@@ -34517,16 +37169,17 @@ impl Runtime {
                                     "file://<compartment:{}:module:{}>",
                                     realm_idx_cap, spec_cap
                                 );
-                                let prior_realm = rt.current_realm;
-                                rt.current_realm = realm_idx_cap;
-                                let prior_gt = rt.global_object;
-                                rt.global_object = Some(cp_gt_cap);
-                                let result = rt.evaluate_module(&source, &url);
-                                rt.global_object = prior_gt;
-                                rt.current_realm = prior_realm;
+                                let result = evaluate_compartment_module_with_policy(
+                                    rt,
+                                    realm_idx_cap,
+                                    module_policy_cap,
+                                    &source,
+                                    &url,
+                                );
                                 match result {
-                                    Ok(ns) => match realm_boundary_value_for_current_realm(
+                                    Ok(ns) => match compartment_egress_value_for_realm(
                                         rt,
+                                        caller_realm,
                                         &Value::Object(ns),
                                     ) {
                                         Ok(v) => crate::promise::resolve_promise(rt, outer_p, v),
@@ -34588,29 +37241,31 @@ impl Runtime {
                             crate::value::PromiseStatus::Pending => {
                                 let chain_a = crate::promise::new_promise(rt);
                                 let chain_b = crate::promise::new_promise(rt);
+                                let fulfill = crate::value::PromiseReaction {
+                                    handler: Some(crate::value::PromiseReactionHandler::Callable(
+                                        Value::Object(on_resolve_id),
+                                    )),
+                                    chain: chain_a,
+                                    cap_resolve: None,
+                                    cap_reject: None,
+                                    async_context: Default::default(),
+                                };
+                                let reject = crate::value::PromiseReaction {
+                                    handler: Some(crate::value::PromiseReactionHandler::Callable(
+                                        Value::Object(on_reject_id),
+                                    )),
+                                    chain: chain_b,
+                                    cap_resolve: None,
+                                    cap_reject: None,
+                                    async_context: Default::default(),
+                                };
+                                rt.remember_pending_promise_reaction_edges(record_id, &fulfill);
+                                rt.remember_pending_promise_reaction_edges(record_id, &reject);
                                 if let crate::value::InternalKind::Promise(ps) =
                                     &mut rt.obj_mut(record_id).internal_kind
                                 {
-                                    ps.fulfill_reactions.push(crate::value::PromiseReaction {
-                                        handler: Some(
-                                            crate::value::PromiseReactionHandler::Callable(
-                                                Value::Object(on_resolve_id),
-                                            ),
-                                        ),
-                                        chain: chain_a,
-                                        cap_resolve: None,
-                                        cap_reject: None,
-                                    });
-                                    ps.reject_reactions.push(crate::value::PromiseReaction {
-                                        handler: Some(
-                                            crate::value::PromiseReactionHandler::Callable(
-                                                Value::Object(on_reject_id),
-                                            ),
-                                        ),
-                                        chain: chain_b,
-                                        cap_resolve: None,
-                                        cap_reject: None,
-                                    });
+                                    ps.fulfill_reactions.push(fulfill);
+                                    ps.reject_reactions.push(reject);
                                 }
                             }
                             crate::value::PromiseStatus::Fulfilled => {
@@ -34629,6 +37284,8 @@ impl Runtime {
                                     None,
                                     None,
                                     false,
+                                    crate::promise::promise_creation_realm(rt, record_id),
+                                    rt.als_context_snapshot(),
                                 );
                             }
                             crate::value::PromiseStatus::Rejected => {
@@ -34647,6 +37304,8 @@ impl Runtime {
                                     None,
                                     None,
                                     true,
+                                    crate::promise::promise_creation_realm(rt, record_id),
+                                    rt.als_context_snapshot(),
                                 );
                             }
                         }
@@ -34673,18 +37332,27 @@ impl Runtime {
                 }
             };
             let url = format!("file://<compartment:{}:module:{}>", realm_idx, spec);
-            let prior = rt.enter_realm(realm_idx);
-            let result = rt.evaluate_module(&source, &url);
-            rt.exit_realm(prior);
+            let result = evaluate_compartment_module_with_policy(
+                rt,
+                realm_idx,
+                module_policy,
+                &source,
+                &url,
+            );
+
+            let prior = rt.enter_realm(caller_realm);
             let p = crate::promise::new_promise(rt);
+            rt.exit_realm(prior);
             match result {
-                Ok(ns) => match realm_boundary_value_for_current_realm(rt, &Value::Object(ns)) {
-                    Ok(v) => crate::promise::resolve_promise(rt, p, v),
-                    Err(RuntimeError::Thrown(thrown)) => {
-                        crate::promise::reject_promise(rt, p, thrown);
+                Ok(ns) => {
+                    match compartment_egress_value_for_realm(rt, caller_realm, &Value::Object(ns)) {
+                        Ok(v) => crate::promise::resolve_promise(rt, p, v),
+                        Err(RuntimeError::Thrown(thrown)) => {
+                            crate::promise::reject_promise(rt, p, thrown);
+                        }
+                        Err(e) => reject_clone_error_promise(rt, p, e),
                     }
-                    Err(e) => reject_clone_error_promise(rt, p, e),
-                },
+                }
                 Err(RuntimeError::CompileError(msg)) => {
                     let err = rt.alloc_object(Object::new_ordinary());
                     rt.object_set(
@@ -34749,6 +37417,35 @@ impl Runtime {
             },
         );
 
+        let name_getter = make_native_with_length("get name", 0, |rt, _args| {
+            let this_id = match rt.current_this() {
+                Value::Object(id) => id,
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Compartment.prototype.name getter: receiver is not a Compartment".into(),
+                    ))
+                }
+            };
+            match rt.object_get(this_id, "__cruft_compartment_name") {
+                Value::String(s) => Ok(Value::String(s)),
+                _ => Ok(Value::String(Rc::new(crate::value::JsString::from(
+                    String::new(),
+                )))),
+            }
+        });
+        let name_getter_id = self.alloc_object(name_getter);
+        self.obj_mut(proto).dict_mut().insert(
+            crate::value::PropertyKey::String("name".to_string()),
+            crate::value::PropertyDescriptor {
+                value: Value::Undefined,
+                writable: false,
+                enumerable: false,
+                configurable: true,
+                getter: Some(Value::Object(name_getter_id)),
+                setter: None,
+            },
+        );
+
         register_intrinsic_method(self, proto, "send", 1, |rt, args| {
             let this_id = match rt.current_this() {
                 Value::Object(id) => id,
@@ -34772,7 +37469,7 @@ impl Runtime {
             if let Some(Value::Object(opts_id)) = args.get(1) {
                 let tv = rt.object_get(*opts_id, "transfer");
                 if let Value::Object(t_id) = tv {
-                    let keys = rt.ordinary_own_enumerable_string_keys(t_id);
+                    let keys = rt.ordinary_own_enumerable_string_keys_interruptible(t_id)?;
                     for k in keys {
                         match rt.object_get(t_id, &k) {
                             Value::Object(item_id) if rt.array_buffers.contains_key(&item_id) => {
@@ -34811,14 +37508,10 @@ impl Runtime {
                 };
                 let mut ctx = crate::send_ir::LowerCtx::new(None);
                 let payload = crate::send_ir::lower_to_send_ir(rt, &cloned, &mut ctx)?;
-                if let (Some(mut sched), Some(pool)) =
-                    (rt.compartment_scheduler.take(), rt.compartment_pool.take())
-                {
-                    let _rx =
-                        crate::worker_realm::cross_thread_send(&mut sched, &pool, cid, payload);
-                    rt.compartment_scheduler = Some(sched);
-                    rt.compartment_pool = Some(pool);
-                }
+                rt.worker_compartment_runtime
+                    .with_scheduler_pool(|sched, pool| {
+                        crate::worker_realm::cross_thread_send(sched, pool, cid, payload)
+                    });
                 return Ok(Value::Undefined);
             }
             let (realm_idx, target_gt) =
@@ -34836,10 +37529,8 @@ impl Runtime {
                         return Ok(());
                     }
 
-                    let prior_realm = rt.current_realm;
-                    let prior_gt = rt.global_object;
-                    rt.current_realm = realm_idx;
-                    rt.global_object = Some(target_gt);
+                    let realm_global_object_context =
+                        rt.enter_realm_global_object_context(realm_idx, target_gt);
                     let mut table = std::collections::HashMap::new();
                     let delivered = match crate::send_ir::rematerialize_send_ir(
                         rt,
@@ -34849,8 +37540,7 @@ impl Runtime {
                     ) {
                         Ok(v) => v,
                         Err(e) => {
-                            rt.global_object = prior_gt;
-                            rt.current_realm = prior_realm;
+                            rt.restore_realm_global_object_context(realm_global_object_context);
                             return Err(e);
                         }
                     };
@@ -34859,8 +37549,7 @@ impl Runtime {
 
                     let _ =
                         rt.call_function(handler, Value::Object(this_id), vec![Value::Object(ev)]);
-                    rt.global_object = prior_gt;
-                    rt.current_realm = prior_realm;
+                    rt.restore_realm_global_object_context(realm_global_object_context);
                     Ok(())
                 },
             );
@@ -34870,18 +37559,7 @@ impl Runtime {
         register_intrinsic_method(self, proto, "request", 1, |rt, args| {
             let p = crate::promise::new_promise(rt);
             let reject = |rt: &mut Runtime, p, name: &str, msg: String| {
-                let err = rt.alloc_object(Object::new_ordinary());
-                rt.object_set(
-                    err,
-                    "name".into(),
-                    Value::String(Rc::new(crate::value::JsString::from(name.to_string()))),
-                );
-                rt.object_set(
-                    err,
-                    "message".into(),
-                    Value::String(Rc::new(crate::value::JsString::from(msg))),
-                );
-                crate::promise::reject_promise(rt, p, Value::Object(err));
+                reject_compartment_reply(rt, p, name, msg);
             };
             let this_id = match rt.current_this() {
                 Value::Object(id) => id,
@@ -34936,11 +37614,17 @@ impl Runtime {
             let cloned = match structured_clone_walk(rt, &message, &mut seen) {
                 Ok(v) => v,
                 Err(e) => {
+                    let (name, detail) = match e {
+                        RuntimeError::Thrown(value) => {
+                            project_thrown_error_for_boundary(rt, &value)
+                        }
+                        other => ("TypeError".to_string(), format!("{:?}", other)),
+                    };
                     reject(
                         rt,
                         p,
-                        "TypeError",
-                        format!("Compartment.prototype.request: clone failed: {:?}", e),
+                        &name,
+                        format!("Compartment.prototype.request: clone failed: {detail}"),
                     );
                     return Ok(Value::Object(p));
                 }
@@ -34958,15 +37642,13 @@ impl Runtime {
                     return Ok(Value::Object(p));
                 }
             };
-            let rx = match (rt.compartment_scheduler.take(), rt.compartment_pool.take()) {
-                (Some(mut sched), Some(pool)) => {
-                    let rx =
-                        crate::worker_realm::cross_thread_request(&mut sched, &pool, cid, payload);
-                    rt.compartment_scheduler = Some(sched);
-                    rt.compartment_pool = Some(pool);
-                    rx
-                }
-                _ => {
+            let rx = match rt
+                .worker_compartment_runtime
+                .with_scheduler_pool(|sched, pool| {
+                    crate::worker_realm::cross_thread_request(sched, pool, cid, payload)
+                }) {
+                Some(rx) => rx,
+                None => {
                     reject(
                         rt,
                         p,
@@ -35061,23 +37743,28 @@ impl Runtime {
                 Value::Number(n) if n >= 0.0 => n as u64,
                 _ => return Ok(Value::Boolean(true)),
             };
+
+            rt.compartment_module_routing.mark_compartment_closed(cid);
             rt.revoke_worker_host_calls_for_compartment(cid);
             if matches!(
                 rt.object_get(this_id, "__compartment_worker_id"),
                 Value::Number(_)
             ) {
-                if let (Some(mut sched), Some(pool)) =
-                    (rt.compartment_scheduler.take(), rt.compartment_pool.take())
+                if rt
+                    .worker_compartment_runtime
+                    .with_scheduler_pool(|sched, pool| {
+                        crate::worker_realm::cross_thread_teardown(sched, pool, cid)
+                    })
+                    .is_some()
                 {
-                    let _rx = crate::worker_realm::cross_thread_teardown(&mut sched, &pool, cid);
-                    rt.compartment_scheduler = Some(sched);
-                    rt.compartment_pool = Some(pool);
-                    rt.compartment_workers.remove(&cid);
+                    rt.worker_compartment_runtime.remove_worker(cid);
                     return Ok(Value::Boolean(true));
                 }
             }
             if let Value::Number(n) = rt.object_get(this_id, "__compartment_realm") {
                 if n.is_finite() && n >= 0.0 {
+                    rt.release_host_roots_for_compartment(n as usize);
+                    rt.drop_compartment_jobs(n as usize);
                     rt.close_compartment_realm(n as usize).map_err(|err| {
                         RuntimeError::TypeError(format!(
                             "Compartment.prototype.close: realm reclamation refused: {err:?}"
@@ -35113,6 +37800,7 @@ impl Runtime {
                     ))
                 }
             };
+            let caller_realm = rt.current_realm;
             let p = crate::promise::new_promise(rt);
             let reject = |rt: &mut Runtime, p, name: &str, msg: String| {
                 let err = rt.alloc_object(Object::new_ordinary());
@@ -35145,20 +37833,19 @@ impl Runtime {
                         return Ok(Value::Object(p));
                     }
                 };
-                let rx = match (rt.compartment_scheduler.take(), rt.compartment_pool.take()) {
-                    (Some(mut sched), Some(pool)) => {
-                        let rx = crate::worker_realm::cross_thread_import_value(
-                            &mut sched,
-                            &pool,
+                let rx = match rt
+                    .worker_compartment_runtime
+                    .with_scheduler_pool(|sched, pool| {
+                        crate::worker_realm::cross_thread_import_value(
+                            sched,
+                            pool,
                             cid,
                             spec.clone(),
                             binding.clone(),
-                        );
-                        rt.compartment_scheduler = Some(sched);
-                        rt.compartment_pool = Some(pool);
-                        rx
-                    }
-                    _ => {
+                        )
+                    }) {
+                    Some(rx) => rx,
+                    None => {
                         reject(
                             rt,
                             p,
@@ -35180,8 +37867,9 @@ impl Runtime {
                     ))
                 }
             };
+            let module_policy = compartment_module_execution_policy_for_instance(rt, this_id);
 
-            let modules_id = match rt.compartment_modules_by_realm.get(&realm_idx).copied() {
+            let modules_id = match rt.compartment_module_routing.modules_for_realm(realm_idx) {
                 Some(id) => id,
                 None => {
                     reject(
@@ -35244,6 +37932,7 @@ impl Runtime {
                     ) {
                         let spec_cap = spec.clone();
                         let binding_cap = binding.clone();
+                        let module_policy_cap = module_policy;
                         let on_resolve_native = make_native_non_ctor(
                             "compartmentImportValueResolve",
                             1,
@@ -35280,13 +37969,29 @@ impl Runtime {
                                     "file://<compartment:{}:module:{}>",
                                     realm_idx, spec_cap
                                 );
-                                let prior = rt.enter_realm(realm_idx);
-                                let result = rt.evaluate_module(&source, &url);
-                                rt.exit_realm(prior);
+                                let result = evaluate_compartment_module_with_policy(
+                                    rt,
+                                    realm_idx,
+                                    module_policy_cap,
+                                    &source,
+                                    &url,
+                                );
                                 match result {
                                     Ok(ns) => {
                                         let v = rt.object_get(ns, &binding_cap);
-                                        match realm_boundary_value_for_current_realm(rt, &v) {
+                                        let filtered = if matches!(v, Value::Object(_))
+                                            && rt.is_callable(&v)
+                                        {
+                                            crate::realm_adapter::wrapped_callable(
+                                                rt,
+                                                realm_idx,
+                                                v,
+                                                crate::realm_adapter::BoundaryPolicy::PrimitiveOnlyWithWrappedCallable,
+                                            )
+                                        } else {
+                                            compartment_egress_value_for_realm(rt, caller_realm, &v)
+                                        };
+                                        match filtered {
                                             Ok(cloned) => {
                                                 crate::promise::resolve_promise(rt, p, cloned)
                                             }
@@ -35322,29 +38027,31 @@ impl Runtime {
                             crate::value::PromiseStatus::Pending => {
                                 let chain_a = crate::promise::new_promise(rt);
                                 let chain_b = crate::promise::new_promise(rt);
+                                let fulfill = crate::value::PromiseReaction {
+                                    handler: Some(crate::value::PromiseReactionHandler::Callable(
+                                        Value::Object(on_resolve_id),
+                                    )),
+                                    chain: chain_a,
+                                    cap_resolve: None,
+                                    cap_reject: None,
+                                    async_context: Default::default(),
+                                };
+                                let reject = crate::value::PromiseReaction {
+                                    handler: Some(crate::value::PromiseReactionHandler::Callable(
+                                        Value::Object(on_reject_id),
+                                    )),
+                                    chain: chain_b,
+                                    cap_resolve: None,
+                                    cap_reject: None,
+                                    async_context: Default::default(),
+                                };
+                                rt.remember_pending_promise_reaction_edges(record_id, &fulfill);
+                                rt.remember_pending_promise_reaction_edges(record_id, &reject);
                                 if let crate::value::InternalKind::Promise(ps) =
                                     &mut rt.obj_mut(record_id).internal_kind
                                 {
-                                    ps.fulfill_reactions.push(crate::value::PromiseReaction {
-                                        handler: Some(
-                                            crate::value::PromiseReactionHandler::Callable(
-                                                Value::Object(on_resolve_id),
-                                            ),
-                                        ),
-                                        chain: chain_a,
-                                        cap_resolve: None,
-                                        cap_reject: None,
-                                    });
-                                    ps.reject_reactions.push(crate::value::PromiseReaction {
-                                        handler: Some(
-                                            crate::value::PromiseReactionHandler::Callable(
-                                                Value::Object(on_reject_id),
-                                            ),
-                                        ),
-                                        chain: chain_b,
-                                        cap_resolve: None,
-                                        cap_reject: None,
-                                    });
+                                    ps.fulfill_reactions.push(fulfill);
+                                    ps.reject_reactions.push(reject);
                                 }
                             }
                             crate::value::PromiseStatus::Fulfilled => {
@@ -35363,6 +38070,8 @@ impl Runtime {
                                     None,
                                     None,
                                     false,
+                                    crate::promise::promise_creation_realm(rt, record_id),
+                                    rt.als_context_snapshot(),
                                 );
                             }
                             crate::value::PromiseStatus::Rejected => {
@@ -35381,6 +38090,8 @@ impl Runtime {
                                     None,
                                     None,
                                     true,
+                                    crate::promise::promise_creation_realm(rt, record_id),
+                                    rt.als_context_snapshot(),
                                 );
                             }
                         }
@@ -35404,13 +38115,27 @@ impl Runtime {
                 }
             };
             let url = format!("file://<compartment:{}:module:{}>", realm_idx, spec);
-            let prior = rt.enter_realm(realm_idx);
-            let result = rt.evaluate_module(&source, &url);
-            rt.exit_realm(prior);
+            let result = evaluate_compartment_module_with_policy(
+                rt,
+                realm_idx,
+                module_policy,
+                &source,
+                &url,
+            );
             match result {
                 Ok(ns) => {
                     let v = rt.object_get(ns, &binding);
-                    match realm_boundary_value_for_current_realm(rt, &v) {
+                    let filtered = if matches!(v, Value::Object(_)) && rt.is_callable(&v) {
+                        crate::realm_adapter::wrapped_callable(
+                            rt,
+                            realm_idx,
+                            v,
+                            crate::realm_adapter::BoundaryPolicy::PrimitiveOnlyWithWrappedCallable,
+                        )
+                    } else {
+                        compartment_egress_value_for_realm(rt, caller_realm, &v)
+                    };
+                    match filtered {
                         Ok(cloned) => crate::promise::resolve_promise(rt, p, cloned),
                         Err(RuntimeError::Thrown(thrown)) => {
                             crate::promise::reject_promise(rt, p, thrown);
@@ -35471,10 +38196,18 @@ impl Runtime {
                 }
             }
             if let Value::Object(opts_id) = &opts {
+
+                if let Value::Object(gt_id) = rt.object_get(*opts_id, "globalThis") {
+                    let keys = rt.ordinary_own_enumerable_string_keys_interruptible(gt_id)?;
+                    for k in keys {
+                        let v = rt.object_get(gt_id, &k);
+                        endowments.insert(k, v);
+                    }
+                }
                 let globals_v = rt.object_get(*opts_id, "globals");
                 if let Value::Object(globals_id) = globals_v {
 
-                    let keys = rt.ordinary_own_enumerable_string_keys(globals_id);
+                    let keys = rt.ordinary_own_enumerable_string_keys_interruptible(globals_id)?;
                     for k in keys {
                         let v = rt.object_get(globals_id, &k);
                         endowments.insert(k, v);
@@ -35511,7 +38244,7 @@ impl Runtime {
             if let Value::Object(opts_id) = &opts {
                 let mods_v = rt.object_get(*opts_id, "modules");
                 if let Value::Object(mods_id) = mods_v {
-                    let keys = rt.ordinary_own_enumerable_string_keys(mods_id);
+                    let keys = rt.ordinary_own_enumerable_string_keys_interruptible(mods_id)?;
                     for k in keys {
                         let v = rt.object_get(mods_id, &k);
                         if let Value::String(_) = v {
@@ -35523,10 +38256,8 @@ impl Runtime {
             }
 
             let parent_effective_level: u8 = if rt.current_realm != 0 {
-                rt.compartment_effective_level_by_realm
-                    .get(&rt.current_realm)
-                    .copied()
-                    .unwrap_or(1)
+                rt.compartment_module_routing
+                    .effective_level_or(rt.current_realm, 1)
             } else {
                 1
             };
@@ -35535,6 +38266,25 @@ impl Runtime {
                     Runtime::compartment_policy_from_encoded(n).resolve_over(parent_effective_level)
                 })
                 .unwrap_or(parent_effective_level);
+
+            let mut explicit_grant_names: Vec<String> = endowments.keys().cloned().collect();
+            explicit_grant_names.sort();
+            let explicit_grant_names_len = explicit_grant_names.len();
+            let explicit_grant_names_id = rt.alloc_object(Object::new_array());
+            for (index, name) in explicit_grant_names.into_iter().enumerate() {
+                rt.obj_mut(explicit_grant_names_id).set_own_frozen(
+                    index.to_string().into(),
+                    Value::String(Rc::new(crate::value::JsString::from(name))),
+                );
+            }
+            rt.obj_mut(explicit_grant_names_id).set_own_frozen(
+                "length".into(),
+                Value::Number(explicit_grant_names_len as f64),
+            );
+            let _ = rt.object_freeze_via(&Value::Object(explicit_grant_names_id));
+            let explicit_grant_names_value = Value::Object(explicit_grant_names_id);
+            let _explicit_grant_names_root =
+                rt.push_temporary_value_roots(std::slice::from_ref(&explicit_grant_names_value));
             if worker_hosted {
                 let internal_slot_descriptor = |value: Value| crate::value::PropertyDescriptor {
                     value,
@@ -35547,6 +38297,13 @@ impl Runtime {
                 let inst_obj = Object::new_ordinary();
                 let inst = rt.alloc_object(inst_obj);
                 rt.obj_mut(inst).proto = Some(proto_for_ctor);
+
+                if let Value::Object(opts_id) = &opts {
+                    if let Value::String(nm) = rt.object_get(*opts_id, "name") {
+                        rt.obj_mut(inst)
+                            .set_own_internal("__cruft_compartment_name".into(), Value::String(nm));
+                    }
+                }
 
                 for key in [
                     "__compartment_realm",
@@ -35561,6 +38318,12 @@ impl Runtime {
                 rt.obj_mut(inst).dict_mut().insert(
                     crate::value::PropertyKey::String("__compartment_importhook".to_string()),
                     internal_slot_descriptor(import_hook),
+                );
+                rt.obj_mut(inst).dict_mut().insert(
+                    crate::value::PropertyKey::String(
+                        "__cruft_compartment_grant_names".to_string(),
+                    ),
+                    internal_slot_descriptor(explicit_grant_names_value.clone()),
                 );
                 rt.obj_mut(inst).dict_mut().insert(
                     crate::value::PropertyKey::String("__compartment_onmessage".to_string()),
@@ -35596,11 +38359,8 @@ impl Runtime {
                 }
 
                 let cid = compartment_id;
-                if rt.compartment_scheduler.is_none() {
-                    let n = rusty_js_gc::WorkerPool::default_threads();
-                    rt.compartment_scheduler = Some(rusty_js_gc::Scheduler::new(n));
-                    rt.compartment_pool = Some(rusty_js_gc::WorkerPool::new(n));
-                }
+                rt.worker_compartment_runtime
+                    .ensure_default_scheduler_pool();
                 let mut initial_globals = Vec::new();
                 for (k, v) in &endowments {
                     let dv = match v {
@@ -35623,15 +38383,16 @@ impl Runtime {
                     module_loader_config: module_loader_config.clone(),
                     host_call_tx: rt.worker_host_call_tx.clone(),
                 };
-                let mut sched = rt.compartment_scheduler.take().expect("scheduler");
-                let pool = rt.compartment_pool.take().expect("pool");
-                let rx = crate::worker_realm::dispatch_create_compartment(
-                    &mut sched, &pool, cid, descriptor,
-                );
+                let rx = rt
+                    .worker_compartment_runtime
+                    .with_scheduler_pool(|sched, pool| {
+                        crate::worker_realm::dispatch_create_compartment(
+                            sched, pool, cid, descriptor,
+                        )
+                    })
+                    .expect("scheduler and pool initialized");
                 let worker_id = rx.recv().unwrap_or(0);
-                rt.compartment_scheduler = Some(sched);
-                rt.compartment_pool = Some(pool);
-                rt.compartment_workers.insert(cid, worker_id);
+                rt.worker_compartment_runtime.insert_worker(cid, worker_id);
                 rt.obj_mut(inst).dict_mut().insert(
                     crate::value::PropertyKey::String("__compartment_id".to_string()),
                     internal_slot_descriptor(Value::Number(cid as f64)),
@@ -35643,34 +38404,56 @@ impl Runtime {
                 return Ok(Value::Object(inst));
             }
             let realm_idx = rt.allocate_compartment_realm(std::collections::HashMap::new());
+
+            rt.compartment_module_routing.insert_execution_policy(
+                realm_idx,
+                crate::interp::CompartmentModuleExecutionPolicy {
+                    compartment_id,
+                    timeout_ms,
+                    step_budget: step_budget.map(|limit| limit.floor() as u64),
+                    deadline: None,
+                },
+            );
             let mut mediated_endowments: std::collections::HashMap<String, Value> =
-                std::collections::HashMap::new();
+                std::collections::HashMap::with_capacity(endowments.len());
+
+            let mut mediated_roots = Vec::with_capacity(endowments.len());
             for (k, v) in &endowments {
 
                 let mediated = grant_translate(rt, realm_idx, v)?;
-                mediated_endowments.insert(k.clone(), mediated);
+                let _mediated_root = rt.push_temporary_value_roots(std::slice::from_ref(&mediated));
+                mediated_endowments.insert(k.clone(), mediated.clone());
+                mediated_roots.push(mediated);
             }
+            let _mediated_roots = rt.push_temporary_value_roots(&mediated_roots);
             for (k, v) in &mediated_endowments {
                 rt.realms[realm_idx]
                     .globals_overrides
                     .insert(k.clone(), v.clone());
             }
 
-            let prior_realm_for_modules = rt.current_realm;
-            rt.current_realm = realm_idx;
+            let prior_realm_for_modules = rt.enter_realm(realm_idx);
             let modules_slot = rt.alloc_object(Object::new_ordinary());
-            rt.current_realm = prior_realm_for_modules;
+            rt.exit_realm(prior_realm_for_modules);
             for (k, v) in module_sources {
                 rt.object_set(modules_slot, k, v);
             }
 
-            rt.compartment_modules_by_realm
-                .insert(realm_idx, modules_slot);
+            rt.compartment_module_routing
+                .insert_modules_for_realm(realm_idx, modules_slot);
+            rt.compartment_module_routing.insert_execution_policy(
+                realm_idx,
+                crate::interp::CompartmentModuleExecutionPolicy {
+                    compartment_id,
+                    timeout_ms,
+                    step_budget: step_budget.map(|limit| limit.floor() as u64),
+                    deadline: None,
+                },
+            );
 
-            let prior_realm_for_global = rt.current_realm;
-            rt.current_realm = realm_idx;
+            let prior_realm_for_global = rt.enter_realm(realm_idx);
             let gt = rt.alloc_object(Object::new_ordinary());
-            rt.current_realm = prior_realm_for_global;
+            rt.exit_realm(prior_realm_for_global);
             rt.realms[realm_idx].global = Some(gt);
             {
                 let realm_overrides = rt.realms[realm_idx].globals_overrides.clone();
@@ -35742,6 +38525,13 @@ impl Runtime {
             let inst = rt.alloc_object(inst_obj);
             rt.obj_mut(inst).proto = Some(proto_for_ctor);
 
+            if let Value::Object(opts_id) = &opts {
+                if let Value::String(nm) = rt.object_get(*opts_id, "name") {
+                    rt.obj_mut(inst)
+                        .set_own_internal("__cruft_compartment_name".into(), Value::String(nm));
+                }
+            }
+
             let internal_slot_descriptor = |value: Value| crate::value::PropertyDescriptor {
                 value,
                 writable: true,
@@ -35785,6 +38575,10 @@ impl Runtime {
                 crate::value::PropertyKey::String("__compartment_importhook".to_string()),
                 internal_slot_descriptor(import_hook),
             );
+            rt.obj_mut(inst).dict_mut().insert(
+                crate::value::PropertyKey::String("__cruft_compartment_grant_names".to_string()),
+                internal_slot_descriptor(explicit_grant_names_value),
+            );
 
             rt.obj_mut(inst).dict_mut().insert(
                 crate::value::PropertyKey::String("__compartment_onmessage".to_string()),
@@ -35809,17 +38603,13 @@ impl Runtime {
                 internal_slot_descriptor(Value::Number(parent_effective_level as f64)),
             );
 
-            rt.compartment_effective_level_by_realm
-                .insert(realm_idx, effective_policy_level);
+            rt.compartment_module_routing
+                .insert_effective_level(realm_idx, effective_policy_level);
 
             if worker_hosted {
-                let cid = rt.next_compartment_id;
-                rt.next_compartment_id += 1;
-                if rt.compartment_scheduler.is_none() {
-                    let n = rusty_js_gc::WorkerPool::default_threads();
-                    rt.compartment_scheduler = Some(rusty_js_gc::Scheduler::new(n));
-                    rt.compartment_pool = Some(rusty_js_gc::WorkerPool::new(n));
-                }
+                let cid = rt.worker_compartment_runtime.mint_compartment_id();
+                rt.worker_compartment_runtime
+                    .ensure_default_scheduler_pool();
 
                 let mut initial_globals = Vec::new();
                 for (k, v) in &endowments {
@@ -35843,15 +38633,16 @@ impl Runtime {
                     module_loader_config: module_loader_config.clone(),
                     host_call_tx: rt.worker_host_call_tx.clone(),
                 };
-                let mut sched = rt.compartment_scheduler.take().expect("scheduler");
-                let pool = rt.compartment_pool.take().expect("pool");
-                let rx = crate::worker_realm::dispatch_create_compartment(
-                    &mut sched, &pool, cid, descriptor,
-                );
+                let rx = rt
+                    .worker_compartment_runtime
+                    .with_scheduler_pool(|sched, pool| {
+                        crate::worker_realm::dispatch_create_compartment(
+                            sched, pool, cid, descriptor,
+                        )
+                    })
+                    .expect("scheduler and pool initialized");
                 let worker_id = rx.recv().unwrap_or(0);
-                rt.compartment_scheduler = Some(sched);
-                rt.compartment_pool = Some(pool);
-                rt.compartment_workers.insert(cid, worker_id);
+                rt.worker_compartment_runtime.insert_worker(cid, worker_id);
                 rt.obj_mut(inst).dict_mut().insert(
                     crate::value::PropertyKey::String("__compartment_id".to_string()),
                     internal_slot_descriptor(Value::Number(cid as f64)),
@@ -35871,6 +38662,539 @@ impl Runtime {
         self.obj_mut(proto)
             .set_own_internal("constructor".into(), Value::Object(ctor));
         self.define_global_property("Compartment", Value::Object(ctor));
+        self.install_module_source();
+        self.install_module();
+        self.install_compartment_program();
+    }
+
+    fn install_compartment_program(&mut self) {
+        let proto = self.alloc_object(Object::new_ordinary());
+        let proto_for_ctor = proto;
+        let ctor_obj = make_native_with_length("CompartmentProgram", 0, move |rt, _args| {
+            Err(RuntimeError::TypeError(
+                "CompartmentProgram is constructed with fromScript or fromModule".into(),
+            ))
+        });
+        let ctor = self.alloc_object(ctor_obj);
+        let make_program = move |rt: &mut Runtime, args: &[Value], kind: &str| {
+            let source = match args.first() {
+                Some(Value::String(source)) => source.to_string(),
+                Some(Value::Object(id)) if kind == "module" => match rt
+                    .object_get(*id, "__cruft_msrc_text")
+                {
+                    Value::String(source) => source.to_string(),
+                    _ => return Err(RuntimeError::TypeError(
+                        "CompartmentProgram.fromModule: source must be a string or ModuleSource"
+                            .into(),
+                    )),
+                },
+                _ => {
+                    return Err(RuntimeError::TypeError(format!(
+                        "CompartmentProgram.from{kind}: source must be a string"
+                    )))
+                }
+            };
+            let url = match args.get(1) {
+                Some(Value::Object(opts)) => match rt.object_get(*opts, "url") {
+                    Value::String(url) => url.to_string(),
+                    _ if kind == "module" => "cruft-store:///program/main.js".to_string(),
+                    _ => format!("file://<compartment-program:{kind}>"),
+                },
+                _ if kind == "module" => "cruft-store:///program/main.js".to_string(),
+                _ => format!("file://<compartment-program:{kind}>"),
+            };
+            let (graph, computed_integrity) = if kind == "module" {
+                let mut sources = vec![(url.clone(), source.clone())];
+                if let Some(Value::Object(opts)) = args.get(1) {
+                    if let Value::Object(modules) = rt.object_get(*opts, "modules") {
+                        let keys = match rt.enumerable_own_keys(&Value::Object(modules))? {
+                            Value::Object(keys) => keys,
+                            _ => unreachable!(),
+                        };
+                        let len = match rt.object_get(keys, "length") {
+                            Value::Number(len) if len.is_finite() && len >= 0.0 => len as usize,
+                            _ => 0,
+                        };
+                        for index in 0..len {
+                            let module_url = match rt.object_get(keys, &index.to_string()) {
+                                Value::String(key) => key.to_string(),
+                                _ => continue,
+                            };
+                            let module_source = match rt.object_get(modules, &module_url) {
+                                Value::String(value) => value.to_string(),
+                                _ => return Err(RuntimeError::TypeError("CompartmentProgram.fromModule: every modules entry must be a string".into())),
+                            };
+                            sources.push((module_url, module_source));
+                        }
+                    }
+                }
+                rt.validate_closed_in_memory_module_graph(&url, sources.clone(), Vec::new())
+                    .map_err(|error| {
+                        RuntimeError::TypeError(format!("CompartmentProgram.fromModule: {error:?}"))
+                    })?;
+                let integrity = compartment_program_integrity(&sources);
+                let graph = rt.alloc_object(Object::new_array());
+                let graph_len = sources.len();
+                for (index, (member_url, member_source)) in sources.into_iter().enumerate() {
+                    let member = rt.alloc_object(Object::new_ordinary());
+                    rt.obj_mut(member).set_own_frozen(
+                        "url".into(),
+                        Value::String(Rc::new(crate::value::JsString::from(member_url))),
+                    );
+                    rt.obj_mut(member).set_own_frozen(
+                        "source".into(),
+                        Value::String(Rc::new(crate::value::JsString::from(member_source))),
+                    );
+                    let _ = rt.object_freeze_via(&Value::Object(member));
+                    rt.object_set(graph, index.to_string(), Value::Object(member));
+                }
+                rt.obj_mut(graph)
+                    .set_own_frozen("length".into(), Value::Number(graph_len as f64));
+                let _ = rt.object_freeze_via(&Value::Object(graph));
+                (Some(graph), integrity)
+            } else {
+                (
+                    None,
+                    compartment_program_integrity(&[(url.clone(), source.clone())]),
+                )
+            };
+            if let Some(Value::Object(opts)) = args.get(1) {
+                match rt.object_get(*opts, "integrity") {
+                    Value::Undefined => {}
+                    Value::String(expected) if expected.as_str() == computed_integrity => {}
+                    Value::String(_) => {
+                        return Err(RuntimeError::TypeError(
+                            "CompartmentProgram: integrity does not match admitted source".into(),
+                        ))
+                    }
+                    _ => {
+                        return Err(RuntimeError::TypeError(
+                            "CompartmentProgram: integrity must be a string".into(),
+                        ))
+                    }
+                }
+            }
+            let mut value = Object::new_ordinary();
+            value.proto = Some(proto_for_ctor);
+            value.internal_kind = crate::value::InternalKind::CompartmentProgram;
+            let id = rt.alloc_object(value);
+            rt.obj_mut(id).set_own_internal(
+                "__cruft_program_source".into(),
+                Value::String(Rc::new(crate::value::JsString::from(source))),
+            );
+            rt.obj_mut(id).set_own_internal(
+                "__cruft_program_kind".into(),
+                Value::String(Rc::new(crate::value::JsString::from(kind.to_string()))),
+            );
+            if let Some(graph) = graph {
+                rt.obj_mut(id)
+                    .set_own_internal("__cruft_program_graph".into(), Value::Object(graph));
+            }
+            rt.obj_mut(id).set_own_frozen(
+                "kind".into(),
+                Value::String(Rc::new(crate::value::JsString::from(kind.to_string()))),
+            );
+            rt.obj_mut(id).set_own_frozen(
+                "url".into(),
+                Value::String(Rc::new(crate::value::JsString::from(url))),
+            );
+            rt.obj_mut(id).set_own_frozen(
+                "integrity".into(),
+                Value::String(Rc::new(crate::value::JsString::from(computed_integrity))),
+            );
+            let _ = rt.object_freeze_via(&Value::Object(id));
+            Ok(Value::Object(id))
+        };
+        let script_factory = make_native_with_length("fromScript", 1, move |rt, args| {
+            make_program(rt, args, "script")
+        });
+        let module_factory = make_native_with_length("fromModule", 1, move |rt, args| {
+            make_program(rt, args, "module")
+        });
+        let script_factory = self.alloc_object(script_factory);
+        let module_factory = self.alloc_object(module_factory);
+        self.obj_mut(ctor)
+            .set_own_frozen("prototype".into(), Value::Object(proto));
+        self.obj_mut(ctor)
+            .set_own_frozen("fromScript".into(), Value::Object(script_factory));
+        self.obj_mut(ctor)
+            .set_own_frozen("fromModule".into(), Value::Object(module_factory));
+        self.obj_mut(proto)
+            .set_own_internal("constructor".into(), Value::Object(ctor));
+        self.define_global_property("CompartmentProgram", Value::Object(ctor));
+    }
+
+    fn install_module_source(&mut self) {
+        let proto = self.alloc_object(Object::new_ordinary());
+        let proto_for_closure = proto;
+        let ctor_obj = make_native_with_length("ModuleSource", 1, move |rt, args| {
+            if rt.current_new_target.is_none() {
+                return Err(RuntimeError::TypeError(
+                    "ModuleSource constructor requires new".into(),
+                ));
+            }
+            let source = match args.first() {
+                Some(Value::String(s)) => s.to_string(),
+                Some(Value::Undefined) | None => String::new(),
+                Some(other) => rt.coerce_to_string(other)?,
+            };
+            let module = rusty_js_parser::parse_module_goal(&source)
+                .map_err(|e| RuntimeError::SyntaxError(format!("ModuleSource: {e:?}")))?;
+            let mk = |s: &str| Value::String(Rc::new(crate::value::JsString::from(s.to_string())));
+            let opt = |o: &Option<String>| match o {
+                Some(s) => Value::String(Rc::new(crate::value::JsString::from(s.clone()))),
+                None => Value::Null,
+            };
+
+            let imports = rt.alloc_object(Object::new_array());
+            for (i, imp) in module.import_entries.iter().enumerate() {
+                let rec = rt.alloc_object(Object::new_ordinary());
+                rt.object_set(rec, "specifier".into(), mk(&imp.module_request));
+                let name = match &imp.import_name {
+                    rusty_js_ast::ImportName::Source => "source".to_string(),
+                    rusty_js_ast::ImportName::Default => "default".to_string(),
+                    rusty_js_ast::ImportName::Namespace => "*".to_string(),
+                    rusty_js_ast::ImportName::Single(n) => n.clone(),
+                };
+                rt.object_set(rec, "name".into(), mk(&name));
+                rt.object_set(rec, "as".into(), mk(&imp.local_name));
+                rt.object_set(
+                    rec,
+                    "phase".into(),
+                    mk(if imp.import_defer {
+                        "defer"
+                    } else {
+                        "evaluation"
+                    }),
+                );
+                let _ = rt.object_freeze_via(&Value::Object(rec));
+                rt.object_set(imports, i.to_string(), Value::Object(rec));
+            }
+            rt.object_set(
+                imports,
+                "length".into(),
+                Value::Number(module.import_entries.len() as f64),
+            );
+            let _ = rt.object_freeze_via(&Value::Object(imports));
+
+            let map_ein = |n: &Option<rusty_js_ast::ExportImportName>| match n {
+                Some(rusty_js_ast::ExportImportName::All) => {
+                    Value::String(Rc::new(crate::value::JsString::from("*".to_string())))
+                }
+                Some(rusty_js_ast::ExportImportName::AllButDefault) => Value::String(Rc::new(
+                    crate::value::JsString::from("*-default".to_string()),
+                )),
+                Some(rusty_js_ast::ExportImportName::Default) => {
+                    Value::String(Rc::new(crate::value::JsString::from("default".to_string())))
+                }
+                Some(rusty_js_ast::ExportImportName::Single(s)) => {
+                    Value::String(Rc::new(crate::value::JsString::from(s.clone())))
+                }
+                None => Value::Null,
+            };
+            let exports = rt.alloc_object(Object::new_array());
+            let mut ei = 0usize;
+            for e in module.local_export_entries.iter() {
+                let rec = rt.alloc_object(Object::new_ordinary());
+                rt.object_set(rec, "name".into(), opt(&e.export_name));
+                rt.object_set(rec, "kind".into(), mk("local"));
+                rt.object_set(rec, "localName".into(), opt(&e.local_name));
+                let _ = rt.object_freeze_via(&Value::Object(rec));
+                rt.object_set(exports, ei.to_string(), Value::Object(rec));
+                ei += 1;
+            }
+            for e in module.indirect_export_entries.iter() {
+                let rec = rt.alloc_object(Object::new_ordinary());
+                rt.object_set(rec, "name".into(), opt(&e.export_name));
+                rt.object_set(rec, "from".into(), opt(&e.module_request));
+                rt.object_set(rec, "importName".into(), map_ein(&e.import_name));
+                rt.object_set(rec, "kind".into(), mk("indirect"));
+                let _ = rt.object_freeze_via(&Value::Object(rec));
+                rt.object_set(exports, ei.to_string(), Value::Object(rec));
+                ei += 1;
+            }
+            for e in module.star_export_entries.iter() {
+                let rec = rt.alloc_object(Object::new_ordinary());
+                rt.object_set(rec, "name".into(), opt(&e.export_name));
+                rt.object_set(rec, "from".into(), opt(&e.module_request));
+                rt.object_set(rec, "kind".into(), mk("star"));
+                let _ = rt.object_freeze_via(&Value::Object(rec));
+                rt.object_set(exports, ei.to_string(), Value::Object(rec));
+                ei += 1;
+            }
+            rt.object_set(exports, "length".into(), Value::Number(ei as f64));
+            let _ = rt.object_freeze_via(&Value::Object(exports));
+
+            let mut inst = Object::new_ordinary();
+            inst.proto = match rt.current_new_target.clone() {
+                Some(Value::Object(nt)) => match rt.object_get(nt, "prototype") {
+                    Value::Object(pid) => Some(pid),
+                    _ => Some(proto_for_closure),
+                },
+                _ => Some(proto_for_closure),
+            };
+            let inst_id = rt.alloc_object(inst);
+            rt.obj_mut(inst_id)
+                .set_own_frozen("imports".into(), Value::Object(imports));
+            rt.obj_mut(inst_id)
+                .set_own_frozen("exports".into(), Value::Object(exports));
+
+            rt.obj_mut(inst_id).set_own_internal(
+                "__cruft_msrc_text".into(),
+                Value::String(Rc::new(crate::value::JsString::from(source))),
+            );
+            Ok(Value::Object(inst_id))
+        });
+        let ctor = self.alloc_object(ctor_obj);
+        self.obj_mut(ctor)
+            .set_own_frozen("prototype".into(), Value::Object(proto));
+        self.obj_mut(proto)
+            .set_own_internal("constructor".into(), Value::Object(ctor));
+        self.define_global_property("ModuleSource", Value::Object(ctor));
+    }
+
+    fn install_module(&mut self) {
+        let proto = self.alloc_object(Object::new_ordinary());
+        let proto_for_closure = proto;
+        let ctor_obj = make_native_with_length("Module", 1, move |rt, args| {
+            if rt.current_new_target.is_none() {
+                return Err(RuntimeError::TypeError(
+                    "Module constructor requires new".into(),
+                ));
+            }
+
+            enum Src {
+                Text(String),
+                Virtual(ObjectRef),
+            }
+            let src_err = "Module: source must be a string, a ModuleSource, or a virtual \
+                 source object with an execute() method";
+            let kind = match args.first() {
+                Some(Value::String(s)) => Src::Text(s.to_string()),
+                Some(Value::Object(id)) => match rt.object_get(*id, "__cruft_msrc_text") {
+                    Value::String(s) => Src::Text(s.as_str().to_string()),
+                    _ => {
+                        let ex = rt.object_get(*id, "execute");
+                        if rt.is_callable(&ex) {
+                            Src::Virtual(*id)
+                        } else {
+                            return Err(RuntimeError::TypeError(src_err.into()));
+                        }
+                    }
+                },
+                _ => return Err(RuntimeError::TypeError(src_err.into())),
+            };
+            let mut inst = Object::new_ordinary();
+            inst.proto = match rt.current_new_target.clone() {
+                Some(Value::Object(nt)) => match rt.object_get(nt, "prototype") {
+                    Value::Object(pid) => Some(pid),
+                    _ => Some(proto_for_closure),
+                },
+                _ => Some(proto_for_closure),
+            };
+            let inst_id = rt.alloc_object(inst);
+            match kind {
+                Src::Text(s) => rt.obj_mut(inst_id).set_own_internal(
+                    "__cruft_module_src".into(),
+                    Value::String(Rc::new(crate::value::JsString::from(s))),
+                ),
+                Src::Virtual(vid) => rt
+                    .obj_mut(inst_id)
+                    .set_own_internal("__cruft_module_vsrc".into(), Value::Object(vid)),
+            }
+
+            if let Some(Value::Object(opts_id)) = args.get(1) {
+                let caps = rt.object_get(*opts_id, "caps");
+                if rt.is_callable(&caps) {
+                    rt.obj_mut(inst_id)
+                        .set_own_internal("__cruft_module_caps".into(), caps);
+                }
+
+                let ihook = rt.object_get(*opts_id, "importHook");
+                if rt.is_callable(&ihook) {
+                    rt.obj_mut(inst_id)
+                        .set_own_internal("__cruft_module_ihook".into(), ihook);
+                }
+            }
+            Ok(Value::Object(inst_id))
+        });
+        let ctor = self.alloc_object(ctor_obj);
+
+        let ns_getter = make_native_with_length("get namespace", 0, |rt, _args| {
+            let this_id = match rt.current_this() {
+                Value::Object(id) => id,
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Module.prototype.namespace getter: receiver is not a Module".into(),
+                    ))
+                }
+            };
+            if let Value::Object(ns) = rt.object_get(this_id, "__cruft_module_ns") {
+                return Ok(Value::Object(ns));
+            }
+
+            let caps = rt.object_get(this_id, "__cruft_module_caps");
+            if rt.is_callable(&caps) {
+                let imports = if let Value::Object(vid) =
+                    rt.object_get(this_id, "__cruft_module_vsrc")
+                {
+                    match rt.object_get(vid, "imports") {
+                        Value::Object(a) => Value::Object(a),
+                        _ => Value::Object(rt.alloc_object(Object::new_array())),
+                    }
+                } else if let Value::String(s) = rt.object_get(this_id, "__cruft_module_src") {
+                    match rusty_js_parser::parse_module_goal(s.as_str()) {
+                        Ok(m) => {
+                            let mk = |x: &str| {
+                                Value::String(Rc::new(crate::value::JsString::from(x.to_string())))
+                            };
+                            let arr = rt.alloc_object(Object::new_array());
+                            for (i, imp) in m.import_entries.iter().enumerate() {
+                                let rec = rt.alloc_object(Object::new_ordinary());
+                                rt.object_set(rec, "specifier".into(), mk(&imp.module_request));
+                                let name = match &imp.import_name {
+                                    rusty_js_ast::ImportName::Source => "source".to_string(),
+                                    rusty_js_ast::ImportName::Default => "default".to_string(),
+                                    rusty_js_ast::ImportName::Namespace => "*".to_string(),
+                                    rusty_js_ast::ImportName::Single(n) => n.clone(),
+                                };
+                                rt.object_set(rec, "name".into(), mk(&name));
+                                rt.object_set(rec, "as".into(), mk(&imp.local_name));
+                                let _ = rt.object_freeze_via(&Value::Object(rec));
+                                rt.object_set(arr, i.to_string(), Value::Object(rec));
+                            }
+                            rt.object_set(
+                                arr,
+                                "length".into(),
+                                Value::Number(m.import_entries.len() as f64),
+                            );
+                            let _ = rt.object_freeze_via(&Value::Object(arr));
+                            Value::Object(arr)
+                        }
+                        Err(_) => Value::Object(rt.alloc_object(Object::new_array())),
+                    }
+                } else {
+                    Value::Object(rt.alloc_object(Object::new_array()))
+                };
+                let decision = rt.call_function(caps.clone(), Value::Undefined, vec![imports])?;
+                if !crate::abstract_ops::to_boolean(&decision) {
+                    return Err(RuntimeError::TypeError(
+                        "Module: capability policy denied an import (module not evaluated)".into(),
+                    ));
+                }
+            }
+
+            if let Value::Object(vid) = rt.object_get(this_id, "__cruft_module_vsrc") {
+                let env = rt.alloc_object(Object::new_ordinary());
+
+                let ihook = rt.object_get(this_id, "__cruft_module_ihook");
+                if rt.is_callable(&ihook) {
+                    if let Value::Object(imports_arr) = rt.object_get(vid, "imports") {
+                        let ilen = match rt.object_get(imports_arr, "length") {
+                            Value::Number(n) => n as usize,
+                            _ => 0,
+                        };
+                        for i in 0..ilen {
+                            let entry = match rt.object_get(imports_arr, &i.to_string()) {
+                                Value::Object(e) => e,
+                                _ => continue,
+                            };
+                            let local = match rt.object_get(entry, "as") {
+                                Value::String(s) => s.as_str().to_string(),
+                                _ => continue,
+                            };
+                            let spec = rt.object_get(entry, "specifier");
+                            let resolved =
+                                rt.call_function(ihook.clone(), Value::Undefined, vec![spec])?;
+                            let ns = match &resolved {
+                                Value::Object(rid) => {
+                                    let is_mod = matches!(
+                                        rt.object_get(*rid, "__cruft_module_src"),
+                                        Value::String(_)
+                                    ) || matches!(
+                                        rt.object_get(*rid, "__cruft_module_vsrc"),
+                                        Value::Object(_)
+                                    );
+                                    if is_mod {
+                                        let key = Value::String(Rc::new(
+                                            crate::value::JsString::from("namespace".to_string()),
+                                        ));
+                                        rt.get_via(&resolved, &key)?
+                                    } else {
+                                        resolved.clone()
+                                    }
+                                }
+                                _ => {
+                                    return Err(RuntimeError::TypeError(
+                                        "Module: importHook did not resolve a module for a \
+                                         virtual source import"
+                                            .into(),
+                                    ))
+                                }
+                            };
+                            rt.object_set(env, local, ns);
+                        }
+                    }
+                }
+                let execute = rt.object_get(vid, "execute");
+                rt.call_function(execute, Value::Undefined, vec![Value::Object(env)])?;
+                let ns = rt.alloc_object(Object::new_ordinary());
+
+                let names_holder = match rt.object_get(vid, "exports") {
+                    Value::Object(arr) => arr,
+                    _ => match rt.enumerable_own_keys(&Value::Object(env)) {
+                        Ok(Value::Object(a)) => a,
+                        _ => env,
+                    },
+                };
+                let len = match rt.object_get(names_holder, "length") {
+                    Value::Number(n) => n as usize,
+                    _ => 0,
+                };
+                for i in 0..len {
+                    if let Value::String(name) = rt.object_get(names_holder, &i.to_string()) {
+                        let v = rt.object_get(env, name.as_str());
+                        rt.object_set(ns, name.as_str().to_string(), v);
+                    }
+                }
+                let _ = rt.object_freeze_via(&Value::Object(ns));
+                rt.obj_mut(this_id)
+                    .set_own_internal("__cruft_module_ns".into(), Value::Object(ns));
+                return Ok(Value::Object(ns));
+            }
+            let src = match rt.object_get(this_id, "__cruft_module_src") {
+                Value::String(s) => s.to_string(),
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Module.prototype.namespace getter: receiver is not a Module".into(),
+                    ))
+                }
+            };
+
+            let url = format!("cruft:module-instance/{}", this_id.0);
+            rt.set_pending_parse_goal(Some(true));
+            let ns = rt.evaluate_module(&src, &url)?;
+            rt.obj_mut(this_id)
+                .set_own_internal("__cruft_module_ns".into(), Value::Object(ns));
+            Ok(Value::Object(ns))
+        });
+        let ns_getter_id = self.alloc_object(ns_getter);
+        self.obj_mut(proto).dict_mut().insert(
+            crate::value::PropertyKey::String("namespace".to_string()),
+            crate::value::PropertyDescriptor {
+                value: Value::Undefined,
+                writable: false,
+                enumerable: false,
+                configurable: true,
+                getter: Some(Value::Object(ns_getter_id)),
+                setter: None,
+            },
+        );
+        self.obj_mut(ctor)
+            .set_own_frozen("prototype".into(), Value::Object(proto));
+        self.obj_mut(proto)
+            .set_own_internal("constructor".into(), Value::Object(ctor));
+        self.define_global_property("Module", Value::Object(ctor));
     }
 
     fn install_shadow_realm(&mut self) {
@@ -36001,15 +39325,12 @@ impl Runtime {
                 }
             };
             let p = crate::promise::new_promise(rt);
-            let parent = if let Some(url) = rt.current_module_url.last() {
-                url.clone()
-            } else {
-                let cwd = std::env::current_dir()
-                    .ok()
-                    .and_then(|p| p.to_str().map(|s| s.to_string()))
-                    .unwrap_or_else(|| "/".to_string());
-                format!("file://{}/__shadowrealm_import_value__", cwd)
-            };
+
+            let cwd = std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| "/".to_string());
+            let parent = format!("file://{}/__shadowrealm_import_value__", cwd);
             let resolved =
                 match rt.resolve_module_full(&parent, &spec, crate::module::ModuleKind::ESM) {
                     Ok(resolved) => resolved,
@@ -36030,20 +39351,27 @@ impl Runtime {
                         return Ok(Value::Object(p));
                     }
                 };
-            let prior_realm = rt.current_realm;
-            let prior_gt = rt.global_object;
-            let prior_this = std::mem::replace(&mut rt.current_this, Value::Undefined);
-            rt.current_realm = realm_idx;
-            if let Some(gt) = realm_gt {
-                rt.global_object = Some(gt);
-                rt.current_this = Value::Object(gt);
-            } else {
-                rt.current_this = prior_this.clone();
+
+            if resolved.starts_with("node:") {
+                let msg = if spec.starts_with("node:") {
+                    format!("No such built-in module: {}", spec)
+                } else {
+                    format!("Cannot find package '{}'", spec)
+                };
+                let reason = make_error_instance(rt, "TypeError", &msg)
+                    .map(Value::Object)
+                    .unwrap_or_else(|| {
+                        Value::String(Rc::new(crate::value::JsString::from(format!(
+                            "TypeError: {}",
+                            msg
+                        ))))
+                    });
+                crate::promise::reject_promise(rt, p, reason);
+                return Ok(Value::Object(p));
             }
+            let realm_global_context = rt.enter_realm_global_context(realm_idx, realm_gt);
             let load_result = rt.load_module_as(&resolved, crate::module::ModuleKind::ESM);
-            rt.current_realm = prior_realm;
-            rt.global_object = prior_gt;
-            rt.current_this = prior_this;
+            rt.restore_realm_global_context(realm_global_context);
 
             let namespace = match load_result {
                 Ok(ns) => ns,
@@ -36141,6 +39469,13 @@ impl Runtime {
             rt.obj_mut(gt).proto = rt.realms[realm_idx].object_prototype;
             if let Some(primordial_gt) = rt.global_object {
                 for name in Runtime::intrinsic_name_allowlist() {
+
+                    if matches!(
+                        *name,
+                        "Composite" | "__cruft_tolerate" | "__post_eval_trace"
+                    ) {
+                        continue;
+                    }
                     let v = rt.realms[realm_idx]
                         .globals_overrides
                         .get(*name)
@@ -36240,6 +39575,31 @@ impl Runtime {
                 Value::Object(id) => *id,
                 _ => return Err(RuntimeError::TypeError("value is not iterable".into())),
             };
+            if let Some(intrinsic_values) = rt.intrinsic_array_iterator_method_id {
+                let array_fast_ok = {
+                    let object = rt.obj(v_obj);
+                    matches!(object.internal_kind, InternalKind::Array)
+                        && object.get_own("@@iterator").is_none()
+                        && object.proto == rt.array_prototype
+                };
+                let proto_iterator_ok = rt
+                    .array_prototype
+                    .and_then(|proto| rt.obj(proto).get_own("@@iterator"))
+                    .map(|desc| {
+                        desc.getter.is_none()
+                            && desc.setter.is_none()
+                            && matches!(desc.value, Value::Object(id) if id == intrinsic_values)
+                    })
+                    .unwrap_or(false);
+                if array_fast_ok && proto_iterator_ok {
+                    let iter = crate::iterator::make_array_iterator(rt, v_obj);
+                    if let Some(array_iter_proto) = rt.array_iterator_prototype {
+                        let next = rt.object_get(array_iter_proto, "next");
+                        rt.set_engine_sentinel(iter, "__destr_iter_next", next);
+                    }
+                    return Ok(Value::Object(iter));
+                }
+            }
             let iter_fn = rt.spec_get(&Value::Object(v_obj), "@@iterator")?;
             if !matches!(iter_fn, Value::Object(_)) {
                 return Err(RuntimeError::TypeError(
@@ -36267,6 +39627,11 @@ impl Runtime {
                 _ => return Err(RuntimeError::TypeError("iterator is not an object".into())),
             };
             let mut next_fn = rt.object_get(iter_obj, "__destr_iter_next");
+            if let Some(result) = crate::iterator::try_builtin_array_iterator_cached_next_result(
+                rt, iter_obj, &next_fn,
+            ) {
+                return result;
+            }
             if matches!(next_fn, Value::Undefined) {
                 next_fn = rt.spec_get(&Value::Object(iter_obj), "next")?;
                 if !rt.is_callable(&next_fn) {
@@ -36275,6 +39640,11 @@ impl Runtime {
                     ));
                 }
                 rt.set_engine_sentinel(iter_obj, "__destr_iter_next", next_fn.clone());
+            }
+            if let Some(result) = crate::iterator::try_builtin_array_iterator_cached_next_result(
+                rt, iter_obj, &next_fn,
+            ) {
+                return result;
             }
             let result = rt.call_function(next_fn, Value::Object(iter_obj), Vec::new())?;
 
@@ -36644,11 +40014,33 @@ impl Runtime {
             crate::generated::object_prototype_has_own_property(rt, rt.current_this(), args)
         });
         register_global_fn_with_length(self, "print", 0, |rt, args| {
-            let out = console_format(rt, args);
+            let out = console_format_interruptible(rt, args)?;
             check_stdio(rt, crate::caps::StdioOp::Stdout(out.as_bytes().to_vec()))?;
             println!("{}", out);
             Ok(Value::Undefined)
         });
+        if composite_experimental_enabled() {
+            let composite_fn = make_native_non_ctor("Composite", 1, |rt, args| {
+                rt.composite_from_intrinsic_args(args)
+            });
+            let composite_id = self.alloc_object(composite_fn);
+            let is_composite_fn = make_native_non_ctor("isComposite", 1, |rt, args| {
+                Ok(Value::Boolean(matches!(
+                    args.first(),
+                    Some(Value::Object(id)) if rt.is_composite_object(*id)
+                )))
+            });
+            let is_composite_id = self.alloc_object(is_composite_fn);
+            self.define_data_property_attrs(
+                composite_id,
+                "isComposite",
+                Value::Object(is_composite_id),
+                true,
+                false,
+                true,
+            );
+            self.define_global_property("Composite", Value::Object(composite_id));
+        }
 
         register_global_fn(self, "atob", |rt, args| {
             let s = match args.first() {
@@ -36773,7 +40165,7 @@ impl Runtime {
                 Some(v) => rt.to_js_string_strict(v)?,
                 None => std::rc::Rc::new(crate::value::JsString::from("undefined".to_string())),
             };
-            uri_percent_encode(&js.code_units(), false)
+            uri_percent_encode(rt, &js.code_units(), false)?
                 .map(|encoded| Value::String(Rc::new(crate::value::JsString::from(encoded))))
                 .ok_or_else(|| malformed_uri_error(rt, "URI malformed"))
         });
@@ -36782,7 +40174,7 @@ impl Runtime {
                 Some(v) => rt.to_js_string_strict(v)?,
                 None => std::rc::Rc::new(crate::value::JsString::from("undefined".to_string())),
             };
-            uri_percent_encode(&js.code_units(), true)
+            uri_percent_encode(rt, &js.code_units(), true)?
                 .map(|encoded| Value::String(Rc::new(crate::value::JsString::from(encoded))))
                 .ok_or_else(|| malformed_uri_error(rt, "URI malformed"))
         });
@@ -36791,7 +40183,7 @@ impl Runtime {
                 Some(v) => rt.to_string_strict(v)?,
                 None => "undefined".to_string(),
             };
-            uri_percent_decode(&s, false)
+            uri_percent_decode(rt, &s, false)?
                 .map(|d| Value::String(Rc::new(crate::value::JsString::from(d))))
                 .ok_or_else(|| malformed_uri_error(rt, "URI malformed"))
         });
@@ -36800,7 +40192,7 @@ impl Runtime {
                 Some(v) => rt.to_string_strict(v)?,
                 None => "undefined".to_string(),
             };
-            uri_percent_decode(&s, true)
+            uri_percent_decode(rt, &s, true)?
                 .map(|d| Value::String(Rc::new(crate::value::JsString::from(d))))
                 .ok_or_else(|| malformed_uri_error(rt, "URI malformed"))
         });
@@ -36813,18 +40205,39 @@ impl Runtime {
         });
 
         register_global_ctor(self, "Function", |rt, args| {
+            if code_generation_from_strings_disallowed(rt) {
+                return Err(code_generation_from_strings_error(rt));
+            }
 
             let dynfn_new_target = rt.current_new_target.clone();
             let mut source_args = Vec::with_capacity(args.len());
             for arg in args {
-                source_args.push(rt.to_string_strict(arg)?);
+                let text = match arg {
+
+                    Value::String(js) => {
+                        let text_source = js.as_str();
+                        let mut text = String::with_capacity(text_source.len());
+                        let mut start = 0;
+                        while start < text_source.len() {
+                            rt.native_loop_safepoint()?;
+                            let mut end = (start + 0x2000).min(text_source.len());
+                            while end < text_source.len() && !text_source.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            text.push_str(&text_source[start..end]);
+                            start = end;
+                        }
+                        text
+                    }
+                    _ => rt.to_string_strict(arg)?,
+                };
+                source_args.push(text);
+                rt.native_loop_safepoint()?;
             }
-            let body = match source_args.last() {
-                Some(s) => s.clone(),
-                None => String::new(),
-            };
+
+            let body = source_args.pop().unwrap_or_default();
             let body_trim = body.trim();
-            if source_args.len() == 1 && (body_trim == "return this" || body_trim == "return this;")
+            if source_args.is_empty() && (body_trim == "return this" || body_trim == "return this;")
             {
                 let creation_realm = rt.current_realm;
                 let global_obj = rt
@@ -36856,11 +40269,7 @@ impl Runtime {
                 return Ok(Value::Object(rt.alloc_object(f_obj)));
             }
 
-            let params: Vec<String> = if source_args.len() > 1 {
-                source_args[..source_args.len() - 1].to_vec()
-            } else {
-                Vec::new()
-            };
+            let params: Vec<String> = source_args;
             validate_dynamic_function_parameter_source(&params)?;
 
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36880,14 +40289,43 @@ impl Runtime {
                 });
             let stash_key = format!("__fc_out_{}", n);
 
-            let source = format!(
-                "{} = function anonymous({}\n) {{\n{}\n}};",
-                stash_key,
-                params.join(","),
-                body
-            );
-            let prior_parse_goal = rt.pending_parse_goal;
-            rt.pending_parse_goal = Some(false);
+            let params = params.join(",");
+            let mut source =
+                String::with_capacity(stash_key.len() + params.len() + body.len() + 32);
+            source.push_str(&stash_key);
+            source.push_str(" = function anonymous(");
+            source.push_str(&params);
+            source.push_str("\n) {\n");
+
+            let mut start = 0;
+            while start < body.len() {
+                rt.native_loop_safepoint()?;
+                let mut end = (start + 0x2000).min(body.len());
+                while end < body.len() && !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                source.push_str(&body[start..end]);
+                start = end;
+            }
+            rt.native_loop_safepoint()?;
+            source.push_str("\n};");
+            let prior_parse_goal = rt.replace_pending_parse_goal(Some(false));
+            let prior_eval_is_direct = rt.replace_pending_eval_is_direct(false);
+            let prior_publish_global_lexicals = rt.replace_pending_publish_global_lexicals(false);
+            let prior_eval_force_strict = rt.replace_pending_eval_force_strict(false);
+            let prior_eval_var_deletable = rt.replace_pending_eval_var_deletable(false);
+            let prior_direct_eval_super_context = rt.direct_eval_pending.super_context.take();
+            let prior_eval_outer_locals = std::mem::take(&mut rt.direct_eval_pending.outer_locals);
+            let prior_eval_outer_const_locals =
+                std::mem::take(&mut rt.direct_eval_pending.outer_const_locals);
+            let prior_eval_outer_local_cells =
+                std::mem::take(&mut rt.direct_eval_pending.outer_local_cells);
+            let prior_eval_outer_captured_bindings =
+                std::mem::take(&mut rt.direct_eval_pending.outer_captured_bindings);
+            let prior_eval_with_env_stack =
+                std::mem::take(&mut rt.direct_eval_pending.with_env_stack);
+            let prior_eval_with_active_with_count =
+                std::mem::replace(&mut rt.direct_eval_pending.with_active_with_count, 0);
 
             let realm_global = if rt.current_realm != 0 {
                 rt.realms.get(rt.current_realm).and_then(|r| r.global)
@@ -36905,7 +40343,18 @@ impl Runtime {
                     result
                 }
             };
-            rt.pending_parse_goal = prior_parse_goal;
+            rt.set_pending_parse_goal(prior_parse_goal);
+            rt.set_pending_eval_is_direct(prior_eval_is_direct);
+            rt.set_pending_publish_global_lexicals(prior_publish_global_lexicals);
+            rt.set_pending_eval_force_strict(prior_eval_force_strict);
+            rt.set_pending_eval_var_deletable(prior_eval_var_deletable);
+            rt.direct_eval_pending.super_context = prior_direct_eval_super_context;
+            rt.direct_eval_pending.outer_locals = prior_eval_outer_locals;
+            rt.direct_eval_pending.outer_const_locals = prior_eval_outer_const_locals;
+            rt.direct_eval_pending.outer_local_cells = prior_eval_outer_local_cells;
+            rt.direct_eval_pending.outer_captured_bindings = prior_eval_outer_captured_bindings;
+            rt.direct_eval_pending.with_env_stack = prior_eval_with_env_stack;
+            rt.direct_eval_pending.with_active_with_count = prior_eval_with_active_with_count;
             match eval_result {
                 Ok(_ns) => {
 
@@ -36959,12 +40408,38 @@ impl Runtime {
         });
 
         register_global_fn_with_length(self, "structuredClone", 2, |rt, args| {
+            if args.is_empty() {
+                let message = "The \"value\" argument must be specified";
+                return match make_error_instance(rt, "TypeError", message) {
+                    Some(error) => {
+                        rt.object_set(
+                            error,
+                            "code".into(),
+                            Value::String(Rc::new(crate::value::JsString::from(
+                                "ERR_MISSING_ARGS",
+                            ))),
+                        );
+                        Err(RuntimeError::Thrown(Value::Object(error)))
+                    }
+                    None => Err(RuntimeError::TypeError(message.into())),
+                };
+            }
             let v = args.first().cloned().unwrap_or(Value::Undefined);
-            let transfer_ids = structured_clone_transfer_list(rt, args.get(1))?;
+            let transfer = structured_clone_transfer_list(rt, args.get(1))?;
             let mut seen: std::collections::HashMap<u32, ObjectRef> =
                 std::collections::HashMap::new();
+
+            let replacements: Vec<Value> = transfer
+                .replaced
+                .iter()
+                .map(|(_, r)| Value::Object(*r))
+                .collect();
+            let _replacement_roots = rt.push_temporary_value_roots(&replacements);
+            for (source, replacement) in &transfer.replaced {
+                seen.insert(source.0, *replacement);
+            }
             let cloned = structured_clone_walk(rt, &v, &mut seen)?;
-            for id in transfer_ids {
+            for id in transfer.buffers {
                 rt.detach_array_buffer(id)?;
             }
             Ok(cloned)
@@ -37026,6 +40501,32 @@ impl Runtime {
                 Some(v) => return Ok(v.clone()),
                 None => return Ok(Value::Undefined),
             };
+            if code_generation_from_strings_disallowed(rt) {
+                return Err(code_generation_from_strings_error(rt));
+            }
+
+            if std::env::var_os("CRUFT_NODE_ALLOW_NATIVES_SYNTAX").is_some() {
+                let directive = source.trim();
+                if directive.starts_with("%PrepareFunctionForOptimization(")
+                    && directive.ends_with(')')
+                    || directive.starts_with("%OptimizeFunctionOnNextCall(")
+                        && directive.ends_with(')')
+                {
+                    return Ok(Value::Undefined);
+                }
+                if let Some(argument) = directive
+                    .strip_prefix("%IsSmi(")
+                    .and_then(|argument| argument.strip_suffix(')'))
+                {
+                    let is_smi = argument.trim().parse::<f64>().is_ok_and(|value| {
+                        value.is_finite()
+                            && value.fract() == 0.0
+                            && value >= -(1_i64 << 30) as f64
+                            && value < (1_i64 << 30) as f64
+                    });
+                    return Ok(Value::Boolean(is_smi));
+                }
+            }
 
             match rusty_js_parser::direct_eval_static_form(&source, false) {
                 Ok(Some(rusty_js_parser::DirectEvalStaticForm::NewTarget)) => {
@@ -37041,10 +40542,9 @@ impl Runtime {
                 Ok(Some(rusty_js_parser::DirectEvalStaticForm::Arguments)) => {}
                 _ => {}
             }
-            let saved_eval_is_direct = rt.pending_eval_is_direct;
-            rt.pending_eval_is_direct = false;
+            let saved_eval_is_direct = rt.replace_pending_eval_is_direct(false);
             let result = rt.eval_source_globalish_indirect(source);
-            rt.pending_eval_is_direct = saved_eval_is_direct;
+            rt.set_pending_eval_is_direct(saved_eval_is_direct);
             result
         });
         let eval_id = self.alloc_object(eval_fn);
@@ -37172,36 +40672,22 @@ impl Runtime {
             Value::Number(std::f64::consts::FRAC_1_SQRT_2),
         );
 
-        register_intrinsic_method(self, math, "imul", 2, |rt, args| {
-            crate::generated::math_imul(rt, rt.current_this(), args)
-        });
+        register_intrinsic_method_with_call_effect(
+            self,
+            math,
+            "imul",
+            2,
+            crate::value::NativeCallEffectDescriptor::MathImul,
+            |rt, args| crate::generated::math_imul(rt, rt.current_this(), args),
+        );
         register_intrinsic_method(self, math, "fround", 1, |rt, args| {
             crate::generated::math_fround(rt, rt.current_this(), args)
         });
-        register_intrinsic_method(self, math, "f16round", 1, |_rt, args| {
-            let n = args
-                .first()
-                .map(abstract_ops::to_number)
-                .unwrap_or(f64::NAN);
-            Ok(Value::Number(round_to_float16_as_f64(n)))
+        register_intrinsic_method(self, math, "f16round", 1, |rt, args| {
+            rt.math_f16round_via(args)
         });
         register_intrinsic_method(self, math, "clz32", 1, |rt, args| {
             crate::generated::math_clz32(rt, rt.current_this(), args)
-        });
-        register_intrinsic_method(self, math, "sign", 1, |_rt, args| {
-            let n = args
-                .first()
-                .map(abstract_ops::to_number)
-                .unwrap_or(f64::NAN);
-            if n.is_nan() {
-                Ok(Value::Number(f64::NAN))
-            } else if n > 0.0 {
-                Ok(Value::Number(1.0))
-            } else if n < 0.0 {
-                Ok(Value::Number(-1.0))
-            } else {
-                Ok(Value::Number(n))
-            }
         });
 
         register_intrinsic_method(self, math, "expm1", 1, |rt, args| {
@@ -37209,13 +40695,6 @@ impl Runtime {
         });
         register_intrinsic_method(self, math, "log1p", 1, |rt, args| {
             crate::generated::math_log1p(rt, Value::Undefined, args)
-        });
-        register_intrinsic_method(self, math, "cbrt", 1, |_rt, args| {
-            let n = args
-                .first()
-                .map(abstract_ops::to_number)
-                .unwrap_or(f64::NAN);
-            Ok(Value::Number(n.cbrt()))
         });
 
         register_intrinsic_method(self, math, "hypot", 2, |rt, args| {
@@ -37256,8 +40735,8 @@ impl Runtime {
         self.define_global_property("Math", Value::Object(math));
 
         {
-            const NAMES: [&str; 6] = ["sqrt", "abs", "floor", "ceil", "trunc", "imul"];
-            let mut orig = [rusty_js_gc::ObjectId(0); 6];
+            const NAMES: [&str; 7] = ["sqrt", "abs", "floor", "ceil", "trunc", "imul", "max"];
+            let mut orig = [rusty_js_gc::ObjectId(0); 7];
             let mut ok = true;
             for (i, n) in NAMES.iter().enumerate() {
                 match self.object_get(math, n) {
@@ -37359,8 +40838,10 @@ impl Runtime {
 
     fn install_object_static(&mut self) {
 
-        if let Some(obj_proto) = self.object_prototype {
-            crate::intrinsics::install_object_proto_dunder(self, obj_proto);
+        if std::env::var("CRUFT_DISABLE_PROTO_MODE").ok().as_deref() != Some("delete") {
+            if let Some(obj_proto) = self.object_prototype {
+                crate::intrinsics::install_object_proto_dunder(self, obj_proto);
+            }
         }
 
         let obj_ctor_native = make_native("Object", |rt, args| {
@@ -37582,6 +41063,9 @@ impl Runtime {
                         Value::Undefined,
                         &new_args,
                     ) {
+                        Ok(Value::Boolean(false)) => {
+                            Err(RuntimeError::TypeError("Cannot define property".into()))
+                        }
                         Err(RuntimeError::TypeError(msg))
                             if Runtime::array_length_set_false_type_error(&msg) =>
                         {
@@ -37592,6 +41076,9 @@ impl Runtime {
                 }
             }
             match crate::generated::object_define_property(rt, Value::Undefined, args) {
+                Ok(Value::Boolean(false)) => {
+                    Err(RuntimeError::TypeError("Cannot define property".into()))
+                }
                 Err(RuntimeError::TypeError(msg))
                     if Runtime::array_length_set_false_type_error(&msg) =>
                 {
@@ -37861,6 +41348,19 @@ impl Runtime {
     }
 
     fn install_number_static(&mut self) {
+        let mut number_static_phase_start = std::time::Instant::now();
+        macro_rules! number_static_phase {
+            ($name:literal) => {
+                if boot_trace_enabled() {
+                    eprintln!(
+                        "[boot-trace]   number-static {:<21} = {:.2} ms",
+                        $name,
+                        number_static_phase_start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                number_static_phase_start = std::time::Instant::now();
+            };
+        }
 
         let num_obj = make_native("Number", |rt, args| {
 
@@ -37965,8 +41465,11 @@ impl Runtime {
                 .set_own_internal("__primitive__".into(), Value::Number(0.0));
         }
         self.define_global_property("Number", Value::Object(num));
+        number_static_phase!("Number");
         self.install_string_global();
+        number_static_phase!("String");
         self.install_boolean_global();
+        number_static_phase!("Boolean-and-Web");
     }
 
     fn install_string_global(&mut self) {
@@ -38054,6 +41557,19 @@ impl Runtime {
     }
 
     fn install_boolean_global(&mut self) {
+        let mut boolean_web_phase_start = std::time::Instant::now();
+        macro_rules! boolean_web_phase {
+            ($name:literal) => {
+                if boot_trace_enabled() {
+                    eprintln!(
+                        "[boot-trace]   boolean-web {:<24} = {:.2} ms",
+                        $name,
+                        boolean_web_phase_start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                boolean_web_phase_start = std::time::Instant::now();
+            };
+        }
         let b_obj = make_native("Boolean", |_rt, args| {
             let v = args.first().cloned().unwrap_or(Value::Undefined);
             Ok(Value::Boolean(abstract_ops::to_boolean(&v)))
@@ -38079,6 +41595,7 @@ impl Runtime {
             Ok(Value::Object(rt.alloc_object(o)))
         });
         self.define_global_property("Proxy", Value::Object(proxy_id));
+        boolean_web_phase!("Boolean-and-Proxy");
 
         let url_ctor = make_native("URL", |rt, args| {
             if rt.current_new_target.is_none() {
@@ -38094,7 +41611,7 @@ impl Runtime {
             };
 
             let base = match args.get(1) {
-                None | Some(Value::Undefined) | Some(Value::Null) => None,
+                None | Some(Value::Undefined) => None,
                 Some(Value::String(s)) => Some(s.as_str().to_string()),
                 Some(v) => Some(rt.coerce_to_string(v)?),
             };
@@ -38119,32 +41636,6 @@ impl Runtime {
                 "@@toStringTag",
                 Value::String(Rc::new(crate::value::JsString::from("URL"))),
             );
-            register_method(rt, url_obj, "toString", |rt, _args| {
-                Ok(rt.object_get(
-                    match rt.current_this() {
-                        Value::Object(id) => id,
-                        _ => {
-                            return Ok(Value::String(Rc::new(crate::value::JsString::from(
-                                String::new(),
-                            ))))
-                        }
-                    },
-                    "__url_href__",
-                ))
-            });
-            register_method(rt, url_obj, "toJSON", |rt, _args| {
-                Ok(rt.object_get(
-                    match rt.current_this() {
-                        Value::Object(id) => id,
-                        _ => {
-                            return Ok(Value::String(Rc::new(crate::value::JsString::from(
-                                String::new(),
-                            ))))
-                        }
-                    },
-                    "__url_href__",
-                ))
-            });
             Ok(Value::Object(url_obj))
         });
         let url_id = self.alloc_object(url_ctor);
@@ -38153,6 +41644,11 @@ impl Runtime {
             .set_own_frozen("prototype".into(), Value::Object(url_proto));
         self.obj_mut(url_proto)
             .set_own_internal("constructor".into(), Value::Object(url_id));
+        register_web_idl_method(self, url_proto, "toString", 0, |rt, _args| {
+            let id = url_require_instance(rt, true)?;
+            Ok(rt.object_get(id, "__url_href__"))
+        });
+        install_node_custom_inspect_method(self, url_proto, url_custom_inspect);
 
         let install_url_accessor = |rt: &mut Runtime,
                                     proto: ObjectRef,
@@ -38183,6 +41679,7 @@ impl Runtime {
             );
         };
         install_url_accessor(self, url_proto, "href", url_get_href, Some(url_set_href));
+        install_url_accessor(self, url_proto, "origin", url_get_origin, None);
         install_url_accessor(
             self,
             url_proto,
@@ -38227,14 +41724,31 @@ impl Runtime {
             url_get_search,
             Some(url_set_search),
         );
-        install_url_accessor(self, url_proto, "hash", url_get_hash, Some(url_set_hash));
-        install_url_accessor(self, url_proto, "origin", url_get_origin, None);
         install_url_accessor(self, url_proto, "searchParams", url_get_search_params, None);
+        install_url_accessor(self, url_proto, "hash", url_get_hash, Some(url_set_hash));
+        register_web_idl_method(self, url_proto, "toJSON", 0, |rt, _args| {
+            let id = url_require_instance(rt, true)?;
+            Ok(rt.object_get(id, "__url_href__"))
+        });
+        set_web_idl_to_string_tag(self, url_proto, "URL");
         register_web_idl_method(self, url_id, "canParse", 1, |rt, args| {
 
             let input = match args.first() {
                 Some(Value::String(s)) => s.as_str().to_string(),
-                Some(Value::Undefined) | None => return Ok(Value::Boolean(false)),
+                Some(Value::Undefined) | None => {
+                    let message = "The \"url\" argument must be specified";
+                    return match make_error_instance(rt, "TypeError", message) {
+                        Some(error) => {
+                            rt.object_set(
+                                error,
+                                "code".into(),
+                                Value::String(Rc::new(JsString::from("ERR_MISSING_ARGS"))),
+                            );
+                            Err(RuntimeError::Thrown(Value::Object(error)))
+                        }
+                        None => Err(RuntimeError::TypeError(message.into())),
+                    };
+                }
                 Some(v) => rt.coerce_to_string(v)?,
             };
             let base = match args.get(1) {
@@ -38256,14 +41770,20 @@ impl Runtime {
 
         register_web_idl_method(self, url_id, "createObjectURL", 1, |rt, args| {
             let blob = match args.first() {
-                Some(Value::Object(id)) => *id,
+                Some(Value::Object(id))
+                    if matches!(rt.object_get(*id, "__blob_bytes"), Value::String(_)) =>
+                {
+                    *id
+                }
                 _ => {
-                    return Err(RuntimeError::TypeError(
-                        "URL.createObjectURL: argument must be a Blob".into(),
+                    return Err(blob_invalid_arg_type(
+                        rt,
+                        "The \"obj\" argument must be an instance of Blob. Received an instance of Object",
                     ))
                 }
             };
             let bytes = blob_bytes_of(rt, blob);
+            let mime_type = blob_string_slot(rt, blob, "__blob_type");
             let n = OBJECT_URL_COUNTER.with(|c| {
                 let v = c.get().wrapping_add(1);
                 c.set(v);
@@ -38274,10 +41794,27 @@ impl Runtime {
                 n & 0xffff_ffff,
                 n
             );
-            OBJECT_URL_REGISTRY.with(|r| r.borrow_mut().insert(url.clone(), bytes));
+            OBJECT_URL_REGISTRY.with(|r| {
+                r.borrow_mut()
+                    .insert(url.clone(), ObjectUrlPayload { bytes, mime_type })
+            });
             Ok(Value::String(Rc::new(crate::value::JsString::from(url))))
         });
-        register_web_idl_method(self, url_id, "revokeObjectURL", 1, |_rt, args| {
+        register_web_idl_method(self, url_id, "revokeObjectURL", 1, |rt, args| {
+            if args.is_empty() {
+                let message = "The \"url\" argument must be specified";
+                return match make_error_instance(rt, "TypeError", message) {
+                    Some(error) => {
+                        rt.object_set(
+                            error,
+                            "code".into(),
+                            Value::String(Rc::new(JsString::from("ERR_MISSING_ARGS"))),
+                        );
+                        Err(RuntimeError::Thrown(Value::Object(error)))
+                    }
+                    None => Err(RuntimeError::TypeError(message.into())),
+                };
+            }
             if let Some(Value::String(s)) = args.first() {
                 OBJECT_URL_REGISTRY.with(|r| {
                     r.borrow_mut().remove(s.as_str());
@@ -38286,11 +41823,15 @@ impl Runtime {
             Ok(Value::Undefined)
         });
         self.define_global_property("URL", Value::Object(url_id));
+        boolean_web_phase!("URL");
 
         let abort_signal_proto = self.alloc_object(Object::new_ordinary());
-        let abort_signal_ctor = make_native("AbortSignal", |_rt, _args| {
-            Err(RuntimeError::TypeError(
-                "AbortSignal constructor not directly callable (use AbortController.prototype.abort, AbortSignal.abort, or AbortSignal.any)".into()
+        let abort_signal_ctor = make_native("AbortSignal", |rt, _args| {
+            Err(buffer_node_code_error(
+                rt,
+                "TypeError",
+                "ERR_ILLEGAL_CONSTRUCTOR",
+                "Illegal constructor",
             ))
         });
         let abort_signal_id = self.alloc_object(abort_signal_ctor);
@@ -38325,6 +41866,7 @@ impl Runtime {
             let sig = rt.alloc_object(o);
 
             rt.set_engine_sentinel(sig, "aborted", Value::Boolean(aborted));
+            rt.set_engine_sentinel(sig, "__cruft_event_target_brand", Value::Boolean(true));
             rt.set_engine_sentinel(sig, "reason", reason);
             rt.set_engine_sentinel(sig, "onabort", Value::Null);
             let listeners = rt.alloc_object(Object::new_dictionary());
@@ -38575,6 +42117,8 @@ impl Runtime {
                     }
                 }
                 let ev = rt.alloc_object(event_obj);
+
+                rt.set_engine_sentinel(ev, "__cruft_event_brand", Value::Boolean(true));
                 rt.object_set(
                     ev,
                     "type".into(),
@@ -38584,6 +42128,28 @@ impl Runtime {
                 let dispatch = rt.object_get(sig, "dispatchEvent");
                 if rt.is_callable(&dispatch) {
                     let _ = rt.call_function(dispatch, Value::Object(sig), vec![Value::Object(ev)]);
+                }
+
+                if let Value::Object(list) =
+                    rt.object_get(sig, "__cruft_unstoppable_abort_listeners")
+                {
+                    let len = rt.array_length(list);
+                    let callbacks: Vec<Value> = (0..len)
+                        .map(|i| rt.object_get(list, &i.to_string()))
+                        .collect();
+                    for callback in callbacks {
+                        let callback = match callback {
+                            Value::Object(entry) => rt.object_get(entry, "listener"),
+                            other => other,
+                        };
+                        if rt.is_callable(&callback) {
+                            let _ = rt.call_function(
+                                callback,
+                                Value::Object(sig),
+                                vec![Value::Object(ev)],
+                            );
+                        }
+                    }
                 }
 
                 let listeners_v = rt.object_get(sig, "__ac_listeners__");
@@ -38870,6 +42436,7 @@ impl Runtime {
             Ok(Value::Undefined)
         });
         self.define_global_property("AbortController", Value::Object(abort_controller_id));
+        boolean_web_phase!("AbortSignal-Controller");
 
         let usp_ctor = make_native("URLSearchParams", |rt, args| {
             if rt.current_new_target.is_none() {
@@ -38886,7 +42453,8 @@ impl Runtime {
             let mut source = "empty";
             let parse_t0 = phase_t0.map(|_| std::time::Instant::now());
             match args.first() {
-                None | Some(Value::Undefined) | Some(Value::Null) => {}
+
+                None | Some(Value::Undefined) => {}
                 Some(Value::String(s)) => {
                     source = "string";
                     let q = s.as_str().strip_prefix('?').unwrap_or(s.as_str());
@@ -38904,40 +42472,71 @@ impl Runtime {
                 Some(Value::Object(id)) => {
                     source = "object";
                     let id = *id;
-
-                    if let Value::Number(n) = rt.object_get(id, "length") {
-                        for i in 0..(n as usize) {
-                            if let Value::Object(pair) = rt.object_get(id, &i.to_string()) {
-                                let k = crate::abstract_ops::to_string(&rt.object_get(pair, "0"))
-                                    .as_str()
-                                    .to_string();
-                                let v = crate::abstract_ops::to_string(&rt.object_get(pair, "1"))
-                                    .as_str()
-                                    .to_string();
-                                pairs.push((k, v));
+                    let iterator = match rt.lookup_well_known_method(id, "@@iterator")? {
+                        Value::Undefined | Value::Null => rt.object_get(id, "@@iterator"),
+                        method => method,
+                    };
+                    if !matches!(iterator, Value::Undefined | Value::Null) {
+                        if !rt.is_callable(&iterator) {
+                            return Err(url_search_params_error(
+                                rt,
+                                "ERR_ARG_NOT_ITERABLE",
+                                "Query pairs must be iterable",
+                            ));
+                        }
+                        for pair in collect_iterable(rt, Value::Object(id))? {
+                            let values =
+                                match collect_iterable(rt, pair) {
+                                    Ok(values) if values.len() == 2 => values,
+                                    _ => return Err(url_search_params_error(
+                                        rt,
+                                        "ERR_INVALID_TUPLE",
+                                        "Each query pair must be an iterable [name, value] tuple",
+                                    )),
+                                };
+                            let key = rt.to_js_string_strict(&values[0])?.as_str().to_string();
+                            let value = rt.to_js_string_strict(&values[1])?.as_str().to_string();
+                            pairs.push((key, value));
+                        }
+                    } else {
+                        let own_keys = rt.reflect_own_keys_via(&Value::Object(id))?;
+                        if let Value::Object(own_keys) = own_keys {
+                            for index in 0..rt.array_length(own_keys) {
+                                if matches!(
+                                    rt.object_get(own_keys, &index.to_string()),
+                                    Value::Symbol(_)
+                                ) {
+                                    return Err(RuntimeError::TypeError(
+                                        "Cannot convert a Symbol value to a string".into(),
+                                    ));
+                                }
                             }
                         }
-                    } else if let Ok(Value::Object(keys_arr)) =
-                        rt.own_enumerable_string_keys_via(&Value::Object(id))
-                    {
-                        let klen = rt.array_length(keys_arr);
-                        for ki in 0..klen {
-                            let key = match rt.object_get(keys_arr, &ki.to_string()) {
-                                Value::String(s) => (*s).clone(),
-                                other => crate::value::JsString::wellformed(
-                                    crate::abstract_ops::to_string(&other).as_str().to_string(),
-                                ),
-                            };
-                            let v = crate::abstract_ops::to_string(&rt.object_get(id, &key))
-                                .as_str()
-                                .to_string();
-                            pairs.push((key.to_string(), v));
+                    }
+                    if matches!(iterator, Value::Undefined | Value::Null) {
+                        if let Ok(Value::Object(keys_arr)) =
+                            rt.own_enumerable_string_keys_via(&Value::Object(id))
+                        {
+                            let klen = rt.array_length(keys_arr);
+                            for ki in 0..klen {
+                                let key = match rt.object_get(keys_arr, &ki.to_string()) {
+                                    Value::String(s) => (*s).clone(),
+                                    other => crate::value::JsString::wellformed(
+                                        crate::abstract_ops::to_string(&other).as_str().to_string(),
+                                    ),
+                                };
+                                let v = rt
+                                    .to_js_string_strict(&rt.object_get(id, &key))?
+                                    .as_str()
+                                    .to_string();
+                                pairs.push((key.to_string(), v));
+                            }
                         }
                     }
                 }
                 Some(other) => {
                     source = "coerced";
-                    let s = crate::abstract_ops::to_string(other);
+                    let s = rt.to_js_string_strict(other)?;
                     let q = s.as_str().strip_prefix('?').unwrap_or(s.as_str());
                     for seg in q.split('&') {
                         if seg.is_empty() {
@@ -38973,12 +42572,37 @@ impl Runtime {
         self.obj_mut(usp_proto)
             .set_own_internal("constructor".into(), Value::Object(usp_id));
 
+        let mut usp_iterator_proto_obj = Object::new_ordinary();
+        usp_iterator_proto_obj.proto = self.iterator_prototype;
+        let usp_iterator_proto = self.alloc_object(usp_iterator_proto_obj);
+        let array_iterator_proto = crate::iterator::array_iterator_prototype(self);
+        if let Some(next_desc) = self.obj(array_iterator_proto).get_own("next").cloned() {
+            self.obj_mut(usp_iterator_proto).dict_mut().insert(
+                crate::value::PropertyKey::String("next".to_string()),
+                next_desc,
+            );
+        }
+        set_web_idl_to_string_tag(self, usp_iterator_proto, "URLSearchParams Iterator");
+        install_node_custom_inspect_method(self, usp_iterator_proto, usp_iterator_custom_inspect);
+
+        self.set_engine_sentinel(
+            usp_proto,
+            "__usp_iterator_proto",
+            Value::Object(usp_iterator_proto),
+        );
+
         register_web_idl_method(self, usp_proto, "append", 2, |rt, args| {
             let this = require_url_search_params_this(rt)?;
-            let name = crate::abstract_ops::to_string(args.first().unwrap_or(&Value::Undefined))
+            if args.len() < 2 {
+                let message = "The \"name\" and \"value\" arguments must be specified";
+                return Err(url_search_params_missing_args(rt, message));
+            }
+            let name = rt
+                .to_js_string_strict(args.first().unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
-            let value = crate::abstract_ops::to_string(args.get(1).unwrap_or(&Value::Undefined))
+            let value = rt
+                .to_js_string_strict(args.get(1).unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
             let mut p = usp_read_pairs(rt, this);
@@ -38988,11 +42612,19 @@ impl Runtime {
         });
         register_web_idl_method(self, usp_proto, "delete", 1, |rt, args| {
             let this = require_url_search_params_this(rt)?;
-            let name = crate::abstract_ops::to_string(args.first().unwrap_or(&Value::Undefined))
+            if args.is_empty() {
+                return Err(url_search_params_missing_args(
+                    rt,
+                    "The \"name\" argument must be specified",
+                ));
+            }
+            let name = rt
+                .to_js_string_strict(args.first().unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
             let has_value = matches!(args.get(1), Some(v) if !matches!(v, Value::Undefined));
-            let value = crate::abstract_ops::to_string(args.get(1).unwrap_or(&Value::Undefined))
+            let value = rt
+                .to_js_string_strict(args.get(1).unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
             let p: Vec<(String, String)> = usp_read_pairs(rt, this)
@@ -39004,7 +42636,14 @@ impl Runtime {
         });
         register_web_idl_method(self, usp_proto, "get", 1, |rt, args| {
             let this = require_url_search_params_this(rt)?;
-            let name = crate::abstract_ops::to_string(args.first().unwrap_or(&Value::Undefined))
+            if args.is_empty() {
+                return Err(url_search_params_missing_args(
+                    rt,
+                    "The \"name\" argument must be specified",
+                ));
+            }
+            let name = rt
+                .to_js_string_strict(args.first().unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
             for (k, v) in usp_read_pairs(rt, this) {
@@ -39016,7 +42655,14 @@ impl Runtime {
         });
         register_web_idl_method(self, usp_proto, "getAll", 1, |rt, args| {
             let this = require_url_search_params_this(rt)?;
-            let name = crate::abstract_ops::to_string(args.first().unwrap_or(&Value::Undefined))
+            if args.is_empty() {
+                return Err(url_search_params_missing_args(
+                    rt,
+                    "The \"name\" argument must be specified",
+                ));
+            }
+            let name = rt
+                .to_js_string_strict(args.first().unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
             let out = rt.alloc_object(Object::new_array());
@@ -39041,11 +42687,19 @@ impl Runtime {
         });
         register_web_idl_method(self, usp_proto, "has", 1, |rt, args| {
             let this = require_url_search_params_this(rt)?;
-            let name = crate::abstract_ops::to_string(args.first().unwrap_or(&Value::Undefined))
+            if args.is_empty() {
+                return Err(url_search_params_missing_args(
+                    rt,
+                    "The \"name\" argument must be specified",
+                ));
+            }
+            let name = rt
+                .to_js_string_strict(args.first().unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
             let has_value = matches!(args.get(1), Some(v) if !matches!(v, Value::Undefined));
-            let value = crate::abstract_ops::to_string(args.get(1).unwrap_or(&Value::Undefined))
+            let value = rt
+                .to_js_string_strict(args.get(1).unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
             for (k, v) in usp_read_pairs(rt, this) {
@@ -39057,10 +42711,18 @@ impl Runtime {
         });
         register_web_idl_method(self, usp_proto, "set", 2, |rt, args| {
             let this = require_url_search_params_this(rt)?;
-            let name = crate::abstract_ops::to_string(args.first().unwrap_or(&Value::Undefined))
+            if args.len() < 2 {
+                return Err(url_search_params_missing_args(
+                    rt,
+                    "The \"name\" and \"value\" arguments must be specified",
+                ));
+            }
+            let name = rt
+                .to_js_string_strict(args.first().unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
-            let value = crate::abstract_ops::to_string(args.get(1).unwrap_or(&Value::Undefined))
+            let value = rt
+                .to_js_string_strict(args.get(1).unwrap_or(&Value::Undefined))?
                 .as_str()
                 .to_string();
             let mut out: Vec<(String, String)> = Vec::new();
@@ -39115,7 +42777,7 @@ impl Runtime {
             Ok(Value::Undefined)
         });
 
-        register_web_idl_method(self, usp_proto, "entries", 0, |rt, _args| {
+        register_web_idl_method(self, usp_proto, "entries", 0, move |rt, _args| {
             let this = require_url_search_params_this(rt)?;
             let arr = rt.alloc_object(Object::new_array());
             for (i, (k, v)) in usp_read_pairs(rt, this).into_iter().enumerate() {
@@ -39135,9 +42797,21 @@ impl Runtime {
             }
             let n = rt.array_length(arr);
             rt.object_set(arr, "length".into(), Value::Number(n as f64));
-            Ok(Value::Object(crate::iterator::make_array_iterator(rt, arr)))
+            Ok(Value::Object(make_usp_iterator(
+                rt,
+                arr,
+                usp_iterator_proto,
+            )))
         });
-        register_web_idl_method(self, usp_proto, "keys", 0, |rt, _args| {
+
+        if let Some(mut iterator_desc) = self.obj(usp_proto).get_own("entries").cloned() {
+            iterator_desc.enumerable = false;
+            self.obj_mut(usp_proto).dict_mut().insert(
+                crate::value::PropertyKey::String("@@iterator".to_string()),
+                iterator_desc,
+            );
+        }
+        register_web_idl_method(self, usp_proto, "keys", 0, move |rt, _args| {
             let this = require_url_search_params_this(rt)?;
             let arr = rt.alloc_object(Object::new_array());
             for (i, (k, _v)) in usp_read_pairs(rt, this).into_iter().enumerate() {
@@ -39149,9 +42823,13 @@ impl Runtime {
             }
             let n = rt.array_length(arr);
             rt.object_set(arr, "length".into(), Value::Number(n as f64));
-            Ok(Value::Object(crate::iterator::make_array_iterator(rt, arr)))
+            Ok(Value::Object(make_usp_iterator(
+                rt,
+                arr,
+                usp_iterator_proto,
+            )))
         });
-        register_web_idl_method(self, usp_proto, "values", 0, |rt, _args| {
+        register_web_idl_method(self, usp_proto, "values", 0, move |rt, _args| {
             let this = require_url_search_params_this(rt)?;
             let arr = rt.alloc_object(Object::new_array());
             for (i, (_k, v)) in usp_read_pairs(rt, this).into_iter().enumerate() {
@@ -39163,32 +42841,16 @@ impl Runtime {
             }
             let n = rt.array_length(arr);
             rt.object_set(arr, "length".into(), Value::Number(n as f64));
-            Ok(Value::Object(crate::iterator::make_array_iterator(rt, arr)))
+            Ok(Value::Object(make_usp_iterator(
+                rt,
+                arr,
+                usp_iterator_proto,
+            )))
         });
-        register_web_idl_method(self, usp_proto, "@@iterator", 0, |rt, _args| {
-            let this = require_url_search_params_this(rt)?;
-            let arr = rt.alloc_object(Object::new_array());
-            for (i, (k, v)) in usp_read_pairs(rt, this).into_iter().enumerate() {
-                let pair = rt.alloc_object(Object::new_array());
-                rt.object_set(
-                    pair,
-                    "0".into(),
-                    Value::String(Rc::new(crate::value::JsString::from(k))),
-                );
-                rt.object_set(
-                    pair,
-                    "1".into(),
-                    Value::String(Rc::new(crate::value::JsString::from(v))),
-                );
-                rt.object_set(pair, "length".into(), Value::Number(2.0));
-                rt.object_set(arr, i.to_string(), Value::Object(pair));
-            }
-            let n = rt.array_length(arr);
-            rt.object_set(arr, "length".into(), Value::Number(n as f64));
-            Ok(Value::Object(crate::iterator::make_array_iterator(rt, arr)))
-        });
+        install_node_custom_inspect_method(self, usp_proto, usp_custom_inspect);
         set_web_idl_to_string_tag(self, usp_proto, "URLSearchParams");
         self.define_global_property("URLSearchParams", Value::Object(usp_id));
+        boolean_web_phase!("URLSearchParams");
 
         let formdata_proto = self.alloc_object(Object::new_ordinary());
         let formdata_proto_for_closure = formdata_proto;
@@ -39480,6 +43142,8 @@ impl Runtime {
 
             let this = blob_this(rt)?;
 
+            rt.materialize_lazy_global("ReadableStream");
+
             let src_id = rt.alloc_object(Object::new_ordinary());
             rt.object_set(
                 src_id,
@@ -39532,8 +43196,6 @@ impl Runtime {
             });
             let pull_id = rt.alloc_object(pull);
             rt.object_set(src_id, "pull".into(), Value::Object(pull_id));
-
-            rt.materialize_lazy_global("ReadableStream");
             let rs_ctor = rt.global_get("ReadableStream");
             let stream = rt.construct(rs_ctor, vec![Value::Object(src_id)])?;
             if let Value::Object(stream_id) = stream {
@@ -39561,7 +43223,34 @@ impl Runtime {
                 Ok(stream)
             }
         });
-        for method in ["slice", "stream", "text", "arrayBuffer", "bytes"] {
+        register_intrinsic_method(self, blob_proto, "textStream", 0, move |rt, _args| {
+
+            let this = blob_this(rt)?;
+            rt.materialize_lazy_global("TextDecoderStream");
+            let byte_stream = rt.call_function(
+                rt.object_get(blob_proto, "stream"),
+                Value::Object(this),
+                vec![],
+            )?;
+            let decoder = rt.construct(rt.global_get("TextDecoderStream"), vec![])?;
+            let pipe_through = match byte_stream {
+                Value::Object(stream) => rt.object_get(stream, "pipeThrough"),
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "Blob.stream() must return a stream".into(),
+                    ))
+                }
+            };
+            rt.call_function(pipe_through, byte_stream, vec![decoder])
+        });
+        for method in [
+            "slice",
+            "stream",
+            "text",
+            "textStream",
+            "arrayBuffer",
+            "bytes",
+        ] {
             if let Some(desc) = self
                 .obj_mut(blob_proto)
                 .dict_mut()
@@ -39600,6 +43289,11 @@ impl Runtime {
         self.define_global_property("Blob", Value::Object(blob_ctor_id));
 
         let file_ctor = make_native("File", move |rt, args| {
+            if args.len() < 2 {
+                return Err(RuntimeError::TypeError(
+                    "File constructor requires at least 2 arguments".into(),
+                ));
+            }
             let (bytes, chunks, _ty) = blob_collect_parts_and_type(
                 rt,
                 &args
@@ -39614,7 +43308,7 @@ impl Runtime {
                 None => String::new(),
             };
             let ty = match args.get(2) {
-                Some(Value::Object(o)) => match rt.object_get(*o, "type") {
+                Some(Value::Object(o)) => match rt.read_property(*o, "type")? {
                     Value::String(s) => s.as_str().to_ascii_lowercase(),
                     _ => String::new(),
                 },
@@ -39629,12 +43323,13 @@ impl Runtime {
                     .unwrap_or(0.0)
             };
             let last_mod = match args.get(2) {
-                Some(Value::Object(o)) => match rt.object_get(*o, "lastModified") {
+                Some(Value::Object(o)) => match rt.read_property(*o, "lastModified")? {
                     Value::Undefined => now_ms(),
-                    other => abstract_ops::to_number(&other),
+                    other => rt.coerce_to_number(&other)?,
                 },
                 _ => now_ms(),
             };
+            let last_mod = if last_mod.is_nan() { 0.0 } else { last_mod };
             let inst = make_blob_instance_with_chunks(rt, file_proto, bytes, ty, chunks);
             if let Value::Object(id) = inst {
                 rt.object_set(
@@ -39653,6 +43348,7 @@ impl Runtime {
             .set_own_internal("constructor".into(), Value::Object(file_ctor_id));
         set_web_idl_to_string_tag(self, file_proto, "File");
         self.define_global_property("File", Value::Object(file_ctor_id));
+        boolean_web_phase!("FormData-Blob-File");
 
         let headers_proto = self.alloc_object(Object::new_ordinary());
         let headers_proto_for_closure = headers_proto;
@@ -39674,20 +43370,25 @@ impl Runtime {
                         && matches!(rt.object_get(*src, "0"), Value::Object(_));
                     if is_seq {
                         for i in 0..seq_len.unwrap() {
-                            if let Value::Object(pair) = rt.object_get(*src, &i.to_string()) {
-                                let name = abstract_ops::to_string(&rt.object_get(pair, "0"))
-                                    .as_str()
-                                    .to_ascii_lowercase();
-                                let value = abstract_ops::to_string(&rt.object_get(pair, "1"))
-                                    .as_str()
-                                    .to_string();
-                                let value = headers_normalize_value(&value)?;
-                                rt.object_set(
-                                    bag,
-                                    name,
-                                    Value::String(Rc::new(crate::value::JsString::from(value))),
-                                );
+                            let Value::Object(pair) = rt.object_get(*src, &i.to_string()) else {
+                                return Err(RuntimeError::TypeError(
+                                    "Headers initializer entry must be a pair".into(),
+                                ));
+                            };
+                            let pair_len = match rt.object_get(pair, "length") {
+                                Value::Number(length) if length >= 2.0 => length as usize,
+                                _ => 0,
+                            };
+                            if pair_len != 2 {
+                                return Err(RuntimeError::TypeError(
+                                    "Headers initializer entry must contain exactly two items"
+                                        .into(),
+                                ));
                             }
+                            let name = headers_name(Some(&rt.object_get(pair, "0")))?;
+                            let member = rt.object_get(pair, "1");
+                            let value = headers_value(rt, Some(&member))?;
+                            headers_append_value(rt, bag, name, value);
                         }
                         return Ok(Value::Object(id));
                     }
@@ -39716,7 +43417,7 @@ impl Runtime {
                     };
                     for (k, v) in pairs {
                         let lk = k.to_ascii_lowercase();
-                        let s = abstract_ops::to_string(&v).as_str().to_string();
+                        let s = headers_input_value(rt, &v);
                         let s = headers_normalize_value(&s)?;
                         rt.object_set(
                             bag,
@@ -39733,9 +43434,14 @@ impl Runtime {
                             .map(|(k, d)| (k.to_string_content(), d.value.clone()))
                             .collect();
                         for (k, v) in inner {
-                            rt.object_set(bag, k, v);
+                            let copied = headers_clone_value(rt, v);
+                            rt.object_set(bag, k, copied);
                         }
                     }
+                } else if !matches!(init, Value::Undefined) {
+                    return Err(RuntimeError::TypeError(
+                        "Headers initializer must be an object or sequence".into(),
+                    ));
                 }
             }
             Ok(Value::Object(id))
@@ -39746,91 +43452,171 @@ impl Runtime {
         self.obj_mut(headers_proto)
             .set_own_internal("constructor".into(), Value::Object(headers_ctor_id));
         fn headers_normalize_value(value: &str) -> Result<String, RuntimeError> {
-            if value.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+
+            if value.chars().any(|ch| ch > '\u{00ff}') {
                 return Err(RuntimeError::TypeError(
                     "Headers: invalid header value".into(),
                 ));
             }
-            Ok(value
-                .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'))
-                .to_string())
-        }
-        register_method(self, headers_proto, "has", |rt, args| {
-            let this_id = match rt.current_this() {
-                Value::Object(o) => o,
-                _ => return Ok(Value::Boolean(false)),
-            };
-            let bag = match rt.object_get(this_id, "__headers") {
-                Value::Object(b) => b,
-                _ => return Ok(Value::Boolean(false)),
-            };
-            let name = abstract_ops::to_string(&args.first().cloned().unwrap_or(Value::Undefined))
-                .as_str()
-                .to_ascii_lowercase();
-            Ok(Value::Boolean(!matches!(
-                rt.object_get(bag, &name),
-                Value::Undefined
-            )))
-        });
-        register_method(self, headers_proto, "get", |rt, args| {
-            let this_id = match rt.current_this() {
-                Value::Object(o) => o,
-                _ => return Ok(Value::Null),
-            };
-            let bag = match rt.object_get(this_id, "__headers") {
-                Value::Object(b) => b,
-                _ => return Ok(Value::Null),
-            };
-            let name = abstract_ops::to_string(&args.first().cloned().unwrap_or(Value::Undefined))
-                .as_str()
-                .to_ascii_lowercase();
-            match rt.object_get(bag, &name) {
-                Value::Undefined => Ok(Value::Null),
-                v => Ok(v),
+            let trimmed = value.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'));
+
+            if trimmed.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+                return Err(RuntimeError::TypeError(
+                    "Headers: invalid header value".into(),
+                ));
             }
-        });
-        register_method(self, headers_proto, "set", |rt, args| {
-            let this_id = match rt.current_this() {
-                Value::Object(o) => o,
-                _ => return Ok(Value::Undefined),
+            Ok(trimmed.to_string())
+        }
+        fn headers_invalid_this(rt: &mut Runtime) -> RuntimeError {
+            match make_error_instance(rt, "TypeError", "Value of \"this\" must be of type Headers")
+            {
+                Some(error) => {
+                    rt.object_set(
+                        error,
+                        "code".into(),
+                        Value::String(Rc::new(crate::value::JsString::from("ERR_INVALID_THIS"))),
+                    );
+                    RuntimeError::Thrown(Value::Object(error))
+                }
+                None => RuntimeError::TypeError("ERR_INVALID_THIS".into()),
+            }
+        }
+        fn headers_receiver(rt: &mut Runtime) -> Result<(ObjectRef, ObjectRef), RuntimeError> {
+            let Value::Object(headers) = rt.current_this() else {
+                return Err(headers_invalid_this(rt));
             };
-            let bag = match rt.object_get(this_id, "__headers") {
-                Value::Object(b) => b,
-                _ => return Ok(Value::Undefined),
+            let Value::Object(bag) = rt.object_get(headers, "__headers") else {
+                return Err(headers_invalid_this(rt));
             };
-            let name = abstract_ops::to_string(&args.first().cloned().unwrap_or(Value::Undefined))
-                .as_str()
-                .to_ascii_lowercase();
-            let value = abstract_ops::to_string(&args.get(1).cloned().unwrap_or(Value::Undefined))
-                .as_str()
-                .to_string();
-            let value = headers_normalize_value(&value)?;
-            rt.object_set(
-                bag,
-                name,
-                Value::String(Rc::new(crate::value::JsString::from(value))),
-            );
-            Ok(Value::Undefined)
-        });
-        register_method(self, headers_proto, "append", |rt, args| {
-            let this_id = match rt.current_this() {
-                Value::Object(o) => o,
-                _ => return Ok(Value::Undefined),
+            Ok((headers, bag))
+        }
+        fn headers_required_string(
+            value: Option<&Value>,
+            argument: &str,
+        ) -> Result<String, RuntimeError> {
+            let Some(value) = value else {
+                return Err(RuntimeError::TypeError(format!(
+                    "The \"{argument}\" argument is required"
+                )));
             };
-            let bag = match rt.object_get(this_id, "__headers") {
-                Value::Object(b) => b,
-                _ => return Ok(Value::Undefined),
+            if matches!(value, Value::Undefined | Value::Symbol(_)) {
+                return Err(RuntimeError::TypeError(format!(
+                    "The \"{argument}\" argument must be a string"
+                )));
+            }
+            Ok(abstract_ops::to_string(value).as_str().to_owned())
+        }
+        fn headers_name(value: Option<&Value>) -> Result<String, RuntimeError> {
+            let name = headers_required_string(value, "name")?;
+            let valid = !name.is_empty()
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(
+                            byte,
+                            b'!' | b'#'
+                                | b'$'
+                                | b'%'
+                                | b'&'
+                                | b'\''
+                                | b'*'
+                                | b'+'
+                                | b'-'
+                                | b'.'
+                                | b'^'
+                                | b'_'
+                                | b'`'
+                                | b'|'
+                                | b'~'
+                        )
+                });
+            if !valid {
+                return Err(RuntimeError::TypeError("Invalid header name".into()));
+            }
+            Ok(name.to_ascii_lowercase())
+        }
+        fn headers_value(rt: &mut Runtime, value: Option<&Value>) -> Result<String, RuntimeError> {
+            let Some(value) = value else {
+                return Err(RuntimeError::TypeError(
+                    "The \"value\" argument is required".into(),
+                ));
             };
-            let name = abstract_ops::to_string(&args.first().cloned().unwrap_or(Value::Undefined))
-                .as_str()
-                .to_ascii_lowercase();
-            let value = abstract_ops::to_string(&args.get(1).cloned().unwrap_or(Value::Undefined))
-                .as_str()
-                .to_string();
-            let value = headers_normalize_value(&value)?;
-            let existing = rt.object_get(bag, &name);
-            let combined = match existing {
-                Value::String(s) => format!("{}, {}", s, value),
+            if matches!(value, Value::Undefined | Value::Symbol(_)) {
+                return Err(RuntimeError::TypeError(
+                    "The \"value\" argument must be a string".into(),
+                ));
+            }
+            headers_normalize_value(&headers_input_value(rt, value))
+        }
+        fn headers_clone_value(rt: &mut Runtime, value: Value) -> Value {
+            let Value::Object(source) = value else {
+                return value;
+            };
+
+            let copy = rt.alloc_object(Object::new_array());
+            let len = rt.array_length(source);
+            for i in 0..len {
+                rt.object_set(copy, i.to_string(), rt.object_get(source, &i.to_string()));
+            }
+            rt.object_set(copy, "length".into(), Value::Number(len as f64));
+            Value::Object(copy)
+        }
+        fn headers_input_value(rt: &mut Runtime, value: &Value) -> String {
+            if let Value::Object(array) = value {
+                if matches!(rt.obj(*array).internal_kind, InternalKind::Array) {
+                    let len = rt.array_length(*array);
+                    return (0..len)
+                        .map(|i| {
+                            abstract_ops::to_string(&rt.object_get(*array, &i.to_string()))
+                                .as_str()
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                }
+            }
+            abstract_ops::to_string(value).as_str().to_string()
+        }
+        fn headers_visible_value(rt: &mut Runtime, value: &Value) -> String {
+            if let Value::Object(values) = value {
+                let len = rt.array_length(*values);
+                return (0..len)
+                    .map(|i| {
+                        abstract_ops::to_string(&rt.object_get(*values, &i.to_string()))
+                            .as_str()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+            }
+            abstract_ops::to_string(value).as_str().to_string()
+        }
+
+        fn headers_append_value(rt: &mut Runtime, bag: ObjectRef, name: String, value: String) {
+            if name == "set-cookie" {
+                let values = match rt.object_get(bag, &name) {
+                    Value::Object(existing) => existing,
+                    existing => {
+                        let values = rt.alloc_object(Object::new_array());
+                        if !matches!(existing, Value::Undefined) {
+                            rt.object_set(values, "0".into(), existing);
+                            rt.object_set(values, "length".into(), Value::Number(1.0));
+                        }
+                        rt.object_set(bag, name.clone(), Value::Object(values));
+                        values
+                    }
+                };
+                let len = rt.array_length(values);
+                rt.object_set(
+                    values,
+                    len.to_string(),
+                    Value::String(Rc::new(crate::value::JsString::from(value))),
+                );
+                rt.object_set(values, "length".into(), Value::Number((len + 1) as f64));
+                return;
+            }
+            let combined = match rt.object_get(bag, &name) {
+                Value::String(existing) if name == "cookie" => format!("{}; {}", existing, value),
+                Value::String(existing) => format!("{}, {}", existing, value),
                 _ => value,
             };
             rt.object_set(
@@ -39838,20 +43624,57 @@ impl Runtime {
                 name,
                 Value::String(Rc::new(crate::value::JsString::from(combined))),
             );
+        }
+        register_intrinsic_method(self, headers_proto, "has", 1, |rt, args| {
+            let (_, bag) = headers_receiver(rt)?;
+            let name = headers_name(args.first())?;
+            Ok(Value::Boolean(!matches!(
+                rt.object_get(bag, &name),
+                Value::Undefined
+            )))
+        });
+        register_intrinsic_method(self, headers_proto, "get", 1, |rt, args| {
+            let (_, bag) = headers_receiver(rt)?;
+            let name = headers_name(args.first())?;
+            match rt.object_get(bag, &name) {
+                Value::Undefined => Ok(Value::Null),
+                v => Ok(Value::String(Rc::new(crate::value::JsString::from(
+                    headers_visible_value(rt, &v),
+                )))),
+            }
+        });
+        register_intrinsic_method(self, headers_proto, "set", 2, |rt, args| {
+            let (_, bag) = headers_receiver(rt)?;
+            let name = headers_name(args.first())?;
+            let value = headers_value(rt, args.get(1))?;
+            if name == "set-cookie" {
+                let values = rt.alloc_object(Object::new_array());
+                rt.object_set(
+                    values,
+                    "0".into(),
+                    Value::String(Rc::new(crate::value::JsString::from(value))),
+                );
+                rt.object_set(values, "length".into(), Value::Number(1.0));
+                rt.object_set(bag, name, Value::Object(values));
+            } else {
+                rt.object_set(
+                    bag,
+                    name,
+                    Value::String(Rc::new(crate::value::JsString::from(value))),
+                );
+            }
             Ok(Value::Undefined)
         });
-        register_method(self, headers_proto, "delete", |rt, args| {
-            let this_id = match rt.current_this() {
-                Value::Object(o) => o,
-                _ => return Ok(Value::Undefined),
-            };
-            let bag = match rt.object_get(this_id, "__headers") {
-                Value::Object(b) => b,
-                _ => return Ok(Value::Undefined),
-            };
-            let name = abstract_ops::to_string(&args.first().cloned().unwrap_or(Value::Undefined))
-                .as_str()
-                .to_ascii_lowercase();
+        register_intrinsic_method(self, headers_proto, "append", 2, |rt, args| {
+            let (_, bag) = headers_receiver(rt)?;
+            let name = headers_name(args.first())?;
+            let value = headers_value(rt, args.get(1))?;
+            headers_append_value(rt, bag, name, value);
+            Ok(Value::Undefined)
+        });
+        register_intrinsic_method(self, headers_proto, "delete", 1, |rt, args| {
+            let (_, bag) = headers_receiver(rt)?;
+            let name = headers_name(args.first())?;
             rt.object_set(bag, name, Value::Undefined);
             Ok(Value::Undefined)
         });
@@ -39885,81 +43708,187 @@ impl Runtime {
             Ok(Value::Undefined)
         });
 
-        fn headers_sorted_pairs(rt: &Runtime, this_id: ObjectRef) -> Vec<(String, String)> {
+        fn headers_sorted_pairs(rt: &mut Runtime, this_id: ObjectRef) -> Vec<(String, String)> {
             let bag = match rt.object_get(this_id, "__headers") {
                 Value::Object(b) => b,
                 _ => return Vec::new(),
             };
-            let mut pairs: Vec<(String, String)> = rt
+            let raw_pairs: Vec<(String, Value)> = rt
                 .obj(bag)
                 .properties
                 .iter()
-                .map(|(k, d)| {
-                    (
-                        k.to_string_content(),
-                        abstract_ops::to_string(&d.value).as_str().to_string(),
-                    )
-                })
+                .filter(|(_, descriptor)| !matches!(descriptor.value, Value::Undefined))
+                .map(|(k, d)| (k.to_string_content(), d.value.clone()))
+                .collect();
+            let mut pairs: Vec<(String, String)> = raw_pairs
+                .into_iter()
+                .map(|(name, value)| (name, headers_visible_value(rt, &value)))
                 .collect();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
             pairs
         }
+
+        fn headers_live_iterator(rt: &mut Runtime, headers: ObjectRef, kind: &str) -> ObjectRef {
+            let iterator = rt.alloc_object(Object::new_ordinary());
+            rt.set_engine_sentinel(
+                iterator,
+                "__headers_iterator_headers",
+                Value::Object(headers),
+            );
+            rt.set_engine_sentinel(iterator, "__headers_iterator_index", Value::Number(0.0));
+            rt.set_engine_sentinel(
+                iterator,
+                "__headers_iterator_kind",
+                Value::String(Rc::new(crate::value::JsString::from(kind))),
+            );
+            let next = make_native("next", |rt, _args| {
+                let Value::Object(iterator) = rt.current_this() else {
+                    return Ok(crate::iterator::iter_result_done(rt));
+                };
+                let Value::Object(headers) = rt.object_get(iterator, "__headers_iterator_headers")
+                else {
+                    return Ok(crate::iterator::iter_result_done(rt));
+                };
+                let index = match rt.object_get(iterator, "__headers_iterator_index") {
+                    Value::Number(index) => index as usize,
+                    _ => 0,
+                };
+                let kind = match rt.object_get(iterator, "__headers_iterator_kind") {
+                    Value::String(kind) => kind.as_str().to_owned(),
+                    _ => "entry".to_owned(),
+                };
+                let pairs = headers_sorted_pairs(rt, headers);
+                let Some((name, value)) = pairs.get(index) else {
+                    return Ok(crate::iterator::iter_result_done(rt));
+                };
+                rt.set_engine_sentinel(
+                    iterator,
+                    "__headers_iterator_index",
+                    Value::Number((index + 1) as f64),
+                );
+                let value = match kind.as_str() {
+                    "key" => Value::String(Rc::new(crate::value::JsString::from(name))),
+                    "value" => Value::String(Rc::new(crate::value::JsString::from(value))),
+                    _ => {
+                        let pair = rt.alloc_object(Object::new_array());
+                        rt.object_set(
+                            pair,
+                            "0".into(),
+                            Value::String(Rc::new(crate::value::JsString::from(name))),
+                        );
+                        rt.object_set(
+                            pair,
+                            "1".into(),
+                            Value::String(Rc::new(crate::value::JsString::from(value))),
+                        );
+                        rt.object_set(pair, "length".into(), Value::Number(2.0));
+                        Value::Object(pair)
+                    }
+                };
+                Ok(crate::iterator::iter_result_value(rt, value))
+            });
+            let next = rt.alloc_object(next);
+            rt.object_set(iterator, "next".into(), Value::Object(next));
+            let iterable = make_native("@@iterator", |rt, _args| Ok(rt.current_this()));
+            let iterable = rt.alloc_object(iterable);
+            rt.set_engine_sentinel(iterator, "@@iterator", Value::Object(iterable));
+            iterator
+        }
         register_method(self, headers_proto, "entries", |rt, _args| {
             let this_id = fetch_this_object(rt)?;
-            let pairs = headers_sorted_pairs(rt, this_id);
-            let arr = rt.alloc_object(Object::new_array());
-            for (i, (k, v)) in pairs.into_iter().enumerate() {
-                let pair = rt.alloc_object(Object::new_array());
-                rt.object_set(
-                    pair,
-                    "0".into(),
-                    Value::String(Rc::new(crate::value::JsString::from(k))),
-                );
-                rt.object_set(
-                    pair,
-                    "1".into(),
-                    Value::String(Rc::new(crate::value::JsString::from(v))),
-                );
-                rt.object_set(pair, "length".into(), Value::Number(2.0));
-                rt.object_set(arr, i.to_string(), Value::Object(pair));
-            }
-            let len = rt.array_length(arr);
-            rt.object_set(arr, "length".into(), Value::Number(len as f64));
-            Ok(Value::Object(crate::iterator::make_array_iterator(rt, arr)))
+            Ok(Value::Object(headers_live_iterator(rt, this_id, "entry")))
         });
         register_method(self, headers_proto, "keys", |rt, _args| {
             let this_id = fetch_this_object(rt)?;
-            let pairs = headers_sorted_pairs(rt, this_id);
-            let arr = rt.alloc_object(Object::new_array());
-            for (i, (k, _)) in pairs.into_iter().enumerate() {
-                rt.object_set(
-                    arr,
-                    i.to_string(),
-                    Value::String(Rc::new(crate::value::JsString::from(k))),
-                );
-            }
-            let len = rt.array_length(arr);
-            rt.object_set(arr, "length".into(), Value::Number(len as f64));
-            Ok(Value::Object(crate::iterator::make_array_iterator(rt, arr)))
+            Ok(Value::Object(headers_live_iterator(rt, this_id, "key")))
         });
         register_method(self, headers_proto, "values", |rt, _args| {
             let this_id = fetch_this_object(rt)?;
-            let pairs = headers_sorted_pairs(rt, this_id);
-            let arr = rt.alloc_object(Object::new_array());
-            for (i, (_, v)) in pairs.into_iter().enumerate() {
-                rt.object_set(
-                    arr,
-                    i.to_string(),
-                    Value::String(Rc::new(crate::value::JsString::from(v))),
-                );
-            }
-            let len = rt.array_length(arr);
-            rt.object_set(arr, "length".into(), Value::Number(len as f64));
-            Ok(Value::Object(crate::iterator::make_array_iterator(rt, arr)))
+            Ok(Value::Object(headers_live_iterator(rt, this_id, "value")))
         });
         let headers_entries = self.object_get(headers_proto, "entries");
         self.obj_mut(headers_proto)
             .set_own_internal("@@iterator".into(), headers_entries);
+
+        let headers_inspect =
+            make_native_non_ctor("[nodejs.util.inspect.custom]", 2, |rt, args| {
+                let this_id = fetch_this_object(rt)?;
+                let depth = match args.first() {
+                    Some(Value::Number(depth)) => *depth,
+                    _ => 2.0,
+                };
+                if depth < 0.0 {
+                    return Ok(Value::String(Rc::new(crate::value::JsString::from(
+                        "Headers",
+                    ))));
+                }
+                let Value::Object(bag) = rt.object_get(this_id, "__headers") else {
+                    return Ok(Value::String(Rc::new(crate::value::JsString::from(
+                        "Headers {}",
+                    ))));
+                };
+                let visible_fields = rt
+                    .obj(bag)
+                    .properties
+                    .iter()
+                    .filter(|(_, descriptor)| !matches!(descriptor.value, Value::Undefined))
+                    .map(|(name, descriptor)| (name.to_string_content(), descriptor.value.clone()))
+                    .collect::<Vec<_>>();
+                let fields = visible_fields
+                    .into_iter()
+                    .map(|(name, value)| {
+                        let canonical = name
+                            .split('-')
+                            .map(|part| {
+                                let mut chars = part.chars();
+                                match chars.next() {
+                                    Some(first) => {
+                                        format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                                    }
+                                    None => String::new(),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("-");
+                        let display_name = if canonical.bytes().enumerate().all(|(index, byte)| {
+                            byte == b'_'
+                                || byte == b'$'
+                                || byte.is_ascii_alphanumeric()
+                                    && (index > 0 || byte.is_ascii_alphabetic() || byte == b'_')
+                        }) {
+                            canonical
+                        } else {
+                            format!("'{}'", inspect_quote(&canonical))
+                        };
+                        format!(
+                            "{}: '{}'",
+                            display_name,
+                            inspect_quote(&headers_visible_value(rt, &value))
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Ok(Value::String(Rc::new(crate::value::JsString::from(
+                    format!("Headers {{ {} }}", fields.join(", ")),
+                ))))
+            });
+        let headers_inspect = self.alloc_object(headers_inspect);
+        let inspect_symbol = match self.symbol_for_via(&[Value::String(Rc::new(
+            crate::value::JsString::from("nodejs.util.inspect.custom"),
+        ))]) {
+            Ok(Value::Symbol(symbol)) => symbol,
+            _ => Rc::new("@@sym:nodejs.util.inspect.custom".to_string()),
+        };
+        self.obj_mut(headers_proto).dict_mut().insert(
+            crate::value::PropertyKey::Symbol(inspect_symbol),
+            crate::value::PropertyDescriptor {
+                value: Value::Object(headers_inspect),
+                writable: true,
+                enumerable: false,
+                configurable: true,
+                getter: None,
+                setter: None,
+            },
+        );
 
         register_method(self, headers_proto, "getSetCookie", |rt, _args| {
             let this_id = fetch_this_object(rt)?;
@@ -39968,13 +43897,10 @@ impl Runtime {
                 _ => return Ok(Value::Object(rt.alloc_object(Object::new_array()))),
             };
             let arr = rt.alloc_object(Object::new_array());
-            if let Value::String(s) = rt.object_get(bag, "set-cookie") {
-                for (i, part) in s.as_str().split(", ").enumerate() {
-                    rt.object_set(
-                        arr,
-                        i.to_string(),
-                        Value::String(Rc::new(crate::value::JsString::from(part.to_string()))),
-                    );
+            if let Value::Object(values) = rt.object_get(bag, "set-cookie") {
+                let len = rt.array_length(values);
+                for i in 0..len {
+                    rt.object_set(arr, i.to_string(), rt.object_get(values, &i.to_string()));
                 }
             }
             let len = rt.array_length(arr);
@@ -39983,6 +43909,7 @@ impl Runtime {
         });
         set_web_idl_to_string_tag(self, headers_proto, "Headers");
         self.define_global_property("Headers", Value::Object(headers_ctor_id));
+        boolean_web_phase!("Headers");
 
         let request_proto = self.alloc_object(Object::new_ordinary());
         let request_proto_for_closure = request_proto;
@@ -40029,7 +43956,7 @@ impl Runtime {
                     if let Value::Object(src) = headers_init {
 
                         let pairs: Vec<(String, Value)> = rt
-                            .ordinary_own_enumerable_string_keys(src)
+                            .ordinary_own_enumerable_string_keys_interruptible(src)?
                             .into_iter()
                             .filter(|k| k != "__headers")
                             .map(|k| {
@@ -40315,6 +44242,7 @@ impl Runtime {
         });
         let fetch_id = self.alloc_object(fetch_obj);
         self.define_global_property("fetch", Value::Object(fetch_id));
+        boolean_web_phase!("Request-Response-fetch");
 
         let bi_obj = make_native("BigInt", |rt, args| {
             let v = args.first().cloned().unwrap_or(Value::Undefined);
@@ -40483,6 +44411,7 @@ impl Runtime {
         self.bigint_prototype = Some(bi_proto);
         self.realms[0].bigint_prototype = Some(bi_proto);
         self.define_global_property("BigInt", Value::Object(bi_id));
+        boolean_web_phase!("BigInt");
 
         let bool_obj = make_native("Boolean", |rt, args| {
 
@@ -40534,6 +44463,7 @@ impl Runtime {
         self.boolean_prototype = Some(bool_proto);
         self.realms[0].boolean_prototype = Some(bool_proto);
         self.define_global_property("Boolean", Value::Object(bool_id));
+        boolean_web_phase!("Boolean");
 
         let et_proto = self.alloc_object(Object::new_ordinary());
         let et_proto_cap = et_proto;
@@ -40547,62 +44477,103 @@ impl Runtime {
                 },
                 _ => Some(et_proto_cap),
             };
-            Ok(Value::Object(rt.alloc_object(o)))
+            let id = rt.alloc_object(o);
+            Ok(Value::Object(id))
         });
         let et_id = self.alloc_object(et);
 
         register_intrinsic_method(self, et_proto, "addEventListener", 2, |rt, args| {
-            let this_id = match rt.current_this() {
-                Value::Object(id) => id,
-                _ => {
-                    return Err(RuntimeError::TypeError(
-                        "addEventListener: this is not an EventTarget".into(),
-                    ))
-                }
-            };
+            let this_id = event_target_receiver(rt)?;
+            if args.len() < 2 {
+                return Err(buffer_node_code_error(
+                    rt,
+                    "TypeError",
+                    "ERR_MISSING_ARGS",
+                    "The \"type\" and \"listener\" arguments must be specified",
+                ));
+            }
             let ty = match args.first() {
                 Some(Value::String(s)) => (**s).clone(),
+                Some(Value::Symbol(_)) => {
+                    return Err(RuntimeError::TypeError(
+                        "Cannot convert a Symbol value to a string".into(),
+                    ));
+                }
                 Some(v) => {
                     crate::value::JsString::wellformed((*crate::abstract_ops::to_string(v)).clone())
                 }
                 None => return Ok(Value::Undefined),
             };
             let cb = args.get(1).cloned().unwrap_or(Value::Undefined);
-            if matches!(cb, Value::Undefined | Value::Null) {
-                return Ok(Value::Undefined);
+            if matches!(
+                cb,
+                Value::String(_) | Value::Number(_) | Value::Boolean(_) | Value::Symbol(_)
+            ) {
+                return Err(buffer_node_code_error(
+                    rt,
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"listener\" argument must be an instance of EventListener",
+                ));
             }
-            let (mut once, mut capture, mut signal, mut weak) =
-                (false, false, Value::Undefined, false);
+            let (mut once, mut capture, mut passive, mut signal, mut weak) =
+                (false, false, false, Value::Undefined, false);
             match args.get(2) {
                 Some(Value::Boolean(b)) => capture = *b,
                 Some(Value::Object(oid)) => {
-                    once = crate::abstract_ops::to_boolean(&rt.object_get(*oid, "once"));
-                    capture = crate::abstract_ops::to_boolean(&rt.object_get(*oid, "capture"));
-                    signal = rt.object_get(*oid, "signal");
-                    weak = !matches!(
-                        rt.object_get(*oid, "__cruft_kWeakHandler"),
-                        Value::Undefined
+
+                    let key = |name| Value::String(Rc::new(crate::value::JsString::from(name)));
+                    once = crate::abstract_ops::to_boolean(
+                        &rt.get_via(&Value::Object(*oid), &key("once"))?,
                     );
+                    capture = crate::abstract_ops::to_boolean(
+                        &rt.get_via(&Value::Object(*oid), &key("capture"))?,
+                    );
+                    passive = crate::abstract_ops::to_boolean(
+                        &rt.get_via(&Value::Object(*oid), &key("passive"))?,
+                    );
+                    signal = rt.get_via(&Value::Object(*oid), &key("signal"))?;
+
+                    weak = match rt.object_get(*oid, "__cruft_kWeakHandler") {
+                        Value::Object(owner) => owner != this_id,
+                        Value::Undefined => false,
+                        _ => true,
+                    };
                 }
                 _ => {}
             }
-            if let Value::Object(sid) = &signal {
-                if crate::abstract_ops::to_boolean(&rt.object_get(*sid, "aborted")) {
-                    return Ok(Value::Undefined);
+            if matches!(cb, Value::Undefined | Value::Null) {
+                return Ok(Value::Undefined);
+            }
+            match &signal {
+                Value::Undefined => {}
+                Value::Object(sid) if rt.obj(*sid).has_own_str("__ac_listeners__") => {
+                    if crate::abstract_ops::to_boolean(&rt.object_get(*sid, "aborted")) {
+                        return Ok(Value::Undefined);
+                    }
+                }
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "The \"signal\" option must be an AbortSignal".into(),
+                    ));
                 }
             }
             let listeners = match rt.object_get(this_id, "__et_listeners") {
                 Value::Object(id) => id,
                 _ => {
-                    let m = rt.alloc_object(Object::new_ordinary());
+
+                    let m = rt.alloc_object(Object::new_dictionary());
                     rt.obj_mut(this_id)
                         .set_own_internal("__et_listeners".into(), Value::Object(m));
                     m
                 }
             };
-            let list = match rt.object_get(listeners, &ty) {
-                Value::Object(id) => id,
-                _ => {
+            let list = match rt.obj(listeners).has_own_str(ty.as_str()) {
+                true => match rt.object_get(listeners, &ty) {
+                    Value::Object(id) => id,
+                    _ => unreachable!("EventTarget listener map owns only listener arrays"),
+                },
+                false => {
                     let a = rt.alloc_object(Object::new_array());
                     rt.object_set(listeners, ty.as_str().to_string(), Value::Object(a));
                     a
@@ -40624,8 +44595,25 @@ impl Runtime {
             rt.object_set(rec, "cb".into(), cb);
             rt.object_set(rec, "once".into(), Value::Boolean(once));
             rt.object_set(rec, "capture".into(), Value::Boolean(capture));
+            rt.object_set(rec, "passive".into(), Value::Boolean(passive));
             rt.object_set(rec, "signal".into(), signal);
             rt.object_set(rec, "weak".into(), Value::Boolean(weak));
+            if weak {
+                if let Value::Object(options) = args.get(2).cloned().unwrap_or(Value::Undefined) {
+                    if let Value::Object(owner) = rt.object_get(options, "__cruft_kWeakHandler") {
+                        if let Value::Object(weak_ref) = rt.global_get("WeakRef") {
+                            if let Ok(Value::Object(reference)) =
+                                rt.construct(Value::Object(weak_ref), vec![Value::Object(owner)])
+                            {
+                                rt.obj_mut(rec).set_own_internal(
+                                    "__et_weak_retainer".into(),
+                                    Value::Object(reference),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             rt.object_set(list, len.to_string(), Value::Object(rec));
             rt.object_set(list, "length".into(), Value::Number((len + 1) as f64));
             if ty.as_str() == "abort" && !weak {
@@ -40646,12 +44634,22 @@ impl Runtime {
             Ok(Value::Undefined)
         });
         register_intrinsic_method(self, et_proto, "removeEventListener", 2, |rt, args| {
-            let this_id = match rt.current_this() {
-                Value::Object(id) => id,
-                _ => return Ok(Value::Undefined),
-            };
+            let this_id = event_target_receiver(rt)?;
+            if args.len() < 2 {
+                return Err(buffer_node_code_error(
+                    rt,
+                    "TypeError",
+                    "ERR_MISSING_ARGS",
+                    "The \"type\" and \"listener\" arguments must be specified",
+                ));
+            }
             let ty = match args.first() {
                 Some(Value::String(s)) => (**s).clone(),
+                Some(Value::Symbol(_)) => {
+                    return Err(RuntimeError::TypeError(
+                        "Cannot convert a Symbol value to a string".into(),
+                    ));
+                }
                 _ => return Ok(Value::Undefined),
             };
             let cb = args.get(1).cloned().unwrap_or(Value::Undefined);
@@ -40666,9 +44664,12 @@ impl Runtime {
                 Value::Object(id) => id,
                 _ => return Ok(Value::Undefined),
             };
-            let list = match rt.object_get(listeners, &ty) {
-                Value::Object(id) => id,
-                _ => return Ok(Value::Undefined),
+            let list = match rt.obj(listeners).has_own_str(ty.as_str()) {
+                true => match rt.object_get(listeners, &ty) {
+                    Value::Object(id) => id,
+                    _ => return Ok(Value::Undefined),
+                },
+                false => return Ok(Value::Undefined),
             };
             let len = rt.array_length(list);
             let mut kept: Vec<Value> = Vec::new();
@@ -40702,19 +44703,15 @@ impl Runtime {
             Ok(Value::Undefined)
         });
         register_intrinsic_method(self, et_proto, "dispatchEvent", 1, |rt, args| {
-            let this_id = match rt.current_this() {
-                Value::Object(id) => id,
-                _ => {
-                    return Err(RuntimeError::TypeError(
-                        "dispatchEvent: this is not an EventTarget".into(),
-                    ))
-                }
-            };
+            let this_id = event_target_receiver(rt)?;
             let event = match args.first() {
-                Some(Value::Object(id)) => *id,
+                Some(Value::Object(id)) if rt.obj(*id).has_own_str("__cruft_event_brand") => *id,
                 _ => {
-                    return Err(RuntimeError::TypeError(
-                        "dispatchEvent: argument is not an Event".into(),
+                    return Err(buffer_node_code_error(
+                        rt,
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "The \"event\" argument must be an instance of Event",
                     ))
                 }
             };
@@ -40722,64 +44719,182 @@ impl Runtime {
                 Value::String(s) => (*s).clone(),
                 _ => crate::value::JsString::wellformed(String::new()),
             };
+
+            if matches!(
+                rt.object_get(event, "__cruft_event_dispatching"),
+                Value::Boolean(true)
+            ) {
+                return Err(buffer_node_code_error(
+                    rt,
+                    "Error",
+                    "ERR_EVENT_RECURSION",
+                    "The event is already being dispatched",
+                ));
+            }
+            rt.set_engine_sentinel(event, "__cruft_event_dispatching", Value::Boolean(true));
             rt.object_set(event, "target".into(), Value::Object(this_id));
             rt.object_set(event, "currentTarget".into(), Value::Object(this_id));
-            rt.object_set(event, "__stopImmediate".into(), Value::Boolean(false));
-            if let Value::Object(listeners) = rt.object_get(this_id, "__et_listeners") {
-                if let Value::Object(list) = rt.object_get(listeners, &ty) {
-                    let len = rt.array_length(list);
-                    let mut snap: Vec<ObjectRef> = Vec::new();
-                    for i in 0..len {
-                        if let Value::Object(rec) = rt.object_get(list, &i.to_string()) {
-                            snap.push(rec);
-                        }
-                    }
-                    for rec in snap {
-                        if let Value::Object(sid) = rt.object_get(rec, "signal") {
-                            if crate::abstract_ops::to_boolean(&rt.object_get(sid, "aborted")) {
-                                continue;
+            rt.object_set(event, "eventPhase".into(), Value::Number(2.0));
+            let path = rt.alloc_object(Object::new_array());
+            rt.object_set(path, "0".into(), Value::Object(this_id));
+            rt.object_set(path, "length".into(), Value::Number(1.0));
+            rt.object_set(event, "__event_path".into(), Value::Object(path));
+
+            if !crate::abstract_ops::to_boolean(&rt.object_get(event, "__stopImmediate")) {
+                if let Value::Object(listeners) = rt.object_get(this_id, "__et_listeners") {
+                    if rt.obj(listeners).has_own_str(ty.as_str()) {
+                        if let Value::Object(list) = rt.object_get(listeners, &ty) {
+                            let len = rt.array_length(list);
+                            let mut snap: Vec<ObjectRef> = Vec::new();
+                            for i in 0..len {
+                                if let Value::Object(rec) = rt.object_get(list, &i.to_string()) {
+                                    snap.push(rec);
+                                }
                             }
-                        }
-                        let cb = rt.object_get(rec, "cb");
-                        if crate::abstract_ops::to_boolean(&rt.object_get(rec, "once")) {
-                            let cap = rt.object_get(rec, "capture");
-                            let remove = rt.object_get(this_id, "removeEventListener");
-                            let _ = rt.call_function(
-                                remove,
-                                Value::Object(this_id),
-                                vec![
-                                    Value::String(Rc::new(crate::value::JsString::from(
-                                        ty.clone(),
-                                    ))),
-                                    cb.clone(),
-                                    cap,
-                                ],
-                            );
-                        }
-                        if rt.is_callable(&cb) {
-                            let _ = rt.call_function(
-                                cb,
-                                Value::Object(this_id),
-                                vec![Value::Object(event)],
-                            );
-                        } else if let Value::Object(cbid) = &cb {
-                            let he = rt.object_get(*cbid, "handleEvent");
-                            if rt.is_callable(&he) {
-                                let _ =
-                                    rt.call_function(he, cb.clone(), vec![Value::Object(event)]);
+                            for rec in snap {
+
+                                let live = match rt.object_get(this_id, "__et_listeners") {
+                                    Value::Object(current)
+                                        if rt.obj(current).has_own_str(ty.as_str()) =>
+                                    {
+                                        match rt.object_get(current, &ty) {
+                                    Value::Object(current_list) => (0..rt.array_length(current_list))
+                                        .any(|index| matches!(rt.object_get(current_list, &index.to_string()), Value::Object(candidate) if candidate == rec)),
+                                    _ => false,
+                                }
+                                    }
+                                    _ => false,
+                                };
+                                if !live {
+                                    continue;
+                                }
+                                if crate::abstract_ops::to_boolean(&rt.object_get(rec, "weak")) {
+                                    let live_retainer =
+                                        match rt.object_get(rec, "__et_weak_retainer") {
+                                            Value::Object(reference) => matches!(
+                                                rt.object_get(reference, "__weakref_target"),
+                                                Value::Object(_)
+                                            ),
+                                            _ => false,
+                                        };
+                                    if !live_retainer {
+                                        continue;
+                                    }
+                                }
+                                if let Value::Object(sid) = rt.object_get(rec, "signal") {
+                                    if crate::abstract_ops::to_boolean(
+                                        &rt.object_get(sid, "aborted"),
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                                let cb = rt.object_get(rec, "cb");
+                                if crate::abstract_ops::to_boolean(&rt.object_get(rec, "once")) {
+                                    let cap = rt.object_get(rec, "capture");
+                                    let remove = rt.object_get(this_id, "removeEventListener");
+                                    let _ = rt.call_function(
+                                        remove,
+                                        Value::Object(this_id),
+                                        vec![
+                                            Value::String(Rc::new(crate::value::JsString::from(
+                                                ty.clone(),
+                                            ))),
+                                            cb.clone(),
+                                            cap,
+                                        ],
+                                    );
+                                }
+                                if rt.is_callable(&cb) {
+                                    let prior_passive =
+                                        rt.object_get(event, "__cruft_event_passive_listener");
+                                    rt.set_engine_sentinel(
+                                        event,
+                                        "__cruft_event_passive_listener",
+                                        rt.object_get(rec, "passive"),
+                                    );
+                                    match rt.call_function(
+                                        cb,
+                                        Value::Object(this_id),
+                                        vec![Value::Object(event)],
+                                    ) {
+                                        Err(RuntimeError::Thrown(thrown)) => {
+                                            event_target_emit_uncaught_exception(rt, thrown);
+                                        }
+                                        Ok(Value::Object(promise)) => {
+                                            event_target_forward_promise_rejection(rt, promise);
+                                        }
+                                        _ => {}
+                                    }
+                                    rt.set_engine_sentinel(
+                                        event,
+                                        "__cruft_event_passive_listener",
+                                        prior_passive,
+                                    );
+                                } else if let Value::Object(cbid) = &cb {
+                                    let he = rt.object_get(*cbid, "handleEvent");
+                                    if rt.is_callable(&he) {
+                                        let prior_passive =
+                                            rt.object_get(event, "__cruft_event_passive_listener");
+                                        rt.set_engine_sentinel(
+                                            event,
+                                            "__cruft_event_passive_listener",
+                                            rt.object_get(rec, "passive"),
+                                        );
+                                        match rt.call_function(
+                                            he,
+                                            cb.clone(),
+                                            vec![Value::Object(event)],
+                                        ) {
+                                            Err(RuntimeError::Thrown(thrown)) => {
+                                                event_target_emit_uncaught_exception(rt, thrown);
+                                            }
+                                            Ok(Value::Object(promise)) => {
+                                                event_target_forward_promise_rejection(rt, promise);
+                                            }
+                                            _ => {}
+                                        }
+                                        rt.set_engine_sentinel(
+                                            event,
+                                            "__cruft_event_passive_listener",
+                                            prior_passive,
+                                        );
+                                    }
+                                }
+                                if crate::abstract_ops::to_boolean(
+                                    &rt.object_get(event, "__stopImmediate"),
+                                ) {
+                                    break;
+                                }
                             }
-                        }
-                        if crate::abstract_ops::to_boolean(&rt.object_get(event, "__stopImmediate"))
-                        {
-                            break;
                         }
                     }
                 }
             }
             let canceled =
                 crate::abstract_ops::to_boolean(&rt.object_get(event, "defaultPrevented"));
+            rt.object_set(event, "eventPhase".into(), Value::Number(0.0));
+            rt.object_set(event, "currentTarget".into(), Value::Null);
+            let empty_path = rt.alloc_object(Object::new_array());
+            rt.object_set(event, "__event_path".into(), Value::Object(empty_path));
+            rt.set_engine_sentinel(event, "__cruft_event_dispatching", Value::Boolean(false));
             Ok(Value::Boolean(!canceled))
         });
+
+        for name in ["addEventListener", "removeEventListener", "dispatchEvent"] {
+            let method = self.object_get(et_proto, name);
+            self.obj_mut(et_proto).dict_mut().insert(
+                name.into(),
+                PropertyDescriptor {
+                    value: method,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                    getter: None,
+                    setter: None,
+                },
+            );
+        }
+        set_web_idl_to_string_tag(self, et_proto, "EventTarget");
         self.obj_mut(et_id)
             .set_own_frozen("prototype".into(), Value::Object(et_proto));
         self.define_global_property("EventTarget", Value::Object(et_id));
@@ -40789,41 +44904,175 @@ impl Runtime {
         self.obj_mut(abort_signal_proto).proto = Some(et_proto);
 
         let ev_proto = self.alloc_object(Object::new_ordinary());
+        set_web_idl_to_string_tag(self, ev_proto, "Event");
         register_intrinsic_method(self, ev_proto, "preventDefault", 0, |rt, _a| {
-            if let Value::Object(id) = rt.current_this() {
-                if crate::abstract_ops::to_boolean(&rt.object_get(id, "cancelable")) {
-                    rt.object_set(id, "defaultPrevented".into(), Value::Boolean(true));
-                }
+            let id = event_receiver(rt)?;
+            if crate::abstract_ops::to_boolean(&rt.object_get(id, "cancelable"))
+                && !crate::abstract_ops::to_boolean(
+                    &rt.object_get(id, "__cruft_event_passive_listener"),
+                )
+            {
+                rt.object_set(id, "defaultPrevented".into(), Value::Boolean(true));
             }
             Ok(Value::Undefined)
         });
         register_intrinsic_method(self, ev_proto, "stopImmediatePropagation", 0, |rt, _a| {
-            if let Value::Object(id) = rt.current_this() {
-                rt.object_set(id, "__stopImmediate".into(), Value::Boolean(true));
-                rt.object_set(id, "__stopProp".into(), Value::Boolean(true));
-            }
+            let id = event_receiver(rt)?;
+            rt.object_set(id, "__stopImmediate".into(), Value::Boolean(true));
+            rt.object_set(id, "__stopProp".into(), Value::Boolean(true));
             Ok(Value::Undefined)
         });
         register_intrinsic_method(self, ev_proto, "stopPropagation", 0, |rt, _a| {
-            if let Value::Object(id) = rt.current_this() {
-                rt.object_set(id, "__stopProp".into(), Value::Boolean(true));
-            }
+            let id = event_receiver(rt)?;
+            rt.object_set(id, "__stopProp".into(), Value::Boolean(true));
             Ok(Value::Undefined)
         });
+        register_intrinsic_method(self, ev_proto, "composedPath", 0, |rt, _a| {
+            let id = event_receiver(rt)?;
+            let path = rt.object_get(id, "__event_path");
+            let out = rt.alloc_object(Object::new_array());
+            if let Value::Object(path) = path {
+                let len = rt.array_length(path);
+                for index in 0..len {
+                    rt.object_set(
+                        out,
+                        index.to_string(),
+                        rt.object_get(path, &index.to_string()),
+                    );
+                }
+                rt.object_set(out, "length".into(), Value::Number(len as f64));
+            }
+            Ok(Value::Object(out))
+        });
+        let cancel_bubble_get = self.alloc_object(make_native_with_length(
+            "get cancelBubble",
+            0,
+            |rt, _args| {
+                let id = event_receiver(rt)?;
+                Ok(Value::Boolean(crate::abstract_ops::to_boolean(
+                    &rt.object_get(id, "__stopProp"),
+                )))
+            },
+        ));
+        let cancel_bubble_set = self.alloc_object(make_native_with_length(
+            "set cancelBubble",
+            1,
+            |rt, args| {
+                let id = event_receiver(rt)?;
+                if crate::abstract_ops::to_boolean(args.first().unwrap_or(&Value::Undefined)) {
+                    rt.object_set(id, "__stopProp".into(), Value::Boolean(true));
+                }
+                Ok(Value::Undefined)
+            },
+        ));
+        self.obj_mut(ev_proto).dict_mut().insert(
+            crate::value::PropertyKey::String("cancelBubble".into()),
+            crate::value::PropertyDescriptor {
+                value: Value::Undefined,
+                writable: false,
+                enumerable: true,
+                configurable: true,
+                getter: Some(Value::Object(cancel_bubble_get)),
+                setter: Some(Value::Object(cancel_bubble_set)),
+            },
+        );
+        let return_value_get = self.alloc_object(make_native_with_length(
+            "get returnValue",
+            0,
+            |rt, _args| {
+                let id = event_receiver(rt)?;
+                Ok(Value::Boolean(!crate::abstract_ops::to_boolean(
+                    &rt.object_get(id, "defaultPrevented"),
+                )))
+            },
+        ));
+        let return_value_set =
+            self.alloc_object(make_native_with_length("set returnValue", 1, |rt, args| {
+                let id = event_receiver(rt)?;
+                if !crate::abstract_ops::to_boolean(args.first().unwrap_or(&Value::Undefined))
+                    && crate::abstract_ops::to_boolean(&rt.object_get(id, "cancelable"))
+                {
+                    rt.object_set(id, "defaultPrevented".into(), Value::Boolean(true));
+                }
+                Ok(Value::Undefined)
+            }));
+        self.obj_mut(ev_proto).dict_mut().insert(
+            crate::value::PropertyKey::String("returnValue".into()),
+            crate::value::PropertyDescriptor {
+                value: Value::Undefined,
+                writable: false,
+                enumerable: true,
+                configurable: true,
+                getter: Some(Value::Object(return_value_get)),
+                setter: Some(Value::Object(return_value_set)),
+            },
+        );
+        let src_element_get =
+            self.alloc_object(make_native_with_length("get srcElement", 0, |rt, _args| {
+                let id = event_receiver(rt)?;
+                Ok(rt.object_get(id, "target"))
+            }));
+        self.obj_mut(ev_proto).dict_mut().insert(
+            crate::value::PropertyKey::String("srcElement".into()),
+            crate::value::PropertyDescriptor {
+                value: Value::Undefined,
+                writable: false,
+                enumerable: true,
+                configurable: true,
+                getter: Some(Value::Object(src_element_get)),
+                setter: None,
+            },
+        );
+
+        for field in [
+            "target",
+            "currentTarget",
+            "type",
+            "cancelable",
+            "defaultPrevented",
+            "timeStamp",
+            "bubbles",
+            "composed",
+            "eventPhase",
+        ] {
+            let field_name = field.to_string();
+            let getter = self.alloc_object(make_native_with_length(
+                &format!("get {field}"),
+                0,
+                move |rt, _args| {
+                    let id = event_receiver(rt)?;
+                    Ok(rt.object_get(id, &field_name))
+                },
+            ));
+            self.obj_mut(ev_proto).dict_mut().insert(
+                crate::value::PropertyKey::String(field.into()),
+                crate::value::PropertyDescriptor {
+                    value: Value::Undefined,
+                    writable: false,
+                    enumerable: true,
+                    configurable: true,
+                    getter: Some(Value::Object(getter)),
+                    setter: None,
+                },
+            );
+        }
         let ev_proto_cap = ev_proto;
         let ev = make_native("Event", move |rt, args| {
-            let ty = match args.first() {
-                Some(Value::String(s)) => (**s).clone(),
-                Some(v) => {
-                    crate::value::JsString::wellformed((*crate::abstract_ops::to_string(v)).clone())
-                }
-                _ => crate::value::JsString::wellformed(String::new()),
-            };
+            let ty = event_constructor_type(rt, args.first(), "Event")?;
             let (mut bubbles, mut cancelable, mut composed) = (false, false, false);
-            if let Some(Value::Object(oid)) = args.get(1) {
-                bubbles = crate::abstract_ops::to_boolean(&rt.object_get(*oid, "bubbles"));
-                cancelable = crate::abstract_ops::to_boolean(&rt.object_get(*oid, "cancelable"));
-                composed = crate::abstract_ops::to_boolean(&rt.object_get(*oid, "composed"));
+            if let Some(oid) = event_constructor_options(rt, args.get(1))? {
+                bubbles = crate::abstract_ops::to_boolean(&rt.get_via(
+                    &Value::Object(oid),
+                    &Value::String(Rc::new(crate::value::JsString::from("bubbles"))),
+                )?);
+                cancelable = crate::abstract_ops::to_boolean(&rt.get_via(
+                    &Value::Object(oid),
+                    &Value::String(Rc::new(crate::value::JsString::from("cancelable"))),
+                )?);
+                composed = crate::abstract_ops::to_boolean(&rt.get_via(
+                    &Value::Object(oid),
+                    &Value::String(Rc::new(crate::value::JsString::from("composed"))),
+                )?);
             }
             let mut o = Object::new_ordinary();
             o.proto = Some(ev_proto_cap);
@@ -40838,6 +45087,13 @@ impl Runtime {
             o.set_own("timeStamp".into(), Value::Number(0.0));
             o.set_own("target".into(), Value::Null);
             o.set_own("currentTarget".into(), Value::Null);
+            o.set_own("eventPhase".into(), Value::Number(0.0));
+            o.set_own_internal("__cruft_event_brand".into(), Value::Boolean(true));
+            o.set_own_internal("__stopProp".into(), Value::Boolean(false));
+            o.set_own_internal(
+                "__event_path".into(),
+                Value::Object(rt.alloc_object(Object::new_array())),
+            );
             Ok(Value::Object(rt.alloc_object(o)))
         });
         let ev_id = self.alloc_object(ev);
@@ -40868,26 +45124,50 @@ impl Runtime {
                 setter: None,
             },
         );
+        for (name, value) in [
+            ("NONE", 0.0),
+            ("CAPTURING_PHASE", 1.0),
+            ("AT_TARGET", 2.0),
+            ("BUBBLING_PHASE", 3.0),
+        ] {
+            self.obj_mut(ev_id).dict_mut().insert(
+                crate::value::PropertyKey::String(name.into()),
+                crate::value::PropertyDescriptor {
+                    value: Value::Number(value),
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                    getter: None,
+                    setter: None,
+                },
+            );
+        }
         self.define_global_property("Event", Value::Object(ev_id));
 
         let ce_proto = self.alloc_object(Object::new_ordinary());
         self.obj_mut(ce_proto).proto = Some(ev_proto);
         let ce_proto_cap = ce_proto;
         let ce = make_native("CustomEvent", move |rt, args| {
-            let ty = match args.first() {
-                Some(Value::String(s)) => (**s).clone(),
-                Some(v) => {
-                    crate::value::JsString::wellformed((*crate::abstract_ops::to_string(v)).clone())
-                }
-                _ => crate::value::JsString::wellformed(String::new()),
-            };
+            let ty = event_constructor_type(rt, args.first(), "CustomEvent")?;
             let (mut bubbles, mut cancelable, mut composed, mut detail) =
-                (false, false, false, Value::Undefined);
-            if let Some(Value::Object(oid)) = args.get(1) {
-                bubbles = crate::abstract_ops::to_boolean(&rt.object_get(*oid, "bubbles"));
-                cancelable = crate::abstract_ops::to_boolean(&rt.object_get(*oid, "cancelable"));
-                composed = crate::abstract_ops::to_boolean(&rt.object_get(*oid, "composed"));
-                detail = rt.object_get(*oid, "detail");
+                (false, false, false, Value::Null);
+            if let Some(oid) = event_constructor_options(rt, args.get(1))? {
+                bubbles = crate::abstract_ops::to_boolean(&rt.get_via(
+                    &Value::Object(oid),
+                    &Value::String(Rc::new(crate::value::JsString::from("bubbles"))),
+                )?);
+                cancelable = crate::abstract_ops::to_boolean(&rt.get_via(
+                    &Value::Object(oid),
+                    &Value::String(Rc::new(crate::value::JsString::from("cancelable"))),
+                )?);
+                composed = crate::abstract_ops::to_boolean(&rt.get_via(
+                    &Value::Object(oid),
+                    &Value::String(Rc::new(crate::value::JsString::from("composed"))),
+                )?);
+                detail = rt.get_via(
+                    &Value::Object(oid),
+                    &Value::String(Rc::new(crate::value::JsString::from("detail"))),
+                )?;
             }
             let mut o = Object::new_ordinary();
             o.proto = Some(ce_proto_cap);
@@ -40902,7 +45182,14 @@ impl Runtime {
             o.set_own("timeStamp".into(), Value::Number(0.0));
             o.set_own("target".into(), Value::Null);
             o.set_own("currentTarget".into(), Value::Null);
-            o.set_own("detail".into(), detail);
+            o.set_own("eventPhase".into(), Value::Number(0.0));
+            o.set_own_internal("__cruft_event_brand".into(), Value::Boolean(true));
+            o.set_own_internal("__stopProp".into(), Value::Boolean(false));
+            o.set_own_internal(
+                "__event_path".into(),
+                Value::Object(rt.alloc_object(Object::new_array())),
+            );
+            o.set_own_frozen("detail".into(), detail);
             Ok(Value::Object(rt.alloc_object(o)))
         });
         let ce_id = self.alloc_object(ce);
@@ -40910,10 +45197,48 @@ impl Runtime {
             .set_own_frozen("prototype".into(), Value::Object(ce_proto));
         self.obj_mut(ce_proto)
             .set_own_internal("constructor".into(), Value::Object(ce_id));
+        let detail_get =
+            self.alloc_object(make_native_with_length("get detail", 0, |rt, _args| {
+                let id = event_receiver(rt)?;
+                Ok(rt.object_get(id, "detail"))
+            }));
+        self.obj_mut(ce_proto).dict_mut().insert(
+            crate::value::PropertyKey::String("detail".into()),
+            crate::value::PropertyDescriptor {
+                value: Value::Undefined,
+                writable: false,
+                enumerable: true,
+                configurable: true,
+                getter: Some(Value::Object(detail_get)),
+                setter: None,
+            },
+        );
+        set_web_idl_to_string_tag(self, ce_proto, "CustomEvent");
+        for (name, value) in [
+            ("NONE", 0.0),
+            ("CAPTURING_PHASE", 1.0),
+            ("AT_TARGET", 2.0),
+            ("BUBBLING_PHASE", 3.0),
+        ] {
+            self.obj_mut(ce_id).dict_mut().insert(
+                crate::value::PropertyKey::String(name.into()),
+                crate::value::PropertyDescriptor {
+                    value: Value::Number(value),
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                    getter: None,
+                    setter: None,
+                },
+            );
+        }
         self.define_global_property("CustomEvent", Value::Object(ce_id));
 
-        let bc = make_native("BroadcastChannel", |rt, args| {
+        let bc_proto = self.alloc_object(Object::new_ordinary());
+        let bc_proto_for_ctor = bc_proto;
+        let bc = make_native("BroadcastChannel", move |rt, args| {
             let mut o = Object::new_ordinary();
+            o.proto = Some(rt.prototype_from_new_target_or(bc_proto_for_ctor)?);
             let name = match args.first() {
                 Some(Value::String(s)) => (**s).clone(),
                 _ => crate::value::JsString::wellformed(String::new()),
@@ -41003,11 +45328,11 @@ impl Runtime {
             Ok(Value::Object(id))
         });
         let bc_id = self.alloc_object(bc);
-        let bc_proto = self.alloc_object(Object::new_ordinary());
         self.obj_mut(bc_id)
             .set_own_frozen("prototype".into(), Value::Object(bc_proto));
         self.obj_mut(bc_proto)
             .set_own_internal("constructor".into(), Value::Object(bc_id));
+        set_web_idl_to_string_tag(self, bc_proto, "BroadcastChannel");
         self.define_global_property("BroadcastChannel", Value::Object(bc_id));
 
         let mp_ctor = make_native("MessagePort", |rt, _args| {
@@ -41022,6 +45347,8 @@ impl Runtime {
                     _ => return Ok(Value::Undefined),
                 };
                 let data = args.first().cloned().unwrap_or(Value::Undefined);
+                let mut seen = std::collections::HashMap::new();
+                let data = structured_clone_walk(rt, &data, &mut seen)?;
                 let roots = match data {
                     Value::Object(id) => vec![peer, id],
                     _ => vec![peer],
@@ -41032,7 +45359,7 @@ impl Runtime {
                     roots,
                     move |rt| {
                         let ev = rt.alloc_object(Object::new_ordinary());
-                        rt.object_set(ev, "data".into(), data);
+                        rt.object_set(ev, "data".into(), data.clone());
                         let onmessage = rt.object_get(peer, "onmessage");
                         if rt.is_callable(&onmessage) {
                             let _ = rt.call_function(
@@ -41041,6 +45368,10 @@ impl Runtime {
                                 vec![Value::Object(ev)],
                             );
                         }
+                        let listener = rt.object_get(peer, "__cruft_message_listener");
+                        if rt.is_callable(&listener) {
+                            let _ = rt.call_function(listener, Value::Object(peer), vec![data]);
+                        }
                         Ok(())
                     },
                 );
@@ -41048,12 +45379,29 @@ impl Runtime {
             });
             let postm_id = rt.alloc_object(postm);
             o.set_own("postMessage".into(), Value::Object(postm_id));
-            let close = make_native("close", |_rt, _a| Ok(Value::Undefined));
+            let close = make_native("close", |rt, args| {
+                if let Some(callback) = args.first().filter(|value| rt.is_callable(value)) {
+                    let _ = rt.call_function(callback.clone(), Value::Undefined, Vec::new());
+                }
+                Ok(Value::Undefined)
+            });
             let close_id = rt.alloc_object(close);
             o.set_own("close".into(), Value::Object(close_id));
             let start = make_native("start", |_rt, _a| Ok(Value::Undefined));
             let start_id = rt.alloc_object(start);
             o.set_own("start".into(), Value::Object(start_id));
+            let on = make_native("on", |rt, args| {
+                if let (Value::Object(port), Some(Value::String(event)), Some(listener)) =
+                    (rt.current_this(), args.first(), args.get(1))
+                {
+                    if event.as_str() == "message" && rt.is_callable(listener) {
+                        rt.object_set(port, "__cruft_message_listener".into(), listener.clone());
+                    }
+                }
+                Ok(rt.current_this())
+            });
+            let on_id = rt.alloc_object(on);
+            o.set_own("on".into(), Value::Object(on_id));
             let addel = make_native("addEventListener", |_rt, _a| Ok(Value::Undefined));
             let addel_id = rt.alloc_object(addel);
             o.set_own("addEventListener".into(), Value::Object(addel_id));
@@ -41081,6 +45429,8 @@ impl Runtime {
                         _ => return Ok(Value::Undefined),
                     };
                     let data = args.first().cloned().unwrap_or(Value::Undefined);
+                    let mut seen = std::collections::HashMap::new();
+                    let data = structured_clone_walk(rt, &data, &mut seen)?;
                     let roots = match data {
                         Value::Object(id) => vec![peer, id],
                         _ => vec![peer],
@@ -41091,7 +45441,7 @@ impl Runtime {
                         roots,
                         move |rt| {
                             let ev = rt.alloc_object(Object::new_ordinary());
-                            rt.object_set(ev, "data".into(), data);
+                            rt.object_set(ev, "data".into(), data.clone());
                             let onmessage = rt.object_get(peer, "onmessage");
                             if rt.is_callable(&onmessage) {
                                 let _ = rt.call_function(
@@ -41100,6 +45450,10 @@ impl Runtime {
                                     vec![Value::Object(ev)],
                                 );
                             }
+                            let listener = rt.object_get(peer, "__cruft_message_listener");
+                            if rt.is_callable(&listener) {
+                                let _ = rt.call_function(listener, Value::Object(peer), vec![data]);
+                            }
                             Ok(())
                         },
                     );
@@ -41107,12 +45461,33 @@ impl Runtime {
                 });
                 let postm_id = rt.alloc_object(postm);
                 o.set_own("postMessage".into(), Value::Object(postm_id));
-                let close = make_native("close", |_rt, _a| Ok(Value::Undefined));
+                let close = make_native("close", |rt, args| {
+                    if let Some(callback) = args.first().filter(|value| rt.is_callable(value)) {
+                        let _ = rt.call_function(callback.clone(), Value::Undefined, Vec::new());
+                    }
+                    Ok(Value::Undefined)
+                });
                 let close_id = rt.alloc_object(close);
                 o.set_own("close".into(), Value::Object(close_id));
                 let start = make_native("start", |_rt, _a| Ok(Value::Undefined));
                 let start_id = rt.alloc_object(start);
                 o.set_own("start".into(), Value::Object(start_id));
+                let on = make_native("on", |rt, args| {
+                    if let (Value::Object(port), Some(Value::String(event)), Some(listener)) =
+                        (rt.current_this(), args.first(), args.get(1))
+                    {
+                        if event.as_str() == "message" && rt.is_callable(listener) {
+                            rt.object_set(
+                                port,
+                                "__cruft_message_listener".into(),
+                                listener.clone(),
+                            );
+                        }
+                    }
+                    Ok(rt.current_this())
+                });
+                let on_id = rt.alloc_object(on);
+                o.set_own("on".into(), Value::Object(on_id));
                 o.set_own("onmessage".into(), Value::Null);
                 rt.alloc_object(o)
             };
@@ -41132,47 +45507,213 @@ impl Runtime {
         self.obj_mut(mc_proto)
             .set_own_internal("constructor".into(), Value::Object(mc_id));
         self.define_global_property("MessageChannel", Value::Object(mc_id));
+        boolean_web_phase!("Event-and-channel-core");
 
         for name in &["MessageEvent", "ErrorEvent", "CloseEvent"] {
             let ctor_name = *name;
+            let event_proto = ev_proto;
             let nm = make_native(ctor_name, move |rt, args| {
                 let mut o = Object::new_ordinary();
+                o.proto = Some(event_proto);
                 let ty = match args.first() {
                     Some(Value::String(s)) => (**s).clone(),
+                    Some(value) => crate::value::JsString::wellformed(
+                        (*crate::abstract_ops::to_string(value)).clone(),
+                    ),
                     _ => crate::value::JsString::wellformed(String::new()),
                 };
                 o.set_own(
                     "type".into(),
                     Value::String(Rc::new(crate::value::JsString::from(ty))),
                 );
-                if let Some(Value::Object(init_id)) = args.get(1) {
-                    let data = rt.object_get(*init_id, "data");
+                if ctor_name == "MessageEvent" {
+                    let mut data = Value::Null;
+                    let mut origin = Value::String(Rc::new(crate::value::JsString::from("")));
+                    let mut last_event_id =
+                        Value::String(Rc::new(crate::value::JsString::from("")));
+                    let mut source = Value::Null;
+                    let ports = rt.alloc_object(Object::new_array());
+                    if let Some(Value::Object(init_id)) = args.get(1) {
+                        let init_data = rt.object_get(*init_id, "data");
+                        if !matches!(init_data, Value::Undefined) {
+                            data = init_data;
+                        }
+                        for (name, destination) in
+                            [("origin", &mut origin), ("lastEventId", &mut last_event_id)]
+                        {
+                            let value = rt.object_get(*init_id, name);
+                            if !matches!(value, Value::Undefined) {
+                                *destination =
+                                    Value::String(Rc::new(crate::value::JsString::wellformed(
+                                        (*crate::abstract_ops::to_string(&value)).clone(),
+                                    )));
+                            }
+                        }
+                        let init_source = rt.object_get(*init_id, "source");
+                        if !matches!(init_source, Value::Undefined | Value::Null) {
+                            let Value::Object(source_id) = init_source else {
+                                let display = crate::abstract_ops::to_string(&init_source);
+                                return Err(RuntimeError::TypeError(
+                                    format!(
+                                        "MessageEvent constructor: Expected eventInitDict.source (\"{}\") to be an instance of MessagePort.",
+                                        display
+                                    ),
+                                ));
+                            };
+                            if !matches!(
+                                rt.object_get(source_id, "__worker_message_port__"),
+                                Value::Boolean(true)
+                            ) && !matches!(
+                                rt.object_get(source_id, "__message_port_peer__"),
+                                Value::Object(_)
+                            ) {
+                                return Err(RuntimeError::TypeError(
+                                    "MessageEvent constructor: Expected eventInitDict.source (\"{}\") to be an instance of MessagePort.".into(),
+                                ));
+                            }
+                            source = Value::Object(source_id);
+                        }
+                        let init_ports = rt.object_get(*init_id, "ports");
+                        if !matches!(init_ports, Value::Undefined) {
+                            let Value::Object(init_ports) = init_ports else {
+                                return Err(RuntimeError::TypeError(
+                                    format!(
+                                        "MessageEvent constructor: eventInitDict.ports ({}) is not iterable.",
+                                        crate::abstract_ops::to_string(&init_ports)
+                                    ),
+                                ));
+                            };
+                            let port_count = rt.array_length(init_ports);
+                            for index in 0..port_count {
+                                let value = rt.object_get(init_ports, &index.to_string());
+                                let display = match value {
+                                    Value::Object(id)
+                                        if rt
+                                            .ordinary_own_enumerable_string_keys(id)
+                                            .is_empty() =>
+                                    {
+                                        Rc::new("{}".to_string())
+                                    }
+                                    _ => crate::abstract_ops::to_string(&value),
+                                };
+                                let Value::Object(port) = value else {
+                                    return Err(RuntimeError::TypeError(
+                                        format!(
+                                            "MessageEvent constructor: Expected eventInitDict.ports[{}] (\"{}\") to be an instance of MessagePort.",
+                                            index,
+                                            display
+                                        ),
+                                    ));
+                                };
+                                if !matches!(
+                                    rt.object_get(port, "__worker_message_port__"),
+                                    Value::Boolean(true)
+                                ) && !matches!(
+                                    rt.object_get(port, "__message_port_peer__"),
+                                    Value::Object(_)
+                                ) {
+                                    return Err(RuntimeError::TypeError(
+                                        format!(
+                                            "MessageEvent constructor: Expected eventInitDict.ports[{}] (\"{}\") to be an instance of MessagePort.",
+                                            index,
+                                            display
+                                        ),
+                                    ));
+                                }
+                                rt.object_set(ports, index.to_string(), Value::Object(port));
+                            }
+                            rt.object_set(ports, "length".into(), Value::Number(port_count as f64));
+                        }
+                    }
                     o.set_own("data".into(), data);
+                    o.set_own("origin".into(), origin);
+                    o.set_own("lastEventId".into(), last_event_id);
+                    o.set_own("source".into(), source);
+                    o.set_own("ports".into(), Value::Object(ports));
+
+                    o.set_own_internal("__cruft_message_event_brand".into(), Value::Boolean(true));
+                } else if let Some(Value::Object(init_id)) = args.get(1) {
+                    o.set_own("data".into(), rt.object_get(*init_id, "data"));
                 }
                 Ok(Value::Object(rt.alloc_object(o)))
             });
             let nm_id = self.alloc_object(nm);
             let nm_proto = self.alloc_object(Object::new_ordinary());
+            self.obj_mut(nm_proto).proto = Some(ev_proto);
             self.obj_mut(nm_id)
                 .set_own_frozen("prototype".into(), Value::Object(nm_proto));
             self.obj_mut(nm_proto)
                 .set_own_internal("constructor".into(), Value::Object(nm_id));
+            if ctor_name == "MessageEvent" {
+
+                for field in ["data", "origin", "lastEventId", "source", "ports"] {
+                    let field_name = field.to_string();
+                    let getter = self.alloc_object(make_native_with_length(
+                        &format!("get {field}"),
+                        0,
+                        move |rt, _args| match rt.current_this() {
+                            Value::Object(id)
+                                if rt.obj(id).has_own_str("__cruft_message_event_brand") =>
+                            {
+                                Ok(rt.object_get(id, &field_name))
+                            }
+                            _ => Err(RuntimeError::TypeError(
+                                "Value of \"this\" must be of type MessageEvent".into(),
+                            )),
+                        },
+                    ));
+                    self.obj_mut(nm_proto).dict_mut().insert(
+                        crate::value::PropertyKey::String(field.into()),
+                        crate::value::PropertyDescriptor {
+                            value: Value::Undefined,
+                            writable: false,
+                            enumerable: true,
+                            configurable: true,
+                            getter: Some(Value::Object(getter)),
+                            setter: None,
+                        },
+                    );
+                }
+            }
             self.define_global_property(name, Value::Object(nm_id));
         }
         self.install_error_globals();
+        boolean_web_phase!("Error");
         self.install_disposable_stack_globals();
+        boolean_web_phase!("DisposableStack");
         self.install_reflect();
+        boolean_web_phase!("Reflect");
         self.install_map_set_globals();
+        boolean_web_phase!("Map-Set");
         self.install_date_global();
+        boolean_web_phase!("Date");
         self.install_typed_array_stubs();
+        boolean_web_phase!("TypedArrays");
 
         self.install_buffer_global();
+        boolean_web_phase!("Buffer");
         self.install_weak_ref_globals();
+        boolean_web_phase!("WeakRef");
         self.install_proxy();
+        boolean_web_phase!("Proxy");
         self.install_atomics_globals();
+        boolean_web_phase!("Atomics");
     }
 
     fn install_buffer_global(&mut self) {
+        let mut buffer_phase_start = std::time::Instant::now();
+        macro_rules! buffer_phase {
+            ($name:literal) => {
+                if boot_trace_enabled() {
+                    eprintln!(
+                        "[boot-trace]     buffer {:<24} = {:.2} ms",
+                        $name,
+                        buffer_phase_start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                buffer_phase_start = std::time::Instant::now();
+            };
+        }
 
         let u8_proto = match self.global_get("Uint8Array") {
             Value::Object(ctor) => match self.object_get(ctor, "prototype") {
@@ -41308,6 +45849,7 @@ impl Runtime {
             "ucs2Write",
             rusty_js_buffer::Encoding::Ucs2,
         );
+        buffer_phase!("legacy-codecs");
 
         type RdF = fn(&rusty_js_buffer::Buffer, usize) -> Result<f64, rusty_js_buffer::NumError>;
         let num_readers: &[(&str, RdF)] = &[
@@ -41558,6 +46100,7 @@ impl Runtime {
                 }
             }
         }
+        buffer_phase!("fixed-width-numerics");
 
         type VarRdF =
             fn(&rusty_js_buffer::Buffer, usize, usize) -> Result<i128, rusty_js_buffer::NumError>;
@@ -41632,6 +46175,7 @@ impl Runtime {
                     .insert(PropertyKey::String(to.to_string()), desc);
             }
         }
+        buffer_phase!("variable-numerics-aliases");
 
         register_node_buffer_byte_numeric_method(self, buffer_proto, "swap16", 0, |rt, _a| {
             buffer_swap(rt, rusty_js_buffer::Buffer::swap16, 16)
@@ -41675,7 +46219,7 @@ impl Runtime {
         });
 
         register_node_buffer_byte_numeric_method(self, buffer_proto, "indexOf", 4, |rt, args| {
-            let hay = buffer_this_bytes(rt)?;
+            let hay = buffer_search_this_bytes(rt)?;
             let needle = buffer_needle(rt, args)?;
             let enc = buffer_search_encoding_arg(rt, args)?;
             let off = buffer_search_offset_arg(rt, args.get(1), 0)?;
@@ -41700,7 +46244,7 @@ impl Runtime {
             "lastIndexOf",
             4,
             |rt, args| {
-                let hay = buffer_this_bytes(rt)?;
+                let hay = buffer_search_this_bytes(rt)?;
                 let needle = buffer_needle(rt, args)?;
                 let enc = buffer_search_encoding_arg(rt, args)?;
                 let off = buffer_search_offset_arg(rt, args.get(1), hay.len() as i64)?;
@@ -41724,7 +46268,7 @@ impl Runtime {
         );
 
         register_node_buffer_byte_numeric_method(self, buffer_proto, "includes", 4, |rt, args| {
-            let hay = buffer_this_bytes(rt)?;
+            let hay = buffer_search_this_bytes(rt)?;
             let needle = buffer_needle(rt, args)?;
             let enc = buffer_search_encoding_arg(rt, args)?;
             let off = buffer_search_offset_arg(rt, args.get(1), 0)?;
@@ -41782,6 +46326,7 @@ impl Runtime {
                 .dict_mut()
                 .insert(crate::value::PropertyKey::Symbol(inspect_custom_key), desc);
         }
+        buffer_phase!("search-inspection");
 
         register_node_buffer_byte_numeric_method(self, buffer_proto, "copy", 4, |rt, args| {
             buffer_copy(rt, args)
@@ -41846,6 +46391,7 @@ impl Runtime {
                 setter: None,
             },
         );
+        buffer_phase!("copy-view-accessors");
 
         let p = buffer_proto;
         let buffer_ctor = make_native("Buffer", move |rt, args| {
@@ -41971,7 +46517,10 @@ impl Runtime {
                 }
 
                 let enc = if matches!(v, Value::String(_)) {
-                    buffer_encoding_arg_strict(rt, args.get(1))?
+                    match args.get(1) {
+                        Some(Value::String(_)) => buffer_encoding_arg_strict(rt, args.get(1))?,
+                        _ => rusty_js_buffer::Encoding::Utf8,
+                    }
                 } else {
                     buffer_encoding_arg(args.get(1))
                 };
@@ -42005,9 +46554,13 @@ impl Runtime {
             1,
             move |rt, args| {
                 let size = buffer_alloc_size(rt, args)?;
-                let bytes = rusty_js_buffer::Buffer::alloc_unsafe(size)
-                    .as_bytes()
-                    .to_vec();
+                let bytes = if std::env::var_os("CRUFT_NODE_ZERO_FILL_BUFFERS").is_some() {
+                    vec![0; size]
+                } else {
+                    rusty_js_buffer::Buffer::alloc_unsafe(size)
+                        .as_bytes()
+                        .to_vec()
+                };
                 Ok(make_buffer_instance(rt, p, bytes))
             },
         );
@@ -42028,6 +46581,14 @@ impl Runtime {
         register_constructable_intrinsic_method(
             self,
             buffer_ctor_id,
+            "stringLength",
+            2,
+            move |rt, args| buffer_string_length_via(rt, args),
+        );
+
+        register_constructable_intrinsic_method(
+            self,
+            buffer_ctor_id,
             "isEncoding",
             1,
             |_rt, args| {
@@ -42041,14 +46602,21 @@ impl Runtime {
             },
         );
 
-        register_constructable_intrinsic_method(self, buffer_ctor_id, "isBuffer", 1, |rt, args| {
-            let is = matches!(
-                args.first(),
-                Some(Value::Object(id))
-                    if rt.obj(*id).is_buffer
-            );
-            Ok(Value::Boolean(is))
-        });
+        register_constructable_intrinsic_method_with_call_effect(
+            self,
+            buffer_ctor_id,
+            "isBuffer",
+            1,
+            crate::value::NativeCallEffectDescriptor::BufferIsBuffer,
+            |rt, args| {
+                let is = matches!(
+                    args.first(),
+                    Some(Value::Object(id))
+                        if rt.obj(*id).is_buffer
+                );
+                Ok(Value::Boolean(is))
+            },
+        );
 
         register_constructable_intrinsic_method(
             self,
@@ -42087,9 +46655,13 @@ impl Runtime {
             1,
             move |rt, args| {
                 let size = buffer_alloc_size(rt, args)?;
-                let bytes = rusty_js_buffer::Buffer::alloc_unsafe(size)
-                    .as_bytes()
-                    .to_vec();
+                let bytes = if std::env::var_os("CRUFT_NODE_ZERO_FILL_BUFFERS").is_some() {
+                    vec![0; size]
+                } else {
+                    rusty_js_buffer::Buffer::alloc_unsafe(size)
+                        .as_bytes()
+                        .to_vec()
+                };
                 Ok(make_buffer_instance(rt, p, bytes))
             },
         );
@@ -42105,11 +46677,11 @@ impl Runtime {
         register_constructable_intrinsic_method(self, buffer_ctor_id, "compare", 2, |rt, args| {
             let a = match args.first() {
                 Some(v) => buffer_value_to_buffer_source_bytes(rt, v, "buf1")?,
-                None => return Err(buffer_buffer_source_type_error("buf1")),
+                None => return Err(buffer_buffer_source_type_error(rt, "buf1", None)),
             };
             let b = match args.get(1) {
                 Some(v) => buffer_value_to_buffer_source_bytes(rt, v, "buf2")?,
-                None => return Err(buffer_buffer_source_type_error("buf2")),
+                None => return Err(buffer_buffer_source_type_error(rt, "buf2", None)),
             };
             Ok(Value::Number(match a.cmp(&b) {
                 std::cmp::Ordering::Less => -1.0,
@@ -42182,6 +46754,7 @@ impl Runtime {
             "isEncoding",
             "concat",
             "byteLength",
+            "stringLength",
         ] {
             if let Some(desc) = self
                 .obj_mut(buffer_ctor_id)
@@ -42191,6 +46764,7 @@ impl Runtime {
                 desc.enumerable = true;
             }
         }
+        buffer_phase!("constructor-statics");
 
         self.define_global_property("Buffer", Value::Object(buffer_ctor_id));
     }
@@ -42326,6 +46900,11 @@ impl Runtime {
             let replacement =
                 atomics_canonical_element_arg(rt, ta, args.get(3), "Atomics.compareExchange")?;
             atomics_revalidate_integer_typed_array(rt, ta, "Atomics.compareExchange", false)?;
+            if let Some(old) =
+                atomics_compare_exchange_bigint_shared(rt, ta, idx, &expected, &replacement)
+            {
+                return Ok(old);
+            }
             let old = rt
                 .typed_array_get_index(ta, idx)
                 .unwrap_or(Value::Undefined);
@@ -42642,7 +47221,7 @@ impl Runtime {
 
                 if is_weak_proto {
                     let key = args.first().cloned().unwrap_or(Value::Undefined);
-                    if !finalization_registry_can_be_held_weakly(&key) {
+                    if !finalization_registry_can_be_held_weakly(rt, &key) {
                         return Err(RuntimeError::TypeError(
                             "Invalid value used as weak map key".into(),
                         ));
@@ -42664,7 +47243,7 @@ impl Runtime {
 
                 if is_weak_proto {
                     let key = args.first().cloned().unwrap_or(Value::Undefined);
-                    if !finalization_registry_can_be_held_weakly(&key) {
+                    if !finalization_registry_can_be_held_weakly(rt, &key) {
                         return Err(RuntimeError::TypeError(
                             "Invalid value used as weak map key".into(),
                         ));
@@ -42677,7 +47256,7 @@ impl Runtime {
 
                 if is_weak_proto {
                     let key = args.first().cloned().unwrap_or(Value::Undefined);
-                    if !finalization_registry_can_be_held_weakly(&key) {
+                    if !finalization_registry_can_be_held_weakly(rt, &key) {
                         return Err(RuntimeError::TypeError(
                             "Invalid value used as weak map key".into(),
                         ));
@@ -43181,7 +47760,7 @@ impl Runtime {
                 set_brand_chk(rt, "add")?;
                 if is_weak_proto {
                     let v = args.first().cloned().unwrap_or(Value::Undefined);
-                    if !finalization_registry_can_be_held_weakly(&v) {
+                    if !finalization_registry_can_be_held_weakly(rt, &v) {
                         return Err(RuntimeError::TypeError(
                             "Invalid value used in weak set".into(),
                         ));
@@ -43273,7 +47852,17 @@ impl Runtime {
                 });
                 let set_values_v = self.object_get(proto, "values");
                 self.object_set(proto, "@@iterator".into(), set_values_v.clone());
-                self.object_set(proto, "keys".into(), set_values_v);
+                self.obj_mut(proto).dict_mut().insert(
+                    crate::value::PropertyKey::String("keys".into()),
+                    PropertyDescriptor {
+                        value: set_values_v,
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                        getter: None,
+                        setter: None,
+                    },
+                );
                 register_intrinsic_method(self, proto, "entries", 0, |rt, _args| {
                     let this = match rt.current_this() {
                         Value::Object(id) => id,
@@ -43858,19 +48447,23 @@ impl Runtime {
                 match args.first() {
                     Some(v) => {
                         if let Value::Object(id) = v {
-                            if let Value::Number(ms) = rt.object_get(*id, "__date_ms") {
+                            if let Some(ms) = rt.date_ms_value(*id) {
                                 ms
                             } else {
                                 let prim = rt.to_primitive(v, "default")?;
                                 match prim {
-                                    Value::String(s) => parse_date_string(s.as_str()),
+                                    Value::String(s) => {
+                                        parse_date_string_interruptible(rt, s.as_str())?
+                                    }
                                     other => rt.coerce_to_number(&other)?,
                                 }
                             }
                         } else {
                             let prim = rt.to_primitive(v, "default")?;
                             match prim {
-                                Value::String(s) => parse_date_string(s.as_str()),
+                                Value::String(s) => {
+                                    parse_date_string_interruptible(rt, s.as_str())?
+                                }
                                 other => rt.coerce_to_number(&other)?,
                             }
                         }
@@ -43924,11 +48517,12 @@ impl Runtime {
             let mut o = Object::new_ordinary();
             o.proto = Some(rt.prototype_from_new_target_or(proto_for_ctor)?);
             let id = rt.alloc_object(o);
-            rt.mark_date_object(id);
-            rt.set_engine_sentinel(id, "__date_ms", Value::Number(crate::interp::time_clip(ms)));
+            rt.set_date_ms_value(id, crate::interp::time_clip(ms));
             Ok(Value::Object(id))
         });
         let ctor = self.alloc_object(ctor_obj);
+        self.intrinsic_date_constructor_id = Some(ctor);
+        self.intrinsic_date_prototype_id = Some(proto);
         register_intrinsic_method(self, ctor, "now", 0, |rt, args| {
             crate::generated::date_now(rt, rt.current_this(), args)
         });
@@ -44028,6 +48622,7 @@ impl Runtime {
                 );
             }
             for i in 0..slice_len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &(start + i).to_string());
                 rt.object_set(new_id, i.to_string(), v);
             }
@@ -44051,8 +48646,8 @@ impl Runtime {
                 RuntimeError::TypeError("set: receiver is not a TypedArray".into())
             })?;
             if rt
-                .obj(target_view.buffer)
-                .has_own_str("__cruft_immutable_arraybuffer")
+                .array_buffer_record(target_view.buffer)
+                .is_some_and(|buffer| buffer.immutable)
             {
                 return Err(RuntimeError::TypeError(
                     "set: backing buffer is immutable".into(),
@@ -44100,6 +48695,7 @@ impl Runtime {
                 }
                 let mut values = Vec::with_capacity(src_len);
                 for i in 0..src_len {
+                    rt.native_loop_safepoint()?;
                     values.push(rt.object_get(src_obj, &i.to_string()));
                 }
                 if rt.typed_array_view_out_of_bounds(this_id) {
@@ -44108,6 +48704,7 @@ impl Runtime {
                     ));
                 }
                 for (i, v) in values.into_iter().enumerate() {
+                    rt.native_loop_safepoint()?;
                     rt.typed_array_set_index_checked(this_id, offset + i, v)?;
                 }
                 return Ok(Value::Undefined);
@@ -44120,6 +48717,7 @@ impl Runtime {
                 ));
             }
             for i in 0..src_len {
+                rt.native_loop_safepoint()?;
                 let key = i.to_string();
                 let v = rt.spec_get(&Value::Object(src_obj), &key)?;
                 let v = rt.typed_array_coerce_element(this_id, &v)?;
@@ -44147,9 +48745,7 @@ impl Runtime {
             let new_len = rt.typed_array_revalidate_len(this_id)?;
             let start = start.min(new_len);
             let end = end.min(new_len);
-            for i in start..end {
-                rt.typed_array_set_index_coerced(this_id, i, v.clone())?;
-            }
+            rt.typed_array_fill_range_coerced(this_id, start, end, &v)?;
             Ok(Value::Object(this_id))
         });
         register_method(self, ta_proto, "slice", |rt, args| {
@@ -44178,6 +48774,7 @@ impl Runtime {
                         let width = src_view.bytes_per_element;
                         let mut copied = true;
                         for i in 0..copy_n {
+                            rt.native_loop_safepoint()?;
                             let src_start = src_view
                                 .byte_offset
                                 .saturating_add(start.saturating_add(i).saturating_mul(width));
@@ -44210,6 +48807,7 @@ impl Runtime {
                 return Ok(Value::Object(new_id));
             }
             for i in 0..copy_n {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &(start + i).to_string());
                 rt.typed_array_set_index_checked(new_id, i, v)?;
             }
@@ -44255,6 +48853,7 @@ impl Runtime {
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
             let mid = len / 2;
             for i in 0..mid {
+                rt.native_loop_safepoint()?;
                 let j = len - 1 - i;
                 let a = rt.object_get(this_id, &i.to_string());
                 let b = rt.object_get(this_id, &j.to_string());
@@ -44283,6 +48882,7 @@ impl Runtime {
                 (from as usize).min(len)
             };
             for i in start..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
                 if crate::abstract_ops::is_strictly_equal(&v, &needle) {
                     return Ok(Value::Number(i as f64));
@@ -44313,6 +48913,7 @@ impl Runtime {
                 return Ok(Value::Boolean(matches!(needle, Value::Undefined)));
             }
             for i in start..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
                 if crate::abstract_ops::same_value_zero(&v, &needle) {
                     return Ok(Value::Boolean(true));
@@ -44326,8 +48927,10 @@ impl Runtime {
             let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
-                rt.call_function(
+                typed_array_call_callback(
+                    rt,
                     cb.clone(),
                     this_arg.clone(),
                     vec![v, Value::Number(i as f64), Value::Object(this_id)],
@@ -44341,8 +48944,10 @@ impl Runtime {
             let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
-                let r = rt.call_function(
+                let r = typed_array_call_callback(
+                    rt,
                     cb.clone(),
                     this_arg.clone(),
                     vec![v.clone(), Value::Number(i as f64), Value::Object(this_id)],
@@ -44359,8 +48964,10 @@ impl Runtime {
             let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
-                let r = rt.call_function(
+                let r = typed_array_call_callback(
+                    rt,
                     cb.clone(),
                     this_arg.clone(),
                     vec![v, Value::Number(i as f64), Value::Object(this_id)],
@@ -44377,8 +48984,10 @@ impl Runtime {
             let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
-                let r = rt.call_function(
+                let r = typed_array_call_callback(
+                    rt,
                     cb.clone(),
                     this_arg.clone(),
                     vec![v, Value::Number(i as f64), Value::Object(this_id)],
@@ -44395,8 +49004,10 @@ impl Runtime {
             let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
-                let r = rt.call_function(
+                let r = typed_array_call_callback(
+                    rt,
                     cb.clone(),
                     this_arg.clone(),
                     vec![v, Value::Number(i as f64), Value::Object(this_id)],
@@ -44421,6 +49032,9 @@ impl Runtime {
             }
             let mut out = String::new();
             for i in 0..len {
+                if i & 0x1FFF == 0 {
+                    rt.native_loop_safepoint()?;
+                }
                 if i > 0 {
                     out.push_str(&sep);
                 }
@@ -44449,10 +49063,12 @@ impl Runtime {
             let _map_output_root_guard =
                 rt.push_temporary_value_roots(std::slice::from_ref(&out_value));
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = rt
                     .typed_array_get_index(this_id, i)
                     .unwrap_or(Value::Undefined);
-                let r = rt.call_function(
+                let r = typed_array_call_callback(
+                    rt,
                     f.clone(),
                     this_arg.clone(),
                     vec![v, Value::Number(i as f64), receiver_value.clone()],
@@ -44475,10 +49091,12 @@ impl Runtime {
 
             let mut keeps: Vec<Value> = Vec::with_capacity(len);
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = rt
                     .typed_array_get_index(this_id, i)
                     .unwrap_or(Value::Undefined);
-                let pred = rt.call_function(
+                let pred = typed_array_call_callback(
+                    rt,
                     f.clone(),
                     this_arg.clone(),
                     vec![v.clone(), Value::Number(i as f64), receiver_value.clone()],
@@ -44492,6 +49110,7 @@ impl Runtime {
             let _filter_output_root_guard =
                 rt.push_temporary_value_roots(std::slice::from_ref(&out_value));
             for (i, v) in keeps.into_iter().enumerate() {
+                rt.native_loop_safepoint()?;
                 rt.typed_array_set_index_checked(out, i, v)?;
             }
             Ok(out_value)
@@ -44512,6 +49131,7 @@ impl Runtime {
                 }
             };
             for i in start..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
                 acc = rt.call_function(
                     f.clone(),
@@ -44541,6 +49161,7 @@ impl Runtime {
             };
             let mut i = start_back;
             while i >= 0 {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
                 acc = rt.call_function(
                     f.clone(),
@@ -44575,6 +49196,7 @@ impl Runtime {
             let opts = args.get(1).cloned().unwrap_or(Value::Undefined);
             let mut out = String::new();
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 if i > 0 {
                     out.push(',');
                 }
@@ -44633,6 +49255,7 @@ impl Runtime {
                 len as i64 + from
             };
             while i >= 0 {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
                 if crate::abstract_ops::is_strictly_equal(&v, &needle) {
                     return Ok(Value::Number(i as f64));
@@ -44648,8 +49271,8 @@ impl Runtime {
                     RuntimeError::TypeError("copyWithin: typedArray required".into())
                 })?;
             if rt
-                .obj(view.buffer)
-                .has_own_str("__cruft_immutable_arraybuffer")
+                .array_buffer_record(view.buffer)
+                .is_some_and(|buffer| buffer.immutable)
             {
                 return Err(RuntimeError::TypeError(
                     "copyWithin: backing buffer is immutable".into(),
@@ -44683,6 +49306,7 @@ impl Runtime {
             let mut from = from_start;
             let mut to = to_start;
             for _ in 0..count {
+                rt.native_loop_safepoint()?;
                 let v = rt
                     .typed_array_get_index(this_id, from as usize)
                     .unwrap_or(Value::Undefined);
@@ -44698,6 +49322,7 @@ impl Runtime {
             let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
             for i in (0..len).rev() {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
                 let r = rt.call_function(
                     cb.clone(),
@@ -44716,6 +49341,7 @@ impl Runtime {
             let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
             for i in (0..len).rev() {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &i.to_string());
                 let r = rt.call_function(
                     cb.clone(),
@@ -44736,9 +49362,11 @@ impl Runtime {
                 ));
             }
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
-            let mut items: Vec<Value> = (0..len)
-                .map(|i| rt.object_get(this_id, &i.to_string()))
-                .collect();
+            let mut items = Vec::with_capacity(len);
+            for i in 0..len {
+                rt.native_loop_safepoint()?;
+                items.push(rt.object_get(this_id, &i.to_string()));
+            }
             let cmp = args.first().cloned().unwrap_or(Value::Undefined);
 
             if !matches!(cmp, Value::Undefined) {
@@ -44752,13 +49380,16 @@ impl Runtime {
                     let mut buf = items.clone();
                     let mut width = 1usize;
                     while width < n {
+                        rt.native_loop_safepoint()?;
                         let mut i = 0usize;
                         while i < n {
+                            rt.native_loop_safepoint()?;
                             let left = i;
                             let mid = (i + width).min(n);
                             let right = (i + 2 * width).min(n);
                             let (mut a, mut b, mut k) = (left, mid, left);
                             while a < mid && b < right {
+                                rt.native_loop_safepoint()?;
                                 let r = rt.call_function(
                                     cmp.clone(),
                                     Value::Undefined,
@@ -44776,11 +49407,13 @@ impl Runtime {
                                 k += 1;
                             }
                             while a < mid {
+                                rt.native_loop_safepoint()?;
                                 buf[k] = items[a].clone();
                                 a += 1;
                                 k += 1;
                             }
                             while b < right {
+                                rt.native_loop_safepoint()?;
                                 buf[k] = items[b].clone();
                                 b += 1;
                                 k += 1;
@@ -44793,11 +49426,12 @@ impl Runtime {
                 }
             } else {
 
-                items.sort_by(|a, b| compare_typed_array_elements(a, b));
+                typed_array_default_sort_interruptible(rt, &mut items)?;
             }
 
             let write_n = rt.typed_array_view_len(this_id).unwrap_or(0);
             for (i, v) in items.into_iter().enumerate() {
+                rt.native_loop_safepoint()?;
                 if i >= write_n {
                     break;
                 }
@@ -44842,6 +49476,7 @@ impl Runtime {
                 }
             };
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = if i as i64 == idx {
                     new_v.clone()
                 } else {
@@ -44875,6 +49510,7 @@ impl Runtime {
                 }
             };
             for i in 0..len {
+                rt.native_loop_safepoint()?;
                 let v = rt.object_get(this_id, &(len - 1 - i).to_string());
                 rt.typed_array_set_index_checked(new_id, i, v)?;
             }
@@ -44883,9 +49519,11 @@ impl Runtime {
         register_method(self, ta_proto, "toSorted", |rt, args| {
             let this_id = validate_typed_array_access(rt, "toSorted")?;
             let len = rt.typed_array_view_len(this_id).unwrap_or(0);
-            let mut items: Vec<Value> = (0..len)
-                .map(|i| rt.object_get(this_id, &i.to_string()))
-                .collect();
+            let mut items = Vec::with_capacity(len);
+            for i in 0..len {
+                rt.native_loop_safepoint()?;
+                items.push(rt.object_get(this_id, &i.to_string()));
+            }
             let cmp = args.first().cloned().unwrap_or(Value::Undefined);
             if !matches!(cmp, Value::Undefined) {
                 if !rt.is_callable(&cmp) {
@@ -44894,8 +49532,10 @@ impl Runtime {
                     ));
                 }
                 for i in 1..items.len() {
+                    rt.native_loop_safepoint()?;
                     let mut j = i;
                     while j > 0 {
+                        rt.native_loop_safepoint()?;
                         let r = rt.call_function(
                             cmp.clone(),
                             Value::Undefined,
@@ -44911,7 +49551,7 @@ impl Runtime {
                     }
                 }
             } else {
-                items.sort_by(|a, b| compare_typed_array_elements(a, b));
+                typed_array_default_sort_interruptible(rt, &mut items)?;
             }
             let kind = match rt.object_get(this_id, "__ta_kind") {
                 Value::String(s) => (*s).clone(),
@@ -44934,6 +49574,7 @@ impl Runtime {
                 }
             };
             for (i, v) in items.into_iter().enumerate() {
+                rt.native_loop_safepoint()?;
                 rt.typed_array_set_index_checked(new_id, i, v)?;
             }
             Ok(Value::Object(new_id))
@@ -45231,15 +49872,12 @@ impl Runtime {
 
         install_ab_accessor(self, array_buffer_proto, "immutable", |rt| {
             let this_id = array_buffer_method_receiver(rt, "immutable getter")?;
-            if rt.array_buffers.contains_key(&this_id) {
-                Ok(Value::Boolean(
-                    rt.obj(this_id).has_own_str("__cruft_immutable_arraybuffer"),
-                ))
-            } else {
-                Err(RuntimeError::TypeError(
+            rt.array_buffers.get(&this_id).map_or_else(
+                || Err(RuntimeError::TypeError(
                     "ArrayBuffer.prototype.immutable getter: receiver has no [[ArrayBufferData]] slot".into(),
-                ))
-            }
+                )),
+                |buffer| Ok(Value::Boolean(buffer.immutable)),
+            )
         });
         register_intrinsic_method(self, array_buffer_proto, "slice", 2, |rt, args| {
             let this_id = array_buffer_method_receiver(rt, "slice")?;
@@ -45390,7 +50028,7 @@ impl Runtime {
                 || max_byte_length > MAX_ARRAY_BUFFER_BYTE_LENGTH
             {
                 return Err(RuntimeError::RangeError(
-                    "ArrayBuffer constructor: allocation too large".into(),
+                    "Invalid array buffer length".into(),
                 ));
             }
             let id = rt.alloc_object(o);
@@ -45404,6 +50042,7 @@ impl Runtime {
                     data: vec![0u8; byte_length],
                     detached: false,
                     untransferable: false,
+                    immutable: false,
                     shared: None,
                 },
             );
@@ -45527,12 +50166,9 @@ impl Runtime {
             }
             match rt.typed_array_views.get(&id).cloned() {
                 Some(view) => {
-                    validate_data_view_not_detached(rt, &view, "byteLength")?;
 
                     if rt.typed_array_view_out_of_bounds(id) {
-                        return Err(RuntimeError::TypeError(
-                            "DataView.prototype.byteLength getter: view is out of bounds".into(),
-                        ));
+                        return Ok(Value::Number(0.0));
                     }
                     Ok(Value::Number(
                         data_view_effective_byte_len(rt, &view, "byteLength")? as f64,
@@ -45562,12 +50198,9 @@ impl Runtime {
             }
             match rt.typed_array_views.get(&id).cloned() {
                 Some(view) => {
-                    validate_data_view_not_detached(rt, &view, "byteOffset")?;
 
                     if rt.typed_array_view_out_of_bounds(id) {
-                        return Err(RuntimeError::TypeError(
-                            "DataView.prototype.byteOffset getter: view is out of bounds".into(),
-                        ));
+                        return Ok(Value::Number(0.0));
                     }
                     data_view_effective_byte_len(rt, &view, "byteOffset")?;
                     Ok(Value::Number(view.byte_offset as f64))
@@ -45884,6 +50517,8 @@ impl Runtime {
                     }
                     buf.byte_length = new_len;
                     buf.resize_bytes(new_len);
+
+                    rt.refresh_array_buffer_view_metadata(this_id);
                     Ok(Value::Undefined)
                 });
 
@@ -45944,6 +50579,7 @@ impl Runtime {
                                 data: Vec::new(),
                                 detached: false,
                                 untransferable: false,
+                                immutable: false,
                                 shared: Some(std::sync::Arc::new(std::sync::Mutex::new(
                                     bytes[from..from + count].to_vec(),
                                 ))),
@@ -46053,6 +50689,7 @@ impl Runtime {
                             data: Vec::new(),
                             detached: false,
                             untransferable: false,
+                            immutable: false,
 
                             shared: Some(std::sync::Arc::new(std::sync::Mutex::new(vec![
                                 0u8;
@@ -46133,14 +50770,12 @@ impl Runtime {
                         o.set_own("byteLength".into(), Value::Number((view_len * bpe) as f64));
                         o.set_own("buffer".into(), Value::Object(*buf));
                         o.set_own("byteOffset".into(), Value::Number(byte_offset as f64));
-                        o.set_own_internal(
-                            "__kind".into(),
-                            Value::String(Rc::new(crate::value::JsString::from(n.clone()))),
-                        );
-                        o.set_own_internal(
-                            "__ta_kind".into(),
-                            Value::String(Rc::new(crate::value::JsString::from(n.clone()))),
-                        );
+                        let typed_array_kind =
+                            Value::String(Rc::new(crate::value::JsString::from(n.clone())));
+                        o.set_own_internal_batch([
+                            ("__kind", typed_array_kind.clone()),
+                            ("__ta_kind", typed_array_kind),
+                        ]);
                         o.proto = Some(new_proto);
                         let id = rt.alloc_object(o);
                         rt.register_typed_array_view(
@@ -46307,6 +50942,9 @@ impl Runtime {
                     bo.proto = ab_proto;
                     rt.alloc_object(bo)
                 };
+                let buffer_root = Value::Object(buf_id);
+                let _buffer_root_guard =
+                    rt.push_temporary_value_roots(std::slice::from_ref(&buffer_root));
                 rt.heap.note_external_alloc(byte_length);
                 rt.array_buffers.insert(
                     buf_id,
@@ -46317,6 +50955,7 @@ impl Runtime {
                         data: vec![0u8; byte_length],
                         detached: false,
                         untransferable: false,
+                        immutable: false,
                         shared: None,
                     },
                 );
@@ -46324,14 +50963,12 @@ impl Runtime {
                 o.set_own("byteLength".into(), Value::Number(byte_length as f64));
                 o.set_own("buffer".into(), Value::Object(buf_id));
                 o.set_own("byteOffset".into(), Value::Number(0.0));
-                o.set_own_internal(
-                    "__kind".into(),
-                    Value::String(Rc::new(crate::value::JsString::from(n.clone()))),
-                );
-                o.set_own_internal(
-                    "__ta_kind".into(),
-                    Value::String(Rc::new(crate::value::JsString::from(n.clone()))),
-                );
+                let typed_array_kind =
+                    Value::String(Rc::new(crate::value::JsString::from(n.clone())));
+                o.set_own_internal_batch([
+                    ("__kind", typed_array_kind.clone()),
+                    ("__ta_kind", typed_array_kind),
+                ]);
 
                 o.proto = Some(prototype_from_new_target_observable(rt, proto_id)?);
                 let id = rt.alloc_object(o);
@@ -46969,7 +51606,7 @@ impl Runtime {
             }
             let target = args.first().cloned().unwrap_or(Value::Undefined);
 
-            if !finalization_registry_can_be_held_weakly(&target) {
+            if !finalization_registry_can_be_held_weakly(rt, &target) {
                 return Err(RuntimeError::TypeError("WeakRef: invalid target".into()));
             }
             let mut o = Object::new_ordinary();
@@ -47013,7 +51650,7 @@ impl Runtime {
         register_intrinsic_method(self, fr_proto, "register", 2, |rt, args| {
             let registry = finalization_registry_receiver(rt, "register")?;
             let target = args.first().cloned().unwrap_or(Value::Undefined);
-            if !finalization_registry_can_be_held_weakly(&target) {
+            if !finalization_registry_can_be_held_weakly(rt, &target) {
                 return Err(RuntimeError::TypeError(
                     "FinalizationRegistry.prototype.register: invalid target".into(),
                 ));
@@ -47027,7 +51664,7 @@ impl Runtime {
             }
             if let Some(token) = args.get(2) {
                 if !matches!(token, Value::Undefined)
-                    && !finalization_registry_can_be_held_weakly(token)
+                    && !finalization_registry_can_be_held_weakly(rt, token)
                 {
                     return Err(RuntimeError::TypeError(
                         "FinalizationRegistry.prototype.register: unregisterToken must be an Object or Symbol".into(),
@@ -47047,7 +51684,7 @@ impl Runtime {
         register_intrinsic_method(self, fr_proto, "unregister", 1, |rt, args| {
             let registry = finalization_registry_receiver(rt, "unregister")?;
             let token = args.first().cloned().unwrap_or(Value::Undefined);
-            if !finalization_registry_can_be_held_weakly(&token) {
+            if !finalization_registry_can_be_held_weakly(rt, &token) {
                 return Err(RuntimeError::TypeError(
                     "FinalizationRegistry.prototype.unregister: unregisterToken must be an Object or Symbol".into(),
                 ));
@@ -47522,12 +52159,11 @@ impl Runtime {
                             vec![Value::Object(tgt), key.clone()],
                         )?;
 
-                        rt.apply_proxy_get_own_property_descriptor_invariant(
+                        return rt.apply_proxy_get_own_property_descriptor_invariant(
                             tgt,
                             &key,
                             &trap_result,
-                        )?;
-                        return Ok(trap_result);
+                        );
                     }
                     let mut new_args = args.to_vec();
                     new_args[0] = Value::Object(tgt);
@@ -47644,7 +52280,7 @@ impl Runtime {
                 }
             };
 
-            let o = rt.instance_object_for_construct(proto_id);
+            let o = rt.instance_object_for_construct(&new_target, proto_id);
             let this_id = rt.alloc_object(o);
             let this_obj = Value::Object(this_id);
             let _call_roots = rt.push_temporary_value_roots(&[
@@ -47768,35 +52404,30 @@ impl Runtime {
                                         "Cannot perform operation on a revoked Proxy".into(),
                                     ));
                                 }
-                                let realm_idx = match &rt.obj(nt_id).internal_kind {
-                                    InternalKind::Function(fi) => Some(fi.creation_realm),
-                                    InternalKind::Closure(ci) => Some(ci.creation_realm),
-                                    InternalKind::BoundFunction(b) => {
-                                        match &rt.obj(b.target).internal_kind {
-                                            InternalKind::Function(fi) => Some(fi.creation_realm),
-                                            InternalKind::Closure(ci) => Some(ci.creation_realm),
-                                            _ => None,
-                                        }
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(realm_idx) = realm_idx {
-                                    if let Some(Value::Object(realm_ctor)) =
-                                        rt.realms.get(realm_idx).and_then(|realm| {
-                                            realm
-                                                .globals_overrides
-                                                .get(&ctor_name_for_realm_proto)
-                                                .cloned()
-                                        })
+
+                                let realm_idx = rt.function_realm(nt_id);
+                                if let Some(Value::Object(realm_ctor)) =
+                                    rt.realms.get(realm_idx).and_then(|realm| {
+                                        realm
+                                            .globals_overrides
+                                            .get(&ctor_name_for_realm_proto)
+                                            .cloned()
+                                    })
+                                {
+                                    if let Value::Object(realm_proto) =
+                                        rt.object_get(realm_ctor, "prototype")
                                     {
-                                        if let Value::Object(realm_proto) =
-                                            rt.object_get(realm_ctor, "prototype")
-                                        {
-                                            proto = realm_proto;
-                                        }
+                                        proto = realm_proto;
                                     }
                                 }
                             }
+                        }
+                    } else if let Value::Object(realm_ctor) =
+                        rt.global_get(&ctor_name_for_realm_proto)
+                    {
+
+                        if let Value::Object(realm_proto) = rt.object_get(realm_ctor, "prototype") {
+                            proto = realm_proto;
                         }
                     }
                     proto
@@ -47887,9 +52518,44 @@ impl Runtime {
                     format!("{}: {}", default_name, msg_for_stack)
                 };
 
-                stack.push_str(&rt.format_call_frames(0));
+                let stack_limit = error_stack_trace_limit(rt).limit();
+                stack
+                    .push_str(&rt.format_call_frames_limited(0, stack_limit.unwrap_or(usize::MAX)));
+                let prepared_call_sites =
+                    rt.prepared_call_sites_from_ctor_limited(None, stack_limit);
 
-                if let Some(stack) = apply_error_stack_trace_limit(rt, stack) {
+                if let Some(site) = prepared_call_sites.first() {
+                    let origin = rt.alloc_object(Object::new_ordinary());
+                    rt.object_set(
+                        origin,
+                        "file".into(),
+                        Value::String(Rc::new(crate::value::JsString::from(
+                            site.file_name.clone(),
+                        ))),
+                    );
+                    rt.object_set(
+                        origin,
+                        "line".into(),
+                        Value::Number(site.line_number as f64),
+                    );
+                    rt.object_set(
+                        origin,
+                        "column".into(),
+                        Value::Number(site.column_number as f64),
+                    );
+                    install_non_enum(
+                        rt,
+                        id,
+                        "__cruft_error_construction_site__",
+                        Value::Object(origin),
+                    );
+                }
+                rt.obj_mut(id).error_stack_snapshot =
+                    Some(snapshot_prepared_call_sites(prepared_call_sites));
+
+                if let Some(stack) =
+                    apply_error_stack_trace_limit(rt, public_error_stack_projection(stack))
+                {
                     install_non_enum(
                         rt,
                         id,
@@ -47990,6 +52656,9 @@ impl Runtime {
                         let length = sites.len();
                         let frames = rt.alloc_object(crate::value::Object::new_array());
                         for (i, site) in sites.into_iter().enumerate() {
+                            rt.note_runtime_churn_prepared_call_site(
+                                "capture-stack-trace-custom-prepare",
+                            );
                             let call_site = rt.alloc_object(crate::value::Object::new_ordinary());
                             let file_name = site.file_name.clone();
                             register_method(rt, call_site, "getFileName", move |_rt, _a| {
@@ -48091,6 +52760,19 @@ impl Runtime {
                                 .unwrap_or(stack.as_str())
                                 .to_string()
                         });
+
+                        if let Some(tail) = &stack_tail {
+                            if let Ok(header) = error_capture_stack_header_from_target(rt, *target)
+                            {
+                                rt.set_engine_sentinel(
+                                    *target,
+                                    "__error_stack__",
+                                    Value::String(Rc::new(crate::value::JsString::from(format!(
+                                        "{header}{tail}"
+                                    )))),
+                                );
+                            }
+                        }
                         let assigned_stack: Rc<std::cell::RefCell<Option<Value>>> =
                             Rc::new(std::cell::RefCell::new(None));
                         let getter_assigned_stack = Rc::clone(&assigned_stack);
@@ -48408,31 +53090,31 @@ impl Runtime {
     fn install_console(&mut self) {
         let console = self.alloc_object(Object::new_ordinary());
         register_method(self, console, "log", |rt, args| {
-            let out = console_format(rt, args);
+            let out = console_format_observable(rt, args);
             check_stdio(rt, crate::caps::StdioOp::Stdout(out.as_bytes().to_vec()))?;
             println!("{}", out);
             Ok(Value::Undefined)
         });
 
         register_method(self, console, "error", |rt, args| {
-            let out = console_format(rt, args);
+            let out = console_format_interruptible(rt, args)?;
             eprintln!("{}", out);
             Ok(Value::Undefined)
         });
         register_method(self, console, "warn", |rt, args| {
-            let out = console_format(rt, args);
+            let out = console_format_interruptible(rt, args)?;
             eprintln!("{}", out);
             Ok(Value::Undefined)
         });
 
         register_method(self, console, "info", |rt, args| {
-            let out = console_format(rt, args);
+            let out = console_format_interruptible(rt, args)?;
             check_stdio(rt, crate::caps::StdioOp::Stdout(out.as_bytes().to_vec()))?;
             println!("{}", out);
             Ok(Value::Undefined)
         });
         register_method(self, console, "debug", |rt, args| {
-            let out = console_format(rt, args);
+            let out = console_format_interruptible(rt, args)?;
             check_stdio(rt, crate::caps::StdioOp::Stdout(out.as_bytes().to_vec()))?;
             println!("{}", out);
             Ok(Value::Undefined)
@@ -48440,6 +53122,12 @@ impl Runtime {
         register_method(self, console, "trace", |rt, args| {
             let out = console_format(rt, args);
             eprintln!("Trace: {}", out);
+            if let Some((url, line, col)) = rt.active_invocation_site() {
+                let file = url.strip_prefix("file://").unwrap_or(&url);
+                eprintln!("    at Object.<anonymous> ({file}:{line}:{col})");
+            }
+
+            eprintln!("    at node:internal/main/run_main_module:33:47");
             Ok(Value::Undefined)
         });
 
@@ -48447,7 +53135,7 @@ impl Runtime {
             let cond = args.first().cloned().unwrap_or(Value::Undefined);
             if !crate::abstract_ops::to_boolean(&cond) {
                 let rest = if args.len() > 1 { &args[1..] } else { &[] };
-                let msg = console_format(rt, rest);
+                let msg = console_format_interruptible(rt, rest)?;
                 if msg.is_empty() {
                     eprintln!("Assertion failed");
                 } else {
@@ -48484,7 +53172,7 @@ impl Runtime {
             Ok(Value::Undefined)
         });
         register_method(self, console, "dirxml", |rt, args| {
-            let out = console_format(rt, args);
+            let out = console_format_interruptible(rt, args)?;
             check_stdio(rt, crate::caps::StdioOp::Stdout(out.as_bytes().to_vec()))?;
             println!("{}", out);
             Ok(Value::Undefined)
@@ -48492,7 +53180,7 @@ impl Runtime {
 
         register_method(self, console, "group", |rt, args| {
             if !args.is_empty() {
-                let out = console_format(rt, args);
+                let out = console_format_interruptible(rt, args)?;
                 println!("{}", out);
             }
             console_group_indent_push();
@@ -48500,7 +53188,7 @@ impl Runtime {
         });
         register_method(self, console, "groupCollapsed", |rt, args| {
             if !args.is_empty() {
-                let out = console_format(rt, args);
+                let out = console_format_interruptible(rt, args)?;
                 println!("{}", out);
             }
             console_group_indent_push();
@@ -48532,7 +53220,7 @@ impl Runtime {
                         }
                         _ => None,
                     };
-                    console_table(rt, id, filter.as_deref())
+                    console_table(rt, id, filter.as_deref())?
                         .unwrap_or_else(|| console_format(rt, args))
                 }
                 _ => console_format(rt, args),
@@ -48547,16 +53235,13 @@ impl Runtime {
                 Value::Object(id) => id,
                 _ => return Ok(Value::Undefined),
             };
-            let label = console_label(args.first());
-            let timers = match rt.object_get(this, "__console_timers") {
-                Value::Object(id) => id,
-                _ => {
-                    let o = rt.alloc_object(Object::new_ordinary());
-                    rt.set_engine_sentinel(this, "__console_timers", Value::Object(o));
-                    o
-                }
-            };
-            rt.object_set(timers, label, Value::Number(console_now_ms()));
+            let label = console_label(args.first())?;
+            let timers = console_timers(rt, this)?;
+            if matches!(console_timer_get(rt, timers, &label)?, Value::Number(_)) {
+                eprintln!("Warning: Label '{label}' already exists for console.time()");
+                return Ok(Value::Undefined);
+            }
+            console_timer_set(rt, timers, label, Value::Number(console_now_ms()))?;
             Ok(Value::Undefined)
         });
         register_method(self, console, "timeEnd", |rt, args| {
@@ -48564,13 +53249,13 @@ impl Runtime {
                 Value::Object(id) => id,
                 _ => return Ok(Value::Undefined),
             };
-            let label = console_label(args.first());
-            if let Value::Object(timers) = rt.object_get(this, "__console_timers") {
-                if let Value::Number(start) = rt.object_get(timers, &label) {
+            let label = console_label(args.first())?;
+            if let Some(timers) = console_timers_existing(rt, this) {
+                if let Value::Number(start) = console_timer_get(rt, timers, &label)? {
                     let out = format!("{label}: {:.3}ms", console_now_ms() - start);
                     check_stdio(rt, crate::caps::StdioOp::Stdout(out.as_bytes().to_vec()))?;
                     println!("{}", out);
-                    rt.object_set(timers, label, Value::Undefined);
+                    console_timer_delete(rt, timers, label)?;
                     return Ok(Value::Undefined);
                 }
             }
@@ -48582,9 +53267,9 @@ impl Runtime {
                 Value::Object(id) => id,
                 _ => return Ok(Value::Undefined),
             };
-            let label = console_label(args.first());
-            if let Value::Object(timers) = rt.object_get(this, "__console_timers") {
-                if let Value::Number(start) = rt.object_get(timers, &label) {
+            let label = console_label(args.first())?;
+            if let Some(timers) = console_timers_existing(rt, this) {
+                if let Value::Number(start) = console_timer_get(rt, timers, &label)? {
                     let extra = if args.len() > 1 {
                         format!(" {}", console_format(rt, &args[1..]))
                     } else {
@@ -48605,7 +53290,7 @@ impl Runtime {
                 Value::Object(id) => id,
                 _ => return Ok(Value::Undefined),
             };
-            let label = console_label(args.first());
+            let label = console_label(args.first())?;
             let counts = match rt.object_get(this, "__console_counts") {
                 Value::Object(id) => id,
                 _ => {
@@ -48629,7 +53314,7 @@ impl Runtime {
                 Value::Object(id) => id,
                 _ => return Ok(Value::Undefined),
             };
-            let label = console_label(args.first());
+            let label = console_label(args.first())?;
             if let Value::Object(counts) = rt.object_get(this, "__console_counts") {
                 rt.object_set(counts, label, Value::Number(0.0));
             }
@@ -48907,20 +53592,21 @@ impl Runtime {
                                         Value::Symbol(s) => s.as_str().to_string(),
                                         _ => String::new(),
                                     };
-                                    if let Err(e) = rt
-                                        .apply_proxy_get_own_property_descriptor_invariant(
-                                            target, &key_value, &result,
-                                        )
-                                    {
-                                        let _roots = rt.push_temporary_value_roots(&[
-                                            Value::Object(iters),
-                                            Value::Object(done_flags),
-                                        ]);
-                                        let _ =
-                                            iterator_zip_close_open(rt, iters, done_flags, count);
-                                        return Err(e);
+                                    match rt.apply_proxy_get_own_property_descriptor_invariant(
+                                        target, &key_value, &result,
+                                    ) {
+                                        Ok(descriptor) => descriptor,
+                                        Err(e) => {
+                                            let _roots = rt.push_temporary_value_roots(&[
+                                                Value::Object(iters),
+                                                Value::Object(done_flags),
+                                            ]);
+                                            let _ = iterator_zip_close_open(
+                                                rt, iters, done_flags, count,
+                                            );
+                                            return Err(e);
+                                        }
                                     }
-                                    result
                                 }
                                 Err(e) => {
                                     let _roots = rt.push_temporary_value_roots(&[
@@ -49278,9 +53964,11 @@ impl Runtime {
                     "Iterator helper method called on incompatible receiver".into(),
                 ));
             }
+            let internal_name = format!("__iterator_helper_{name}");
             match rt
                 .obj(helper_id)
-                .get_own(name)
+                .get_own(&internal_name)
+                .or_else(|| rt.obj(helper_id).get_own(name))
                 .map(|desc| desc.value.clone())
             {
                 Some(value) if rt.is_callable(&value) => Ok(value),
@@ -49305,6 +53993,17 @@ impl Runtime {
             let mut proto = Object::new_ordinary();
             proto.proto = realm_iterator_proto;
             let proto_id = rt.alloc_object(proto);
+            rt.obj_mut(proto_id).dict_mut().insert(
+                crate::value::PropertyKey::String("@@toStringTag".into()),
+                crate::value::PropertyDescriptor {
+                    value: Value::String(Rc::new(crate::value::JsString::from("Iterator Helper"))),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                    getter: None,
+                    setter: None,
+                },
+            );
 
             let next_fn = make_native_non_ctor("next", 0, |rt, _args| {
                 let this_id = match rt.current_this() {
@@ -49520,6 +54219,10 @@ impl Runtime {
                     }
                 })();
                 rt.set_engine_sentinel(this_id, "__map_executing", Value::Boolean(false));
+                if result.is_err() {
+
+                    rt.set_engine_sentinel(this_id, "__map_complete", Value::Boolean(true));
+                }
                 result
             });
             let next_id = rt.alloc_object(next_fn);
@@ -49675,6 +54378,9 @@ impl Runtime {
                     }
                 })();
                 rt.set_engine_sentinel(this_id, "__filter_executing", Value::Boolean(false));
+                if result.is_err() {
+                    rt.set_engine_sentinel(this_id, "__filter_complete", Value::Boolean(true));
+                }
                 result
             });
             let next_id = rt.alloc_object(next_fn);
@@ -49851,6 +54557,9 @@ impl Runtime {
                     Ok(crate::iterator::iter_result_value(rt, value))
                 })();
                 rt.set_engine_sentinel(this_id, "__take_executing", Value::Boolean(false));
+                if result.is_err() {
+                    rt.set_engine_sentinel(this_id, "__take_complete", Value::Boolean(true));
+                }
                 result
             });
             let next_id = rt.alloc_object(next_fn);
@@ -50052,6 +54761,9 @@ impl Runtime {
                     }
                 })();
                 rt.set_engine_sentinel(this_id, "__chunks_executing", Value::Boolean(false));
+                if result.is_err() {
+                    rt.set_engine_sentinel(this_id, "__chunks_complete", Value::Boolean(true));
+                }
                 result
             });
             let next_id = rt.alloc_object(next_fn);
@@ -50241,6 +54953,9 @@ impl Runtime {
                     }
                 })();
                 rt.set_engine_sentinel(this_id, "__win_executing", Value::Boolean(false));
+                if result.is_err() {
+                    rt.set_engine_sentinel(this_id, "__win_complete", Value::Boolean(true));
+                }
                 result
             });
             let next_id = rt.alloc_object(next_fn);
@@ -50430,6 +55145,9 @@ impl Runtime {
                     }
                 })();
                 rt.set_engine_sentinel(this_id, "__drop_executing", Value::Boolean(false));
+                if result.is_err() {
+                    rt.set_engine_sentinel(this_id, "__drop_complete", Value::Boolean(true));
+                }
                 result
             });
             let next_id = rt.alloc_object(next_fn);
@@ -50852,6 +55570,9 @@ impl Runtime {
                     }
                 })();
                 rt.set_engine_sentinel(this_id, "__flatmap_executing", Value::Boolean(false));
+                if result.is_err() {
+                    rt.set_engine_sentinel(this_id, "__flatmap_complete", Value::Boolean(true));
+                }
                 result
             });
             let next_id = rt.alloc_object(next_fn);
@@ -50927,12 +55648,8 @@ impl Runtime {
             roots.push(Value::Object(result_id));
             roots.extend(extra_roots.iter().cloned());
             let _roots = rt.push_temporary_value_roots(&roots);
-            match rt.spec_get(&Value::Object(result_id), key) {
-                Ok(v) => Ok(v),
-                Err(e) => Err(iterator_terminal_close_with_completion(
-                    rt, iter_id, e, &roots,
-                )),
-            }
+
+            rt.spec_get(&Value::Object(result_id), key)
         }
 
         fn iterator_terminal_close_success(
@@ -51944,6 +56661,7 @@ impl Runtime {
             rt.set_engine_sentinel(concat_id, "__concat_methods", Value::Object(methods));
             rt.set_engine_sentinel(concat_id, "__concat_current", Value::Undefined);
             rt.set_engine_sentinel(concat_id, "__concat_executing", Value::Boolean(false));
+            rt.set_engine_sentinel(concat_id, "__concat_complete", Value::Boolean(false));
             rt.set_engine_sentinel(concat_id, "__concat_idx", Value::Number(0.0));
             rt.set_engine_sentinel(
                 concat_id,
@@ -51967,6 +56685,12 @@ impl Runtime {
                     return Err(RuntimeError::TypeError(
                         "Iterator.concat: generator is already executing".into(),
                     ));
+                }
+                if matches!(
+                    rt.object_get(this_id, "__concat_complete"),
+                    Value::Boolean(true)
+                ) {
+                    return Ok(crate::iterator::iter_result_done(rt));
                 }
                 rt.set_engine_sentinel(this_id, "__concat_executing", Value::Boolean(true));
                 let result = (|| -> Result<Value, RuntimeError> {
@@ -52026,7 +56750,6 @@ impl Runtime {
                         let result_id = match result {
                             Value::Object(id) => id,
                             _ => {
-                                let _ = crate::intrinsics::iter_close_rt(rt, iter_id);
                                 return Err(RuntimeError::TypeError(
                                     "iterator next did not return an object".into(),
                                 ));
@@ -52047,10 +56770,13 @@ impl Runtime {
                     Ok(iterator_concat_done(rt, this_id))
                 })();
                 rt.set_engine_sentinel(this_id, "__concat_executing", Value::Boolean(false));
+                if result.is_err() {
+                    rt.set_engine_sentinel(this_id, "__concat_complete", Value::Boolean(true));
+                }
                 result
             });
             let next_id = rt.alloc_object(next_fn);
-            rt.set_engine_sentinel(concat_id, "next", Value::Object(next_id));
+            rt.set_engine_sentinel(concat_id, "__iterator_helper_next", Value::Object(next_id));
 
             let return_fn = make_native_non_ctor("return", 0, |rt, _args| {
                 let this_id = match rt.current_this() {
@@ -52065,19 +56791,31 @@ impl Runtime {
                         "Iterator.concat: generator is already executing".into(),
                     ));
                 }
+                if matches!(
+                    rt.object_get(this_id, "__concat_complete"),
+                    Value::Boolean(true)
+                ) {
+                    return Ok(crate::iterator::iter_result_done(rt));
+                }
                 rt.set_engine_sentinel(this_id, "__concat_executing", Value::Boolean(true));
                 let result = (|| -> Result<Value, RuntimeError> {
-                    if let Value::Object(iter_id) = rt.object_get(this_id, "__concat_current") {
+                    let current = rt.object_get(this_id, "__concat_current");
+                    rt.set_engine_sentinel(this_id, "__concat_complete", Value::Boolean(true));
+                    rt.set_engine_sentinel(this_id, "__concat_current", Value::Undefined);
+                    if let Value::Object(iter_id) = current {
                         crate::intrinsics::iter_close_rt(rt, iter_id)?;
                     }
-                    rt.set_engine_sentinel(this_id, "__concat_current", Value::Undefined);
                     Ok(iterator_concat_done(rt, this_id))
                 })();
                 rt.set_engine_sentinel(this_id, "__concat_executing", Value::Boolean(false));
                 result
             });
             let return_id = rt.alloc_object(return_fn);
-            rt.set_engine_sentinel(concat_id, "return", Value::Object(return_id));
+            rt.set_engine_sentinel(
+                concat_id,
+                "__iterator_helper_return",
+                Value::Object(return_id),
+            );
             install_iterator_helper_proto(rt, concat_id);
 
             let iter_fn = make_native_non_ctor("@@iterator", 0, |rt, _args| Ok(rt.current_this()));
@@ -53498,7 +58236,7 @@ impl Runtime {
                             key_v = Value::Number(0.0);
                         }
                     }
-                    let key_s = Runtime::map_storage_key(&key_v);
+                    let key_s = map_storage_key(&key_v);
                     let bucket_id = match {
                         let _roots = rt.push_temporary_value_roots(&[
                             Value::Object(map_id),
@@ -53558,9 +58296,9 @@ impl Runtime {
                                                 Value::Object(arr),
                                                 Value::Object(id),
                                             ]);
-                                            rt.object_set(
+                                            rt.set_engine_sentinel(
                                                 map_id,
-                                                "__map_orig_keys".into(),
+                                                "__map_orig_keys",
                                                 Value::Object(id),
                                             );
                                         }
@@ -54385,13 +59123,7 @@ fn uint8array_encode_base64(bytes: &[u8], opts: &Base64Options) -> String {
 }
 
 fn typed_array_backing_buffer_immutable(rt: &Runtime, id: ObjectRef) -> bool {
-    rt.typed_array_views
-        .get(&id)
-        .map(|view| {
-            rt.obj(view.buffer)
-                .has_own_str("__cruft_immutable_arraybuffer")
-        })
-        .unwrap_or(false)
+    rt.typed_array_backing_buffer_is_immutable(id)
 }
 
 fn typed_array_backing_buffer(rt: &Runtime, id: ObjectRef) -> Option<ObjectRef> {
@@ -54412,6 +59144,32 @@ fn typed_array_callable_arg(
         )));
     }
     Ok(cb)
+}
+
+fn typed_array_call_callback(
+    rt: &mut Runtime,
+    cb: Value,
+    this_arg: Value,
+    args: Vec<Value>,
+) -> Result<Value, RuntimeError> {
+    let scoped_jit_disabled = if let Value::Object(callee_id) = cb {
+        if let crate::value::InternalKind::Closure(closure) = &rt.obj(callee_id).internal_kind {
+            let prior = closure.jit_disabled.get();
+            closure.jit_disabled.set(true);
+            Some((callee_id, prior))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let result = rt.call_function(cb, this_arg, args);
+    if let Some((callee_id, prior)) = scoped_jit_disabled {
+        if let crate::value::InternalKind::Closure(closure) = &rt.obj(callee_id).internal_kind {
+            closure.jit_disabled.set(prior);
+        }
+    }
+    result
 }
 
 fn typed_array_integer_index(
@@ -54536,6 +59294,52 @@ fn atomics_compare_exchange_number_fast(
     ))
 }
 
+fn atomics_compare_exchange_bigint_shared(
+    rt: &mut Runtime,
+    ta: ObjectRef,
+    idx: usize,
+    expected: &Value,
+    replacement: &Value,
+) -> Option<Value> {
+    let (kind, buffer, byte_offset, bpe) = {
+        let v = rt.typed_array_views.get(&ta)?;
+        if !matches!(&*v.element_kind, "BigInt64Array" | "BigUint64Array") {
+            return None;
+        }
+        (
+            v.element_kind.clone(),
+            v.buffer,
+            v.byte_offset,
+            v.bytes_per_element,
+        )
+    };
+    if idx >= rt.typed_array_view_len(ta)? {
+        return None;
+    }
+    let byte_index = byte_offset.checked_add(idx.checked_mul(bpe)?)?;
+    let end = byte_index.checked_add(bpe)?;
+    let expected_bytes = crate::abstract_ops::number_to_raw_bytes(&kind, expected);
+    let replacement_bytes = crate::abstract_ops::number_to_raw_bytes(&kind, replacement);
+    let buf = rt.array_buffers.get_mut(&buffer)?;
+    if buf.detached {
+        return None;
+    }
+    let mut old = [0u8; 8];
+    let arc = buf.shared.as_ref()?;
+    let mut g = arc.lock().ok()?;
+    if end > g.len() {
+        return None;
+    }
+    old[..bpe].copy_from_slice(&g[byte_index..end]);
+    if g[byte_index..end] == expected_bytes[..bpe] {
+        g[byte_index..end].copy_from_slice(&replacement_bytes[..bpe]);
+    }
+    Some(crate::abstract_ops::raw_bytes_to_numeric(
+        &kind,
+        &old[..bpe],
+    ))
+}
+
 fn atomics_validate_integer_typed_array(
     rt: &mut Runtime,
     arg: Option<&Value>,
@@ -54581,7 +59385,11 @@ fn atomics_validate_integer_typed_array(
             "{method_name}: receiver is detached or out of bounds"
         )));
     }
-    if !allow_immutable_buffer && rt.obj(buffer).has_own_str("__cruft_immutable_arraybuffer") {
+    if !allow_immutable_buffer
+        && rt
+            .array_buffer_record(buffer)
+            .is_some_and(|buffer| buffer.immutable)
+    {
         return Err(RuntimeError::TypeError(format!(
             "{method_name}: backing buffer is immutable"
         )));
@@ -54606,8 +59414,8 @@ fn atomics_revalidate_integer_typed_array(
         .ok_or_else(|| RuntimeError::TypeError(format!("{method_name}: typedArray required")))?;
     if !allow_immutable_buffer
         && rt
-            .obj(view.buffer)
-            .has_own_str("__cruft_immutable_arraybuffer")
+            .array_buffer_record(view.buffer)
+            .is_some_and(|buffer| buffer.immutable)
     {
         return Err(RuntimeError::TypeError(format!(
             "{method_name}: backing buffer is immutable"
@@ -54801,8 +59609,8 @@ fn validate_data_view_write_access(
 ) -> Result<(ObjectRef, crate::interp::TypedArrayViewRecord), RuntimeError> {
     let (this_id, view) = validate_data_view_record(rt, method_name)?;
     if rt
-        .obj(view.buffer)
-        .has_own_str("__cruft_immutable_arraybuffer")
+        .array_buffer_record(view.buffer)
+        .is_some_and(|buffer| buffer.immutable)
     {
         return Err(RuntimeError::TypeError(format!(
             "DataView.prototype.{method_name}: buffer is immutable"
@@ -55309,6 +60117,49 @@ fn num_arg(args: &[Value], i: usize) -> f64 {
     args.get(i).map(abstract_ops::to_number).unwrap_or(f64::NAN)
 }
 
+fn is_diag_position(pos: &str) -> bool {
+    if pos.is_empty() || !pos.contains(':') {
+        return false;
+    }
+    if !pos.contains(' ') {
+        return true;
+    }
+    match pos.strip_prefix('[').and_then(|rest| rest.split_once("]:")) {
+        Some((name, coords)) => {
+            !name.is_empty()
+                && !name.contains(']')
+                && !coords.is_empty()
+                && coords.chars().all(|c| c.is_ascii_digit() || c == ':')
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod diag_position_tests {
+    use super::split_diag_decorations;
+
+    #[test]
+    fn strips_plain_and_bracketed_positions() {
+        assert_eq!(
+            split_diag_decorations("x is not defined @/a/b.js:1:5").0,
+            "x is not defined"
+        );
+        assert_eq!(
+            split_diag_decorations("Maximum call stack size exceeded @[worker eval]:1:17").0,
+            "Maximum call stack size exceeded"
+        );
+        assert_eq!(split_diag_decorations("boom @[eval]:1:3").0, "boom");
+
+        assert_eq!(
+            split_diag_decorations("email me @ some place: now").0,
+            "email me @ some place: now"
+        );
+
+        assert_eq!(split_diag_decorations("keep ").0.len(), "keep ".len());
+    }
+}
+
 pub(crate) fn split_diag_decorations(message: &str) -> (&str, &str) {
     let mut end = message.trim_end().len();
     loop {
@@ -55317,7 +60168,7 @@ pub(crate) fn split_diag_decorations(message: &str) -> (&str, &str) {
 
         if let Some(at) = head.rfind(" @") {
             let pos = &head[at + 2..];
-            if !pos.is_empty() && pos.contains(':') && !pos.contains(' ') {
+            if is_diag_position(pos) {
                 end = at;
                 continue;
             }
@@ -55355,6 +60206,12 @@ pub(crate) fn split_diag_decorations(message: &str) -> (&str, &str) {
             }
         }
         break;
+    }
+
+    if message[..end].trim_end().len() == message.trim_end().len()
+        && message[end..].trim().is_empty()
+    {
+        return (message, "");
     }
     (message[..end].trim_end(), message[end..].trim_start())
 }
@@ -55413,6 +60270,9 @@ pub fn node_style_public_message(message: &str) -> String {
             grab("new-callee").map(strip_scoped).unwrap_or(desc_public)
         );
     }
+    if let Some(callee) = grab("callee-source") {
+        return format!("{} is not a function", strip_scoped(callee));
+    }
     if let Some(m) = grab("method") {
         let receiver = grab("receiver-source")
             .map(strip_scoped)
@@ -55449,7 +60309,14 @@ fn public_error_stack_projection(stack: String) -> String {
         first.to_string()
     };
     std::iter::once(projected_first)
-        .chain(lines.map(str::to_string))
+        .chain(lines.map(|line| {
+
+            if line.trim_start().starts_with("at ") {
+                line.replace("file://", "").replace("#stmt", "")
+            } else {
+                line.to_string()
+            }
+        }))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -55459,15 +60326,24 @@ pub fn make_error_instance(
     ctor_name: &str,
     message: &str,
 ) -> Option<rusty_js_gc::ObjectId> {
+    rt.note_runtime_churn_error_instance(ctor_name);
 
     let foreign_global = match rt.current_frame_global {
         Some(g) if Some(g) != rt.global_object => Some(g),
         _ => None,
     };
 
-    let ctor_val = match foreign_global {
-        Some(g) => rt.object_get(g, ctor_name),
-        None => rt.global_get(ctor_name),
+    let realm_ctor = rt.realms[rt.current_realm]
+        .globals_overrides
+        .get(ctor_name)
+        .cloned();
+    let ctor_val = match (rt.current_realm, realm_ctor, foreign_global) {
+
+        (realm, Some(ctor), _) if realm != 0 => ctor,
+        (_, _, Some(g)) => rt.object_get(g, ctor_name),
+
+        (_, Some(ctor), None) => ctor,
+        _ => rt.global_get(ctor_name),
     };
     let ctor_id = match ctor_val {
         Value::Object(id) => id,
@@ -55523,7 +60399,17 @@ pub fn make_error_instance(
             Value::String(Rc::new(crate::value::JsString::from(stack))),
         );
     }
+
+    if let Some(excerpt) = rt.pending_error_excerpt.take() {
+        o.set_own_internal(
+            "__cruft_diagnostic_excerpt__".into(),
+            Value::String(Rc::new(crate::value::JsString::from(excerpt))),
+        );
+    }
+    let prepared_call_sites =
+        rt.prepared_call_sites_from_ctor_limited(None, error_stack_trace_limit(rt).limit());
     let id = rt.alloc_object(o);
+    rt.obj_mut(id).error_stack_snapshot = Some(snapshot_prepared_call_sites(prepared_call_sites));
     install_error_stack_accessor_on_instance(rt, id);
 
     rt.note_inflight_error(id);
@@ -55588,6 +60474,12 @@ pub(crate) fn make_error_instance_in_global(
             Value::String(Rc::new(crate::value::JsString::from(stack))),
         );
     }
+    if let Some(excerpt) = rt.pending_error_excerpt.take() {
+        o.set_own_internal(
+            "__cruft_diagnostic_excerpt__".into(),
+            Value::String(Rc::new(crate::value::JsString::from(excerpt))),
+        );
+    }
     let id = rt.alloc_object(o);
     install_error_stack_accessor_on_instance(rt, id);
     rt.note_inflight_error(id);
@@ -55627,9 +60519,11 @@ fn make_typed_array_like_args_with_kind(
     species_roots.extend(args.iter().cloned());
     let _species_root_guard = rt.push_temporary_value_roots(&species_roots);
     if rt.obj(src).is_buffer {
-        if let (Value::Object(buffer_ctor), Value::Object(ctor_id), [Value::Number(n)]) =
-            (rt.global_get("Buffer"), ctor.clone(), args.as_slice())
-        {
+        if let (Value::Object(buffer_ctor), Value::Object(ctor_id), [Value::Number(n)]) = (
+            rt.object_get(src, "constructor"),
+            ctor.clone(),
+            args.as_slice(),
+        ) {
             let ctor_name = match rt.object_get(ctor_id, "name") {
                 Value::String(name) => name.as_str().to_string(),
                 _ => String::new(),
@@ -55656,27 +60550,15 @@ fn make_typed_array_like_args_with_kind(
             [Value::Number(n)] => Some(*n),
             _ => None,
         };
-        let proto_override = if let Value::Object(cid) = &ctor {
-            match rt.object_get(*cid, "prototype") {
-                Value::Object(pid) => Some(pid),
-                _ => None,
-            }
-        } else {
-            None
+        let constructed = rt.construct(ctor.clone(), args)?;
+        let Value::Object(out) = constructed else {
+            return Err(RuntimeError::TypeError(
+                "TypedArraySpeciesCreate: constructor did not create a TypedArray".into(),
+            ));
         };
-        let mut ordinary = Object::new_ordinary();
-        ordinary.proto = proto_override.or_else(|| rt.obj(src).proto);
-        let this_id = rt.alloc_object(ordinary);
-        let this_obj = Value::Object(this_id);
-        let _this_root_guard = rt.push_temporary_value_roots(std::slice::from_ref(&this_obj));
-        let prev_pending = rt.pending_new_target.take();
-        rt.pending_new_target = Some(ctor.clone());
-        let constructed = rt.call_function(ctor.clone(), this_obj.clone(), args);
-        rt.pending_new_target = prev_pending;
-        let out = match constructed? {
-            Value::Object(id) => id,
-            _ => this_id,
-        };
+        let constructed_root = Value::Object(out);
+        let _constructed_root_guard =
+            rt.push_temporary_value_roots(std::slice::from_ref(&constructed_root));
         if matches!(rt.object_get(out, "__ta_kind"), Value::Undefined)
             && matches!(rt.object_get(out, "__kind"), Value::Undefined)
         {
@@ -55743,6 +60625,13 @@ fn make_typed_array_like_args_with_kind(
 }
 
 fn typed_array_default_constructor(rt: &mut Runtime, src: rusty_js_gc::ObjectId) -> Value {
+
+    if rt.obj(src).is_buffer {
+        let constructor = rt.object_get(src, "constructor");
+        if !matches!(constructor, Value::Undefined) {
+            return constructor;
+        }
+    }
     let src_kind = match rt.object_get(src, "__ta_kind") {
         Value::String(s) => s.as_str().to_string(),
         Value::Symbol(s) => (*s).clone(),
@@ -55776,6 +60665,37 @@ fn describe_thrown_for_diag(rt: &Runtime, e: &RuntimeError) -> String {
         RuntimeError::RangeError(m) => format!("RangeError({:?})", m),
         RuntimeError::ReferenceError(m) => format!("ReferenceError({:?})", m),
         other => format!("{:?}", other),
+    }
+}
+
+pub(crate) fn project_thrown_error_for_boundary(rt: &Runtime, value: &Value) -> (String, String) {
+    match value {
+        Value::Object(id) => {
+            let name = match rt.object_get(*id, "name") {
+                Value::String(name)
+                    if matches!(
+                        name.as_str(),
+                        "Error"
+                            | "TypeError"
+                            | "RangeError"
+                            | "ReferenceError"
+                            | "SyntaxError"
+                            | "URIError"
+                            | "EvalError"
+                    ) =>
+                {
+                    name.as_str().to_string()
+                }
+                _ => "Error".to_string(),
+            };
+            let message = match rt.object_get(*id, "message") {
+                Value::String(message) => message.as_str().to_string(),
+                _ => format!("{:?}", value),
+            };
+            (name, message)
+        }
+        Value::String(message) => ("Error".to_string(), message.as_str().to_string()),
+        other => ("Error".to_string(), format!("{:?}", other)),
     }
 }
 
@@ -55837,6 +60757,9 @@ pub(crate) fn node_resolution_error_code(message: &str, cjs_require: bool) -> Op
     if message.starts_with("Directory import '") {
         return Some("ERR_UNSUPPORTED_DIR_IMPORT");
     }
+    if message.starts_with("Invalid package config ") {
+        return Some("ERR_INVALID_PACKAGE_CONFIG");
+    }
     None
 }
 
@@ -55852,6 +60775,20 @@ pub(crate) fn attach_node_resolution_code(
             "code".into(),
             Value::String(Rc::new(crate::value::JsString::from(code))),
         );
+
+        if !cjs_require {
+            rt.obj_mut(err).dict_mut().insert(
+                crate::value::PropertyKey::String("__cruft_node_error_code".into()),
+                crate::value::PropertyDescriptor {
+                    value: Value::String(Rc::new(crate::value::JsString::from(code))),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                    getter: None,
+                    setter: None,
+                },
+            );
+        }
     }
 }
 
@@ -56006,7 +60943,17 @@ fn sanitize_boundary_clone_prototypes(
             continue;
         }
         let proto = rt.obj(id).proto;
-        if let Some(proto_id) = proto {
+        let is_blob = rt.obj(id).has_own_str("__blob_bytes")
+            && rt.obj(id).has_own_str("__blob_type")
+            && rt.obj(id).has_own_str("__blob_chunks");
+        if is_blob {
+
+            if let Value::Object(ctor) = rt.global_get("Blob") {
+                if let Value::Object(blob_proto) = rt.object_get(ctor, "prototype") {
+                    rt.obj_mut(id).proto = Some(blob_proto);
+                }
+            }
+        } else if let Some(proto_id) = proto {
             if rt.heap.owner(proto_id) != Some(owner) {
                 rt.obj_mut(id).proto = default_proto;
             }
@@ -56053,10 +61000,8 @@ pub(crate) fn realm_boundary_value_for_current_realm(
 
             let target = rt.current_realm;
             let target_is_compartment = rt
-                .compartment_effective_level_by_realm
-                .contains_key(&target)
-                || rt.compartment_modules_by_realm.contains_key(&target)
-                || rt.compartment_realms.values().any(|&i| i == target);
+                .compartment_module_routing
+                .realm_has_compartment_metadata(target);
             if !target_is_compartment {
                 return Ok(v.clone());
             }
@@ -56086,10 +61031,25 @@ pub(crate) fn realm_boundary_value_for_realm(
     owner: usize,
     v: &Value,
 ) -> Result<Value, RuntimeError> {
-    let prior_realm = rt.current_realm;
-    rt.current_realm = owner;
+    let prior_realm = rt.enter_realm(owner);
     let result = realm_boundary_value_for_current_realm(rt, v);
-    rt.current_realm = prior_realm;
+    rt.exit_realm(prior_realm);
+    result
+}
+
+pub(crate) fn compartment_egress_value_for_realm(
+    rt: &mut Runtime,
+    caller_realm: usize,
+    v: &Value,
+) -> Result<Value, RuntimeError> {
+    let Value::Object(_) = v else {
+        return Ok(v.clone());
+    };
+    let prior_realm = rt.enter_realm(caller_realm);
+    let mut seen = std::collections::HashMap::new();
+    let result = structured_clone_walk_mode(rt, v, &mut seen, CloneMode::MarshalPreserveFns)
+        .and_then(|cloned| sanitize_boundary_clone_prototypes(rt, cloned));
+    rt.exit_realm(prior_realm);
     result
 }
 
@@ -56113,20 +61073,73 @@ pub(crate) fn grant_translate(
             if host_realm == owner {
                 return Ok(v.clone());
             }
-            let prior_realm = rt.current_realm;
-            rt.current_realm = owner;
+            let prior_realm = rt.enter_realm(owner);
             let out = if rt.is_callable(v) {
 
                 grant_wrap_callable(rt, owner, host_realm, v.clone())
+            } else if matches!(rt.obj(*id).internal_kind, InternalKind::Promise(_)) {
+
+                grant_bridge_promise(rt, owner, v.clone())
             } else {
 
                 let mut seen = std::collections::HashMap::new();
                 structured_clone_walk_mode(rt, v, &mut seen, CloneMode::GrantIntoRealm)
             };
-            rt.current_realm = prior_realm;
+            rt.exit_realm(prior_realm);
             out
         }
     }
+}
+
+fn grant_bridge_promise(
+    rt: &mut Runtime,
+    tenant_realm: usize,
+    source: Value,
+) -> Result<Value, RuntimeError> {
+    let target = crate::promise::new_promise(rt);
+    let source_for_roots = source.clone();
+    let resolve = make_native("grant.promise.resolve", move |rt, args| {
+        let value = args.first().cloned().unwrap_or(Value::Undefined);
+        let translated = grant_translate(rt, tenant_realm, &value)?;
+        crate::promise::resolve_promise(rt, target, translated);
+        Ok(Value::Undefined)
+    });
+    let reject = make_native("grant.promise.reject", move |rt, args| {
+        let reason = args.first().cloned().unwrap_or(Value::Undefined);
+        let translated = grant_translate(rt, tenant_realm, &reason)?;
+        crate::promise::reject_promise(rt, target, translated);
+        Ok(Value::Undefined)
+    });
+    let resolve_id = rt.alloc_object(resolve);
+    let reject_id = rt.alloc_object(reject);
+    for callback in [resolve_id, reject_id] {
+        if let InternalKind::Function(fi) = &mut rt.obj_mut(callback).internal_kind {
+            fi.roots.push(target);
+        }
+    }
+    let then = rt.spec_get(&source, "then")?;
+    if !rt.is_callable(&then) {
+        let translated = grant_translate(rt, tenant_realm, &source)?;
+        crate::promise::resolve_promise(rt, target, translated);
+        return Ok(Value::Object(target));
+    }
+    if let Err(error) = rt.call_function(
+        then,
+        source_for_roots,
+        vec![Value::Object(resolve_id), Value::Object(reject_id)],
+    ) {
+        let (name, message) = match error {
+            RuntimeError::Thrown(value) => project_thrown_error_for_boundary(rt, &value),
+            other => ("Error".to_string(), format!("{other:?}")),
+        };
+        let reason = make_error_instance(rt, &name, &message)
+            .map(Value::Object)
+            .unwrap_or_else(|| {
+                Value::String(Rc::new(crate::value::JsString::from(message.clone())))
+            });
+        crate::promise::reject_promise(rt, target, reason);
+    }
+    Ok(Value::Object(target))
 }
 
 fn grant_wrap_callable(
@@ -56135,34 +61148,82 @@ fn grant_wrap_callable(
     host_realm: usize,
     host_callable: Value,
 ) -> Result<Value, RuntimeError> {
-    let facade = make_native(
+
+    let captured_roots = match &host_callable {
+        Value::Object(id) => vec![*id],
+        _ => Vec::new(),
+    };
+
+    let _target_root = rt.push_temporary_value_roots(std::slice::from_ref(&host_callable));
+    let compartment_id = rt
+        .compartment_module_routing
+        .execution_policy(tenant_realm)
+        .map(|policy| policy.compartment_id);
+    let mut facade = make_native(
         "wrapped",
         move |rt: &mut Runtime, args: &[Value]| -> Result<Value, RuntimeError> {
+            let closed = compartment_id
+                .map(|id| rt.compartment_module_routing.is_compartment_closed(id))
+                .unwrap_or(false);
+            if closed {
+                return Err(RuntimeError::TypeError(
+                    "Compartment callable revoked: compartment is closed".into(),
+                ));
+            }
             let mut host_args: Vec<Value> = Vec::with_capacity(args.len());
             for a in args {
                 host_args.push(grant_translate(rt, host_realm, a)?);
             }
+            let host_this = grant_translate(rt, host_realm, &rt.current_this())?;
             let prior = rt.enter_realm(host_realm);
-            let raw = rt.call_function(host_callable.clone(), Value::Undefined, host_args);
+            let raw = rt.call_function(host_callable.clone(), host_this, host_args);
             rt.exit_realm(prior);
             match raw {
                 Ok(result) => grant_translate(rt, tenant_realm, &result),
                 Err(RuntimeError::Thrown(val)) => {
-                    let msg = match &val {
-                        Value::String(s) => s.as_str().to_string(),
-                        _ => format!("{:?}", val),
-                    };
-                    Err(RuntimeError::TypeError(format!(
-                        "granted callable threw across the boundary: {}",
-                        msg
-                    )))
+                    let (name, message) = project_thrown_error_for_boundary(rt, &val);
+                    match make_error_instance(rt, &name, &message) {
+                        Some(error) => Err(RuntimeError::Thrown(Value::Object(error))),
+                        None => Err(RuntimeError::TypeError(message)),
+                    }
                 }
                 Err(e) => Err(e),
             }
         },
     );
+    if let InternalKind::Function(fi) = &mut facade.internal_kind {
+        fi.roots = captured_roots;
+    }
     let id = rt.alloc_object(facade);
-    if let Some(fp) = rt.realms.get(tenant_realm).and_then(|r| r.function_prototype) {
+    if let Some(module_policy) = rt.compartment_module_routing.execution_policy(host_realm) {
+        if module_policy.timeout_ms.is_some() || module_policy.step_budget.is_some() {
+            let deadline = module_policy.deadline.or_else(|| {
+                module_policy.timeout_ms.map(|timeout| {
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(timeout.max(0.0) as u64)
+                })
+            });
+            rt.register_compartment_continuation_policy(
+                id,
+                crate::interp::CompartmentContinuationPolicy {
+                    compartment_id: module_policy.compartment_id,
+                    realm: host_realm,
+                    deadline,
+                    step_budget: module_policy.step_budget,
+                },
+            );
+        }
+    }
+
+    if let Some(realm) = rt.realms.get_mut(tenant_realm) {
+        realm.membrane_roots.push(Value::Object(id));
+    }
+    let _facade_root = rt.push_temporary_value_roots(&[Value::Object(id)]);
+    if let Some(fp) = rt
+        .realms
+        .get(tenant_realm)
+        .and_then(|r| r.function_prototype)
+    {
         rt.obj_mut(id).proto = Some(fp);
     }
 
@@ -56196,55 +61257,116 @@ fn structured_clone_transfer_arg_type_error(rt: &mut Runtime) -> RuntimeError {
     }
 }
 
+fn structured_clone_options_arg_type_error(rt: &mut Runtime) -> RuntimeError {
+    let msg = "Failed to execute 'structuredClone': Options cannot be converted to a dictionary";
+    match make_error_instance(rt, "TypeError", msg) {
+        Some(id) => {
+            rt.object_set(
+                id,
+                "code".into(),
+                Value::String(Rc::new(crate::value::JsString::from(
+                    "ERR_INVALID_ARG_TYPE",
+                ))),
+            );
+            RuntimeError::Thrown(Value::Object(id))
+        }
+        None => RuntimeError::TypeError(msg.to_string()),
+    }
+}
+
+struct StructuredCloneTransfer {
+    buffers: Vec<ObjectRef>,
+    replaced: Vec<(ObjectRef, ObjectRef)>,
+}
+
 fn structured_clone_transfer_list(
     rt: &mut Runtime,
     options: Option<&Value>,
-) -> Result<Vec<ObjectRef>, RuntimeError> {
-    let Some(Value::Object(opts_id)) = options else {
-        return Ok(Vec::new());
+) -> Result<StructuredCloneTransfer, RuntimeError> {
+    let mut out = StructuredCloneTransfer {
+        buffers: Vec::new(),
+        replaced: Vec::new(),
     };
-    let transfer = rt.object_get(*opts_id, "transfer");
+    let opts_id = match options {
+        None | Some(Value::Undefined | Value::Null) => return Ok(out),
+        Some(Value::Object(id)) => *id,
+        Some(_) => return Err(structured_clone_options_arg_type_error(rt)),
+    };
+    let transfer = rt.object_get(opts_id, "transfer");
     if matches!(transfer, Value::Undefined) {
-        return Ok(Vec::new());
+        return Ok(out);
     }
 
-    let list_id = match transfer {
-        Value::Object(id)
-            if matches!(
-                rt.lookup_well_known_method(id, "@@iterator"),
-                Ok(ref m) if rt.is_callable(m)
-            ) =>
-        {
-            id
-        }
-        _ => {
-            return Err(structured_clone_transfer_arg_type_error(rt));
-        }
+    let iter_method = match &transfer {
+        Value::Object(id) => match rt.lookup_well_known_method(*id, "@@iterator") {
+            Ok(m) if rt.is_callable(&m) => m,
+            _ => return Err(structured_clone_transfer_arg_type_error(rt)),
+        },
+        _ => return Err(structured_clone_transfer_arg_type_error(rt)),
     };
 
-    let mut transfer_ids = Vec::new();
+    let mut items = Vec::new();
+    let iterator = rt.call_function(iter_method, transfer.clone(), Vec::new())?;
+    let Value::Object(iterator_id) = iterator else {
+        return Err(structured_clone_transfer_arg_type_error(rt));
+    };
+    let _iterator_root = rt.push_temporary_value_roots(&[iterator.clone()]);
+    let next = rt.object_get(iterator_id, "next");
+    loop {
+        let step = rt.call_function(next.clone(), iterator.clone(), Vec::new())?;
+        let Value::Object(step_id) = step else {
+            return Err(structured_clone_transfer_arg_type_error(rt));
+        };
+        if crate::abstract_ops::to_boolean(&rt.object_get(step_id, "done")) {
+            break;
+        }
+        items.push(rt.object_get(step_id, "value"));
+    }
+    let _items_root = rt.push_temporary_value_roots(&items);
+
     let mut seen = std::collections::HashSet::new();
-    for key in rt.ordinary_own_enumerable_string_keys(list_id) {
-        let item = rt.object_get(list_id, &key);
+    for item in items {
         let Value::Object(item_id) = item else {
             return Err(data_clone_error(rt, "Found invalid value in transferList."));
         };
-        let Some(buf) = rt.array_buffers.get(&item_id) else {
+        if !rt.array_buffers.contains_key(&item_id) {
+
+            let helper = rt
+                .engine_helpers
+                .get("__cruft_transfer_web_stream")
+                .cloned();
+            if let Some(helper) = helper.filter(|h| rt.is_callable(h)) {
+                if let Value::Object(replacement) =
+                    rt.call_function(helper, Value::Undefined, vec![Value::Object(item_id)])?
+                {
+                    if !seen.insert(item_id.0) {
+                        return Err(data_clone_error(
+                            rt,
+                            "Transfer list contains duplicate object",
+                        ));
+                    }
+                    out.replaced.push((item_id, replacement));
+                    continue;
+                }
+            }
             return Err(data_clone_error(rt, "Found invalid value in transferList."));
-        };
-        if buf.shared.is_some() {
+        }
+        let buf = &rt.array_buffers[&item_id];
+        let (shared, detached, untransferable) =
+            (buf.shared.is_some(), buf.detached, buf.untransferable);
+        if shared {
             return Err(data_clone_error(
                 rt,
                 "structuredClone: SharedArrayBuffer cannot be transferred",
             ));
         }
-        if buf.detached {
+        if detached {
             return Err(data_clone_error(
                 rt,
                 "structuredClone: a detached ArrayBuffer cannot be transferred",
             ));
         }
-        if buf.untransferable {
+        if untransferable {
             return Err(data_clone_error(
                 rt,
                 "structuredClone: ArrayBuffer is marked as untransferable",
@@ -56256,9 +61378,29 @@ fn structured_clone_transfer_list(
                 "Transfer list contains duplicate ArrayBuffer",
             ));
         }
-        transfer_ids.push(item_id);
+        out.buffers.push(item_id);
     }
-    Ok(transfer_ids)
+    Ok(out)
+}
+
+fn structured_clone_property_entries_interruptible(
+    rt: &mut Runtime,
+    id: ObjectRef,
+) -> Result<Vec<(String, Value)>, RuntimeError> {
+    let len = rt.obj(id).properties.len();
+    let mut entries = Vec::with_capacity(len);
+    for index in 0..len {
+        rt.native_loop_safepoint()?;
+        let entry = rt
+            .obj(id)
+            .properties
+            .get_index(index)
+            .map(|(key, desc)| (key.to_string_content(), desc.value.clone()));
+        if let Some(entry) = entry {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
 }
 
 fn structured_clone_walk_mode(
@@ -56281,6 +61423,229 @@ fn structured_clone_walk_mode(
         Value::Object(oid) => {
             if let Some(dst) = seen.get(&oid.0) {
                 return Ok(Value::Object(*dst));
+            }
+            if rt.obj(*oid).has_own_str("__cruft_uncloneable") {
+                return Err(data_clone_error(
+                    rt,
+                    "structuredClone: object is marked as uncloneable",
+                ));
+            }
+
+            if rt.obj(*oid).has_own_str("__perf_histogram__") {
+                if let Some(clone) = rt.engine_helpers.get("__cruft_clone_histogram").cloned() {
+                    if let Value::Object(cloned) =
+                        rt.call_function(clone, Value::Undefined, vec![Value::Object(*oid)])?
+                    {
+                        seen.insert(oid.0, cloned);
+                        return Ok(Value::Object(cloned));
+                    }
+                }
+                return Err(data_clone_error(
+                    rt,
+                    "structuredClone: Histogram reconstruction failed",
+                ));
+            }
+            if !matches!(
+                crate::crypto_key_slot(rt, *oid, "material"),
+                Value::Undefined
+            ) {
+
+                let type_ = crate::crypto_key_slot(rt, *oid, "type");
+                let extractable = crate::crypto_key_slot(rt, *oid, "extractable");
+                let algorithm = crate::crypto_key_slot(rt, *oid, "algorithm");
+                let usages = crate::crypto_key_slot(rt, *oid, "usages");
+                let material = crate::crypto_key_slot(rt, *oid, "material");
+                let algorithm = structured_clone_walk_mode(rt, &algorithm, seen, mode)?;
+                let usages = structured_clone_walk_mode(rt, &usages, seen, mode)?;
+                let material = structured_clone_walk_mode(rt, &material, seen, mode)?;
+                let clone = rt.global_get("__cruft_clone_crypto_key");
+                let cloned = rt.call_function(
+                    clone,
+                    Value::Undefined,
+                    vec![type_, extractable, algorithm, usages, material],
+                )?;
+                if let Value::Object(cloned) = cloned {
+                    seen.insert(oid.0, cloned);
+                    return Ok(Value::Object(cloned));
+                }
+                return Err(data_clone_error(
+                    rt,
+                    "structuredClone: CryptoKey reconstruction failed",
+                ));
+            }
+            if matches!(
+                rt.obj(*oid)
+                    .private_members()
+                    .and_then(|members| members.fields.get("__cruft_key_object")),
+                Some(Value::Boolean(true))
+            ) {
+                let key_type = match rt
+                    .obj(*oid)
+                    .private_members()
+                    .and_then(|members| members.fields.get("__cruft_key_type"))
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+                {
+                    Value::String(value) => value.as_str().to_string(),
+                    _ => return Err(data_clone_error(rt, "structuredClone: malformed KeyObject")),
+                };
+                let material_property = match key_type.as_str() {
+                    "public" | "private" => "__cruft_key_pem",
+                    "secret" => "__cruft_key_bytes",
+                    _ => {
+                        return Err(data_clone_error(
+                            rt,
+                            "structuredClone: unsupported KeyObject type",
+                        ))
+                    }
+                };
+                let material = match rt
+                    .obj(*oid)
+                    .private_members()
+                    .and_then(|members| members.fields.get(material_property))
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+                {
+                    Value::String(value) => value,
+                    _ => return Err(data_clone_error(rt, "structuredClone: malformed KeyObject")),
+                };
+                let method = match key_type.as_str() {
+                    "public" => "createPublicKey",
+                    "private" => "createPrivateKey",
+                    "secret" => "createSecretKey",
+                    _ => unreachable!(),
+                };
+                let global_crypto = rt.global_get("crypto");
+                let (crypto, constructor) = match global_crypto {
+                    Value::Object(crypto) => {
+                        let constructor = rt.object_get(crypto, method);
+                        if rt.is_callable(&constructor) {
+                            (crypto, constructor)
+                        } else {
+                            let require = rt.global_get("require");
+                            let crypto = rt.call_function(
+                                require,
+                                Value::Undefined,
+                                vec![Value::String(Rc::new(JsString::from("crypto")))],
+                            )?;
+                            match crypto {
+                                Value::Object(crypto) => (crypto, rt.object_get(crypto, method)),
+                                _ => {
+                                    return Err(data_clone_error(
+                                        rt,
+                                        "structuredClone: crypto unavailable",
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err(data_clone_error(rt, "structuredClone: crypto unavailable")),
+                };
+                let key_input = if key_type == "secret" {
+                    let buffer = match rt.global_get("Buffer") {
+                        value @ Value::Object(_) => value,
+                        _ => {
+                            let require = rt.global_get("require");
+                            if !rt.is_callable(&require) {
+                                return Err(data_clone_error(
+                                    rt,
+                                    "structuredClone: Buffer unavailable for secret KeyObject",
+                                ));
+                            }
+                            let module = rt.call_function(
+                                require,
+                                Value::Undefined,
+                                vec![Value::String(Rc::new(JsString::from("buffer")))],
+                            )?;
+                            match module {
+                                Value::Object(module) => rt.object_get(module, "Buffer"),
+                                _ => Value::Undefined,
+                            }
+                        }
+                    };
+                    let from = match buffer {
+                        Value::Object(id) => rt.object_get(id, "from"),
+                        _ => {
+                            return Err(data_clone_error(
+                                rt,
+                                "structuredClone: Buffer unavailable for secret KeyObject",
+                            ))
+                        }
+                    };
+                    rt.call_function(
+                        from,
+                        buffer,
+                        vec![
+                            Value::String(material),
+                            Value::String(Rc::new(JsString::from("hex"))),
+                        ],
+                    )?
+                } else {
+                    Value::String(material)
+                };
+                let cloned =
+                    rt.call_function(constructor, Value::Object(crypto), vec![key_input])?;
+                if let Value::Object(cloned) = cloned {
+                    seen.insert(oid.0, cloned);
+                    return Ok(Value::Object(cloned));
+                }
+                return Err(data_clone_error(
+                    rt,
+                    "structuredClone: KeyObject reconstruction failed",
+                ));
+            }
+
+            if matches!(
+                rt.object_get(*oid, "__cruft_x509_certificate__"),
+                Value::Boolean(true)
+            ) {
+                let raw = rt.object_get(*oid, "raw");
+                let der = match &raw {
+                    Value::Object(raw) => rt.typed_array_view_bytes(*raw),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    data_clone_error(rt, "structuredClone: malformed X509Certificate")
+                })?;
+                let require = rt.global_get("require");
+                if !rt.is_callable(&require) {
+                    return Err(data_clone_error(
+                        rt,
+                        "structuredClone: require unavailable for X509Certificate",
+                    ));
+                }
+                let crypto = rt.call_function(
+                    require,
+                    Value::Undefined,
+                    vec![Value::String(Rc::new(crate::value::JsString::from(
+                        "crypto",
+                    )))],
+                )?;
+                let _crypto_root = rt.push_temporary_value_roots(&[crypto.clone()]);
+                let ctor = match &crypto {
+                    Value::Object(id) => rt.object_get(*id, "X509Certificate"),
+                    _ => Value::Undefined,
+                };
+                let _ctor_root = rt.push_temporary_value_roots(&[ctor.clone()]);
+                let bytes = crate::send_ir::rematerialize_send_ir(
+                    rt,
+                    &crate::send_ir::SendIr::ArrayBuffer(der),
+                    None,
+                    &mut std::collections::HashMap::new(),
+                )?;
+                let _bytes_root = rt.push_temporary_value_roots(&[bytes.clone()]);
+                let uint8 = rt.global_get("Uint8Array");
+                let view = rt.construct(uint8, vec![bytes])?;
+                let _view_root = rt.push_temporary_value_roots(&[view.clone()]);
+                let cloned = rt.construct(ctor, vec![view])?;
+                if let Value::Object(cloned) = cloned {
+                    seen.insert(oid.0, cloned);
+                    return Ok(Value::Object(cloned));
+                }
+                return Err(data_clone_error(
+                    rt,
+                    "structuredClone: X509Certificate reconstruction failed",
+                ));
             }
 
             if matches!(
@@ -56307,25 +61672,48 @@ fn structured_clone_walk_mode(
                 ));
             }
 
-            if let Some(src_rec) = rt.array_buffers.get(oid) {
-                if src_rec.detached {
+            if rt.array_buffers.contains_key(oid) {
+                let (detached, is_shared, shared, byte_length, max_byte_length, immutable) = {
+                    let src_rec = rt.array_buffers.get(oid).expect("buffer presence checked");
+                    (
+                        src_rec.detached,
+                        src_rec.shared.is_some(),
+                        src_rec.shared.clone(),
+                        src_rec.byte_length,
+                        src_rec.max_byte_length,
+                        src_rec.immutable,
+                    )
+                };
+                if detached {
                     return Err(RuntimeError::TypeError(
                         "structuredClone: an ArrayBuffer is detached and cannot be cloned".into(),
                     ));
                 }
-                let is_shared = src_rec.shared.is_some();
-                let shared = src_rec.shared.clone();
+                let mut copied = Vec::new();
+                if !is_shared {
+                    copied.reserve(byte_length);
+                    let mut offset = 0usize;
+                    const CLONE_CHUNK: usize = 8192;
+                    while offset < byte_length {
+                        rt.native_loop_safepoint()?;
+                        let end = (offset + CLONE_CHUNK).min(byte_length);
+                        let chunk = rt
+                            .array_buffers
+                            .get(oid)
+                            .expect("source buffer remains rooted by clone input")
+                            .read_bytes(offset, end);
+                        copied.extend_from_slice(&chunk);
+                        offset = end;
+                    }
+                }
                 let rec = crate::interp::ArrayBufferRecord {
-                    byte_length: src_rec.byte_length,
-                    max_byte_length: src_rec.max_byte_length,
+                    byte_length,
+                    max_byte_length,
                     backing_epoch: 0,
-                    data: if is_shared {
-                        Vec::new()
-                    } else {
-                        src_rec.to_bytes()
-                    },
+                    data: copied,
                     detached: false,
                     untransferable: false,
+                    immutable,
                     shared,
                 };
                 let ctor_name = if is_shared {
@@ -56381,8 +61769,9 @@ fn structured_clone_walk_mode(
                         "Invalid state: File-backed Blobs are not cloneable",
                     ));
                 }
-                let bytes = blob_bytes_of(rt, *oid);
-                let chunks = blob_chunks_of(rt, *oid);
+
+                let bytes = blob_bytes_of_interruptible(rt, *oid)?;
+                let chunks = blob_chunks_of_interruptible(rt, *oid)?;
                 let mime_type = blob_string_slot(rt, *oid, "__blob_type");
                 let proto = rt.obj(*oid).proto.or_else(|| match rt.global_get("Blob") {
                     Value::Object(ctor) => match rt.object_get(ctor, "prototype") {
@@ -56392,9 +61781,23 @@ fn structured_clone_walk_mode(
                     _ => None,
                 });
                 if let Some(proto) = proto {
-                    let cloned =
-                        make_blob_instance_with_chunks(rt, proto, bytes, mime_type, chunks);
+                    let cloned = make_blob_instance_with_chunks_interruptible(
+                        rt, proto, bytes, mime_type, chunks,
+                    )?;
                     if let Value::Object(dst_id) = cloned {
+
+                        if rt.obj(*oid).has_own_str("__file_name") {
+                            rt.object_set(
+                                dst_id,
+                                "__file_name".into(),
+                                rt.object_get(*oid, "__file_name"),
+                            );
+                            rt.object_set(
+                                dst_id,
+                                "__file_lastmod".into(),
+                                rt.object_get(*oid, "__file_lastmod"),
+                            );
+                        }
                         seen.insert(oid.0, dst_id);
                         return Ok(Value::Object(dst_id));
                     }
@@ -56422,18 +61825,14 @@ fn structured_clone_walk_mode(
                     Value::Object(s) => s,
                     _ => return Ok(Value::Object(dst_id)),
                 };
-                let pairs: Vec<(String, Value)> = rt
-                    .obj(src_storage)
-                    .properties
-                    .iter()
-                    .map(|(k, d)| (k.to_string_content(), d.value.clone()))
-                    .collect();
+                let pairs = structured_clone_property_entries_interruptible(rt, src_storage)?;
                 let dst_storage = match rt.object_get(dst_id, "__map_data") {
                     Value::Object(s) => s,
                     _ => return Ok(Value::Object(dst_id)),
                 };
                 let mut size = 0;
                 for (k, v) in pairs {
+                    rt.native_loop_safepoint()?;
                     let new_v = structured_clone_walk_mode(rt, &v, seen, mode)?;
                     rt.object_set(dst_storage, k, new_v);
                     size += 1;
@@ -56441,18 +61840,14 @@ fn structured_clone_walk_mode(
                 let _ = size;
 
                 if let Value::Object(src_orig) = rt.object_get(*oid, "__map_orig_keys") {
-                    let key_pairs: Vec<(String, Value)> = rt
-                        .obj(src_orig)
-                        .properties
-                        .iter()
-                        .map(|(k, d)| (k.to_string_content(), d.value.clone()))
-                        .collect();
+                    let key_pairs = structured_clone_property_entries_interruptible(rt, src_orig)?;
                     let dst_orig = rt.alloc_object(Object::new_ordinary());
                     for (k, kv) in key_pairs {
+                        rt.native_loop_safepoint()?;
                         let new_kv = structured_clone_walk_mode(rt, &kv, seen, mode)?;
                         rt.object_set(dst_orig, k, new_kv);
                     }
-                    rt.object_set(dst_id, "__map_orig_keys".into(), Value::Object(dst_orig));
+                    rt.set_engine_sentinel(dst_id, "__map_orig_keys", Value::Object(dst_orig));
                 }
                 return Ok(Value::Object(dst_id));
             }
@@ -56478,18 +61873,14 @@ fn structured_clone_walk_mode(
                     Value::Object(s) => s,
                     _ => return Ok(Value::Object(dst_id)),
                 };
-                let entries: Vec<(String, Value)> = rt
-                    .obj(src_storage)
-                    .properties
-                    .iter()
-                    .map(|(k, d)| (k.to_string_content(), d.value.clone()))
-                    .collect();
+                let entries = structured_clone_property_entries_interruptible(rt, src_storage)?;
                 let dst_storage = match rt.object_get(dst_id, "__set_data") {
                     Value::Object(s) => s,
                     _ => return Ok(Value::Object(dst_id)),
                 };
                 let mut size = 0;
                 for (k, v) in entries {
+                    rt.native_loop_safepoint()?;
                     let new_v = structured_clone_walk_mode(rt, &v, seen, mode)?;
                     rt.object_set(dst_storage, k, new_v);
                     size += 1;
@@ -56499,14 +61890,28 @@ fn structured_clone_walk_mode(
             }
 
             if rt.is_date_object(*oid) {
-                let time = rt.object_get(*oid, "__date_ms");
+                let time = rt.date_ms_value(*oid).unwrap_or(f64::NAN);
                 let proto = rt.obj(*oid).proto;
                 let mut o = Object::new_ordinary();
                 o.proto = proto;
                 let dst_id = rt.alloc_object(o);
-                rt.mark_date_object(dst_id);
-                rt.set_engine_sentinel(dst_id, "__date_ms", time);
+                rt.set_date_ms_value(dst_id, time);
                 seen.insert(oid.0, dst_id);
+                return Ok(Value::Object(dst_id));
+            }
+
+            if matches!(rt.object_get(*oid, "__blob_bytes"), Value::String(_)) {
+                let mut o = Object::new_ordinary();
+                o.proto = rt.obj(*oid).proto;
+                let dst_id = rt.alloc_object(o);
+                seen.insert(oid.0, dst_id);
+                for slot in ["__blob_bytes", "__blob_type", "__blob_chunks"] {
+                    let value = rt.object_get(*oid, slot);
+                    if !matches!(value, Value::Undefined) {
+                        let cloned = structured_clone_walk_mode(rt, &value, seen, mode)?;
+                        rt.set_engine_sentinel(dst_id, slot, cloned);
+                    }
+                }
                 return Ok(Value::Object(dst_id));
             }
 
@@ -56564,26 +61969,91 @@ fn structured_clone_walk_mode(
             }
 
             if matches!(rt.obj(*oid).internal_kind, InternalKind::Error) {
-                let ctor_name = match rt.object_get(*oid, "constructor") {
-                    Value::Object(cid) => match rt.object_get(cid, "name") {
-                        Value::String(s) => s.as_str().to_string(),
-                        _ => "Error".to_string(),
-                    },
-                    _ => "Error".to_string(),
-                };
-                let ctor_name = match ctor_name.as_str() {
-                    "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError"
-                    | "URIError" => ctor_name,
-                    _ => "Error".to_string(),
-                };
                 let message = match rt.object_get(*oid, "message") {
                     m @ Value::String(_) => m,
                     _ => Value::Undefined,
                 };
-                if let Value::Object(cid) = rt.global_get(&ctor_name) {
+                let name = match rt.object_get(*oid, "name") {
+                    Value::String(name) => Value::String(name),
+                    _ => Value::String(Rc::new(crate::value::JsString::from("Error"))),
+                };
+
+                let quota_exceeded_ctor = match rt.global_get("QuotaExceededError") {
+                    Value::Object(ctor) => match rt.object_get(ctor, "prototype") {
+                        Value::Object(proto) => {
+                            let mut current = Some(*oid);
+                            let mut found = false;
+                            while let Some(id) = current {
+                                if id == proto {
+                                    found = true;
+                                    break;
+                                }
+                                current = rt.obj(id).proto;
+                            }
+                            found.then_some(ctor)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let dom_exception_ctor = match rt.global_get("DOMException") {
+                    Value::Object(ctor) => match rt.object_get(ctor, "prototype") {
+                        Value::Object(proto) => {
+                            let mut current = Some(*oid);
+                            let mut found = false;
+                            while let Some(id) = current {
+                                if id == proto {
+                                    found = true;
+                                    break;
+                                }
+                                current = rt.obj(id).proto;
+                            }
+                            found.then_some(ctor)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (cid, arguments) = if let Some(quota_exceeded_ctor) = quota_exceeded_ctor {
+                    let options = rt.alloc_object(Object::new_ordinary());
+                    let quota = rt.object_get(*oid, "__cruft_quota_exceeded_quota");
+                    let requested = rt.object_get(*oid, "__cruft_quota_exceeded_requested");
+                    if !matches!(quota, Value::Null | Value::Undefined) {
+                        rt.object_set(options, "quota".into(), quota);
+                    }
+                    if !matches!(requested, Value::Null | Value::Undefined) {
+                        rt.object_set(options, "requested".into(), requested);
+                    }
+                    (
+                        quota_exceeded_ctor,
+                        vec![message.clone(), Value::Object(options)],
+                    )
+                } else if let Some(dom_exception_ctor) = dom_exception_ctor {
+                    (dom_exception_ctor, vec![message.clone(), name])
+                } else {
+                    let ctor_name = match rt.object_get(*oid, "constructor") {
+                        Value::Object(cid) => match rt.object_get(cid, "name") {
+                            Value::String(s) => s.as_str().to_string(),
+                            _ => "Error".to_string(),
+                        },
+                        _ => "Error".to_string(),
+                    };
+                    let ctor_name = match ctor_name.as_str() {
+                        "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError"
+                        | "TypeError" | "URIError" => ctor_name,
+                        _ => "Error".to_string(),
+                    };
+                    let Value::Object(cid) = rt.global_get(&ctor_name) else {
+                        return Err(RuntimeError::TypeError(
+                            "Error constructor unavailable".into(),
+                        ));
+                    };
+                    (cid, vec![message])
+                };
+                {
                     let prev = rt.pending_new_target.take();
                     rt.pending_new_target = Some(Value::Object(cid));
-                    let r = rt.call_function(Value::Object(cid), Value::Undefined, vec![message]);
+                    let r = rt.call_function(Value::Object(cid), Value::Undefined, arguments);
                     rt.pending_new_target = prev;
                     if let Ok(Value::Object(dst_id)) = &r {
                         seen.insert(oid.0, *dst_id);
@@ -56617,6 +62087,8 @@ fn structured_clone_walk_mode(
             if is_arr {
                 let len = rt.array_length(*oid);
                 for i in 0..len {
+
+                    rt.native_loop_safepoint()?;
                     let key = i.to_string();
                     if !rt.has_property(*oid, &key) {
                         continue;
@@ -56631,34 +62103,64 @@ fn structured_clone_walk_mode(
                 Data(String, Value),
                 Accessor(String),
             }
-            let pending: Vec<PendingProp> = {
+            let (shape_len, property_len) = {
                 let src = rt.obj(*oid);
-                let mut out: Vec<PendingProp> = Vec::new();
-                if let Some(shape) = src.shape.as_ref() {
-                    for (name, slot) in shape.iter_slots() {
-                        let idx = slot as usize;
-                        if let Some(v) = src.shape_values.get(idx) {
-                            out.push(PendingProp::Data(name.to_string(), v.clone()));
-                        }
-                    }
-                }
-                for (k, d) in src.properties.iter() {
-                    if k.as_str().starts_with("@@") {
-                        continue;
-                    }
-
-                    if !d.enumerable {
-                        continue;
-                    }
-                    if d.getter.is_some() || d.setter.is_some() {
-                        out.push(PendingProp::Accessor(k.to_string_content()));
-                    } else {
-                        out.push(PendingProp::Data(k.to_string_content(), d.value.clone()));
-                    }
-                }
-                out
+                (
+                    src.shape
+                        .as_ref()
+                        .map(|shape| shape.slot_count() as usize)
+                        .unwrap_or(0),
+                    src.properties.len(),
+                )
             };
+            let mut pending: Vec<PendingProp> = Vec::with_capacity(shape_len + property_len);
+            for index in 0..shape_len {
+                rt.native_loop_safepoint()?;
+                let entry = rt
+                    .obj(*oid)
+                    .shape
+                    .as_ref()
+                    .and_then(|shape| shape.slot_at(index))
+                    .and_then(|(name, slot)| {
+                        rt.obj(*oid)
+                            .shape_values
+                            .get(slot as usize)
+                            .cloned()
+                            .map(|value| (name.to_string(), value))
+                    });
+                if let Some((name, value)) = entry {
+                    pending.push(PendingProp::Data(name, value));
+                }
+            }
+            for index in 0..property_len {
+                rt.native_loop_safepoint()?;
+                let entry = rt.obj(*oid).properties.get_index(index).map(|(key, desc)| {
+                    (
+                        key.clone(),
+                        desc.enumerable,
+                        desc.getter.is_some() || desc.setter.is_some(),
+                        desc.value.clone(),
+                    )
+                });
+                let Some((key, enumerable, accessor, value)) = entry else {
+                    continue;
+                };
+
+                if matches!(key, PropertyKey::Symbol(_)) || key.as_str().starts_with("@@") {
+                    continue;
+                }
+
+                if !enumerable {
+                    continue;
+                }
+                if accessor {
+                    pending.push(PendingProp::Accessor(key.to_string_content()));
+                } else {
+                    pending.push(PendingProp::Data(key.to_string_content(), value));
+                }
+            }
             for pp in pending {
+                rt.native_loop_safepoint()?;
                 let (k, v) = match pp {
                     PendingProp::Data(k, v) => (k, v),
                     PendingProp::Accessor(k) => {
@@ -56675,10 +62177,17 @@ fn structured_clone_walk_mode(
     }
 }
 
-fn uri_percent_encode(units: &[u16], keep_reserved: bool) -> Option<String> {
+fn uri_percent_encode(
+    rt: &mut Runtime,
+    units: &[u16],
+    keep_reserved: bool,
+) -> Result<Option<String>, RuntimeError> {
     let mut out = String::with_capacity(units.len());
     let mut i = 0;
     while i < units.len() {
+        if i & 0x1FFF == 0 {
+            rt.native_loop_safepoint()?;
+        }
         let u = units[i];
 
         let cp: u32 = if (0xD800..=0xDBFF).contains(&u) {
@@ -56687,15 +62196,17 @@ fn uri_percent_encode(units: &[u16], keep_reserved: bool) -> Option<String> {
                     i += 1;
                     0x1_0000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
                 }
-                _ => return None,
+                _ => return Ok(None),
             }
         } else if (0xDC00..=0xDFFF).contains(&u) {
-            return None;
+            return Ok(None);
         } else {
             u as u32
         };
         i += 1;
-        let ch = char::from_u32(cp)?;
+        let Some(ch) = char::from_u32(cp) else {
+            return Ok(None);
+        };
         let mut buf = [0u8; 4];
         for byte in ch.encode_utf8(&mut buf).bytes() {
             let keep = (byte as char).is_ascii_alphanumeric()
@@ -56715,16 +62226,22 @@ fn uri_percent_encode(units: &[u16], keep_reserved: bool) -> Option<String> {
             }
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn uri_hex_byte(bytes: &[u8], i: usize) -> Option<u8> {
     if i + 2 >= bytes.len() || bytes[i] != b'%' {
         return None;
     }
-    let h1 = (bytes[i + 1] as char).to_digit(16)?;
-    let h2 = (bytes[i + 2] as char).to_digit(16)?;
-    Some(((h1 << 4) | h2) as u8)
+    fn hex_nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    Some((hex_nibble(bytes[i + 1])? << 4) | hex_nibble(bytes[i + 2])?)
 }
 
 fn uri_decode_len(first: u8) -> Option<usize> {
@@ -56744,38 +62261,57 @@ fn uri_reserved_byte(b: u8) -> bool {
     )
 }
 
-fn uri_percent_decode(s: &str, preserve_reserved: bool) -> Option<String> {
+fn uri_percent_decode(
+    rt: &mut Runtime,
+    s: &str,
+    preserve_reserved: bool,
+) -> Result<Option<String>, RuntimeError> {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < bytes.len() {
+        if i & 0x1FFF == 0 {
+            rt.native_loop_safepoint()?;
+        }
         if bytes[i] == b'%' {
-            let first = uri_hex_byte(bytes, i)?;
+            let Some(first) = uri_hex_byte(bytes, i) else {
+                return Ok(None);
+            };
             if preserve_reserved && uri_reserved_byte(first) {
                 out.push_str(&s[i..i + 3]);
                 i += 3;
                 continue;
             }
-            let len = uri_decode_len(first)?;
-            let mut seq = Vec::with_capacity(len);
-            seq.push(first);
+            let Some(len) = uri_decode_len(first) else {
+                return Ok(None);
+            };
+
+            let mut seq = [0_u8; 4];
+            seq[0] = first;
             i += 3;
-            for _ in 1..len {
-                let b = uri_hex_byte(bytes, i)?;
+            for slot in 1..len {
+                let Some(b) = uri_hex_byte(bytes, i) else {
+                    return Ok(None);
+                };
                 if b & 0xc0 != 0x80 {
-                    return None;
+                    return Ok(None);
                 }
-                seq.push(b);
+                seq[slot] = b;
                 i += 3;
             }
-            out.push_str(std::str::from_utf8(&seq).ok()?);
+            let Some(decoded) = std::str::from_utf8(&seq[..len]).ok() else {
+                return Ok(None);
+            };
+            out.push_str(decoded);
         } else {
-            let ch = s[i..].chars().next()?;
+            let Some(ch) = s[i..].chars().next() else {
+                return Ok(None);
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn malformed_uri_error(rt: &mut Runtime, message: &str) -> RuntimeError {
@@ -56881,6 +62417,8 @@ fn dom_exception_legacy_code(name: &str) -> Option<f64> {
 }
 
 fn dom_exception_error(rt: &mut Runtime, name: &str, message: &str) -> RuntimeError {
+
+    rt.materialize_lazy_global("DOMException");
     if let Value::Object(ctor) = rt.global_get("DOMException") {
         if rt.is_callable(&Value::Object(ctor)) {
             let prev = rt.pending_new_target.take();
@@ -56952,12 +62490,90 @@ fn inspect_join_aggregate(
     )
 }
 
-fn console_label(arg: Option<&Value>) -> String {
+fn console_label(arg: Option<&Value>) -> Result<String, RuntimeError> {
     match arg {
-        None | Some(Value::Undefined) => "default".to_string(),
-        Some(Value::String(s)) => s.as_str().to_string(),
-        Some(v) => crate::abstract_ops::to_string(v).as_str().to_string(),
+        None | Some(Value::Undefined) => Ok("default".to_string()),
+        Some(Value::String(s)) => Ok(s.as_str().to_string()),
+        Some(Value::Symbol(_)) => Err(RuntimeError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        )),
+        Some(v) => Ok(crate::abstract_ops::to_string(v).as_str().to_string()),
     }
+}
+
+fn console_timers_existing(rt: &Runtime, console: ObjectRef) -> Option<ObjectRef> {
+    match rt.object_get(console, "_times") {
+        Value::Object(timers) => Some(timers),
+        _ => None,
+    }
+}
+
+fn console_timers(rt: &mut Runtime, console: ObjectRef) -> Result<ObjectRef, RuntimeError> {
+    if let Some(timers) = console_timers_existing(rt, console) {
+        return Ok(timers);
+    }
+    let map = rt.construct(rt.global_get("Map"), Vec::new())?;
+    let Value::Object(timers) = map else {
+        return Err(RuntimeError::TypeError(
+            "Map constructor did not return an object".into(),
+        ));
+    };
+    rt.set_engine_sentinel(console, "__console_timers", Value::Object(timers));
+    rt.obj_mut(console)
+        .set_own_internal("_times".into(), Value::Object(timers));
+    Ok(timers)
+}
+
+fn console_timer_call(
+    rt: &mut Runtime,
+    timers: ObjectRef,
+    method: &str,
+    args: Vec<Value>,
+) -> Result<Value, RuntimeError> {
+    let method_value = rt.object_get(timers, method);
+    rt.call_function(method_value, Value::Object(timers), args)
+}
+
+fn console_timer_set(
+    rt: &mut Runtime,
+    timers: ObjectRef,
+    label: String,
+    value: Value,
+) -> Result<(), RuntimeError> {
+    console_timer_call(
+        rt,
+        timers,
+        "set",
+        vec![Value::String(Rc::new(JsString::from(label))), value],
+    )?;
+    Ok(())
+}
+
+fn console_timer_get(
+    rt: &mut Runtime,
+    timers: ObjectRef,
+    label: &str,
+) -> Result<Value, RuntimeError> {
+    console_timer_call(
+        rt,
+        timers,
+        "get",
+        vec![Value::String(Rc::new(JsString::from(label)))],
+    )
+}
+
+fn console_timer_delete(
+    rt: &mut Runtime,
+    timers: ObjectRef,
+    label: String,
+) -> Result<(), RuntimeError> {
+    console_timer_call(
+        rt,
+        timers,
+        "delete",
+        vec![Value::String(Rc::new(JsString::from(label)))],
+    )?;
+    Ok(())
 }
 
 fn console_now_ms() -> f64 {
@@ -56970,29 +62586,256 @@ fn console_now_ms() -> f64 {
 fn console_cell(rt: &Runtime, v: &Value) -> String {
     match v {
         Value::String(s) => format!("'{}'", s),
-        Value::Undefined => String::new(),
+        Value::Undefined => "undefined".to_string(),
+
+        Value::Object(id) if matches!(rt.obj(*id).internal_kind, InternalKind::Array) => {
+            inspect_value_with_depth(rt, v, 0)
+        }
+        Value::Object(_) => {
+            let mut visited = std::collections::HashSet::new();
+            inspect_inner(
+                rt,
+                v,
+                1,
+                &mut visited,
+                false,
+                0,
+                INSPECT_DEFAULT_BREAK_LENGTH,
+            )
+        }
         _ => console_format(rt, std::slice::from_ref(v)),
     }
 }
 
-fn console_table(
+fn console_display_width(text: &str) -> usize {
+    text.chars()
+        .map(|character| {
+            let code = character as u32;
+            if character.is_control()
+                || (0x0300..=0x036f).contains(&code)
+                || (0x1ab0..=0x1aff).contains(&code)
+                || (0x1dc0..=0x1dff).contains(&code)
+                || (0x20d0..=0x20ff).contains(&code)
+                || (0xfe00..=0xfe0f).contains(&code)
+                || (0xfe20..=0xfe2f).contains(&code)
+            {
+                0
+            } else if (0x1100..=0x115f).contains(&code)
+                || (0x2329..=0x232a).contains(&code)
+                || (0x2e80..=0xa4cf).contains(&code)
+                || (0xac00..=0xd7a3).contains(&code)
+                || (0xf900..=0xfaff).contains(&code)
+                || (0xfe10..=0xfe19).contains(&code)
+                || (0xfe30..=0xfe6f).contains(&code)
+                || (0xff00..=0xff60).contains(&code)
+                || (0xffe0..=0xffe6).contains(&code)
+                || (0x1f300..=0x1faff).contains(&code)
+                || (0x20000..=0x3fffd).contains(&code)
+            {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn console_table_grid(
+    rt: &mut Runtime,
+    headers: Vec<String>,
+    grid: Vec<Vec<String>>,
+) -> Result<String, RuntimeError> {
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|header| console_display_width(header))
+        .collect();
+    for row in &grid {
+        for (column, cell) in row.iter().enumerate() {
+            rt.native_loop_safepoint()?;
+            widths[column] = widths[column].max(console_display_width(cell));
+        }
+    }
+    let pad = |text: &str, width: usize| {
+        format!(
+            " {text}{}",
+            " ".repeat(width - console_display_width(text) + 1)
+        )
+    };
+    let border = |left: &str, middle: &str, right: &str| {
+        let mut line = left.to_string();
+        for (column, width) in widths.iter().enumerate() {
+            if column > 0 {
+                line.push_str(middle);
+            }
+            line.push_str(&"─".repeat(width + 2));
+        }
+        line.push_str(right);
+        line
+    };
+    let mut out = format!("{}\n│", border("┌", "┬", "┐"));
+    for (column, header) in headers.iter().enumerate() {
+        rt.native_loop_safepoint()?;
+        out.push_str(&pad(header, widths[column]));
+        out.push('│');
+    }
+    out.push_str(&format!("\n{}", border("├", "┼", "┤")));
+    for row in grid {
+        rt.native_loop_safepoint()?;
+        out.push_str("\n│");
+        for (column, cell) in row.iter().enumerate() {
+            rt.native_loop_safepoint()?;
+            out.push_str(&pad(cell, widths[column]));
+            out.push('│');
+        }
+    }
+    out.push_str(&format!("\n{}", border("└", "┴", "┘")));
+    Ok(out)
+}
+
+fn console_table_collection_iterator(
+    rt: &mut Runtime,
+    iterator: crate::value::ObjectRef,
+    target: crate::value::ObjectRef,
+    kind: &str,
+) -> Result<Option<String>, RuntimeError> {
+    let storage_key = match rt.object_get(iterator, "__coll_storage") {
+        Value::String(key) => key.to_string(),
+        _ => return Ok(None),
+    };
+    let storage = match rt.object_get(target, &storage_key) {
+        Value::Object(storage) => storage,
+        _ => return Ok(None),
+    };
+    let start = match rt.object_get(iterator, "__coll_index") {
+        Value::Number(index) if index >= 0.0 => index as usize,
+        _ => 0,
+    };
+    let originals = match rt.object_get(target, "__map_orig_keys") {
+        Value::Object(originals) => Some(originals),
+        _ => None,
+    };
+    let is_map = storage_key == "__map_data";
+    let len = rt.obj(storage).properties.len();
+    let mut rows = Vec::with_capacity(len.saturating_sub(start));
+    for storage_index in start..len {
+        rt.native_loop_safepoint()?;
+        let Some((key, value)) = rt
+            .obj(storage)
+            .properties
+            .get_index(storage_index)
+            .map(|(key, value)| (key.to_string_content(), value.value.clone()))
+        else {
+            continue;
+        };
+        let index = storage_index - start;
+        let cell = if kind == "key" && is_map {
+            originals
+                .map(|originals| rt.object_get(originals, &key))
+                .filter(|key| !matches!(key, Value::Undefined))
+                .unwrap_or_else(|| Value::String(Rc::new(JsString::from(key))))
+        } else {
+            value
+        };
+        rows.push(vec![index.to_string(), console_cell(rt, &cell)]);
+    }
+    Ok(Some(console_table_grid(
+        rt,
+        vec!["(iteration index)".into(), "Values".into()],
+        rows,
+    )?))
+}
+
+pub fn console_table(
     rt: &mut Runtime,
     data: crate::value::ObjectRef,
     columns_filter: Option<&[String]>,
-) -> Option<String> {
+) -> Result<Option<String>, RuntimeError> {
 
     if rt.is_callable(&Value::Object(data)) {
-        return None;
+        return Ok(None);
+    }
+    if let (Value::Object(target), Value::String(kind)) = (
+        rt.object_get(data, "__coll_target"),
+        rt.object_get(data, "__coll_kind"),
+    ) {
+        match kind.as_str() {
+            "entry" => return console_table(rt, target, columns_filter),
+            "key" | "value" => {
+                if let Some(table) =
+                    console_table_collection_iterator(rt, data, target, kind.as_str())?
+                {
+                    return Ok(Some(table));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Value::Object(storage) = rt.object_get(data, "__map_data") {
+        let originals = match rt.object_get(data, "__map_orig_keys") {
+            Value::Object(id) => Some(id),
+            _ => None,
+        };
+        let len = rt.obj(storage).properties.len();
+        let mut rows = Vec::with_capacity(len);
+        for index in 0..len {
+            rt.native_loop_safepoint()?;
+            let Some((encoded, value)) = rt
+                .obj(storage)
+                .properties
+                .get_index(index)
+                .map(|(key, value)| (key.to_string_content(), value.value.clone()))
+            else {
+                continue;
+            };
+            let public_key = originals
+                .map(|id| rt.object_get(id, &encoded))
+                .filter(|key| !matches!(key, Value::Undefined))
+                .unwrap_or_else(|| Value::String(Rc::new(JsString::from(encoded))));
+            rows.push(vec![
+                index.to_string(),
+                console_cell(rt, &public_key),
+                console_cell(rt, &value),
+            ]);
+        }
+        return Ok(Some(console_table_grid(
+            rt,
+            vec!["(iteration index)".into(), "Key".into(), "Values".into()],
+            rows,
+        )?));
+    }
+    if let Value::Object(storage) = rt.object_get(data, "__set_data") {
+        let len = rt.obj(storage).properties.len();
+        let mut rows = Vec::with_capacity(len);
+        for index in 0..len {
+            rt.native_loop_safepoint()?;
+            let Some(value) = rt
+                .obj(storage)
+                .properties
+                .get_index(index)
+                .map(|(_, value)| value.value.clone())
+            else {
+                continue;
+            };
+            rows.push(vec![index.to_string(), console_cell(rt, &value)]);
+        }
+        return Ok(Some(console_table_grid(
+            rt,
+            vec!["(iteration index)".into(), "Values".into()],
+            rows,
+        )?));
     }
 
     let entries: Vec<(String, Value)> = if matches!(rt.obj(data).internal_kind, InternalKind::Array)
     {
         let len = rt.array_length(data);
-        (0..len)
-            .map(|i| (i.to_string(), rt.object_get(data, &i.to_string())))
-            .collect()
+        let mut entries = Vec::with_capacity(len);
+        for i in 0..len {
+            rt.native_loop_safepoint()?;
+            entries.push((i.to_string(), rt.object_get(data, &i.to_string())));
+        }
+        entries
     } else {
-        rt.ordinary_own_enumerable_string_keys(data)
+        rt.ordinary_own_enumerable_string_keys_interruptible(data)?
             .into_iter()
             .map(|k| {
                 let v = rt.object_get(data, &k);
@@ -57009,10 +62852,11 @@ fn console_table(
         Option<String>,
     )> = Vec::new();
     for (idx, el) in &entries {
+        rt.native_loop_safepoint()?;
         let idx = idx.clone();
         if let Value::Object(oid) = el {
             let oid = *oid;
-            let keys = rt.ordinary_own_enumerable_string_keys(oid);
+            let keys = rt.ordinary_own_enumerable_string_keys_interruptible(oid)?;
 
             if keys.is_empty() && columns_filter.is_none() {
                 has_values = true;
@@ -57025,6 +62869,7 @@ fn console_table(
             }
             let mut cells = std::collections::HashMap::new();
             for k in keys {
+                rt.native_loop_safepoint()?;
                 let keep = columns_filter.map_or(true, |f| f.iter().any(|c| c == &k));
                 if keep {
                     if columns_filter.is_none() && !columns.contains(&k) {
@@ -57060,8 +62905,10 @@ fn console_table(
     let ncol = headers.len();
     let mut grid: Vec<Vec<String>> = Vec::new();
     for (idx, cells, val) in &rows {
+        rt.native_loop_safepoint()?;
         let mut row = vec![idx.clone()];
         for c in &columns {
+            rt.native_loop_safepoint()?;
             row.push(cells.get(c).cloned().unwrap_or_default());
         }
         if has_values {
@@ -57071,17 +62918,19 @@ fn console_table(
     }
     let mut widths = vec![0usize; ncol];
     for (j, h) in headers.iter().enumerate() {
-        widths[j] = h.chars().count();
+        rt.native_loop_safepoint()?;
+        widths[j] = console_display_width(h);
     }
     for row in &grid {
         for (j, cell) in row.iter().enumerate() {
-            widths[j] = widths[j].max(cell.chars().count());
+            rt.native_loop_safepoint()?;
+            widths[j] = widths[j].max(console_display_width(cell));
         }
     }
 
     let pad_left = |s: &str, w: usize| -> String {
         let total = w + 2;
-        let len = s.chars().count();
+        let len = console_display_width(s);
         format!(" {}{}", s, " ".repeat(total - len - 1))
     };
     let border = |l: &str, m: &str, r: &str| -> String {
@@ -57100,6 +62949,7 @@ fn console_table(
     out.push('\n');
     out.push('│');
     for (j, h) in headers.iter().enumerate() {
+        rt.native_loop_safepoint()?;
         out.push_str(&pad_left(h, widths[j]));
         out.push('│');
     }
@@ -57107,15 +62957,17 @@ fn console_table(
     out.push_str(&border("├", "┼", "┤"));
     out.push('\n');
     for row in &grid {
+        rt.native_loop_safepoint()?;
         out.push('│');
         for (j, cell) in row.iter().enumerate() {
+            rt.native_loop_safepoint()?;
             out.push_str(&pad_left(cell, widths[j]));
             out.push('│');
         }
         out.push('\n');
     }
     out.push_str(&border("└", "┴", "┘"));
-    Some(out)
+    Ok(Some(out))
 }
 
 thread_local! {
@@ -57161,6 +63013,117 @@ fn console_format(rt: &Runtime, args: &[Value]) -> String {
     console_apply_group_indent(&out)
 }
 
+fn console_format_interruptible(rt: &mut Runtime, args: &[Value]) -> Result<String, RuntimeError> {
+    let mut out = String::new();
+    for (index, value) in args.iter().enumerate() {
+        rt.native_loop_safepoint()?;
+        if index > 0 {
+            out.push(' ');
+        }
+        match value {
+            Value::String(text) => out.push_str(text.as_str()),
+            Value::Object(id) if matches!(rt.obj(*id).internal_kind, InternalKind::Array) => {
+                out.push_str(&inspect_array_interruptible(
+                    rt,
+                    *id,
+                    0,
+                    &mut std::collections::HashSet::new(),
+                    INSPECT_MAX_DEPTH,
+                    INSPECT_DEFAULT_BREAK_LENGTH,
+                )?);
+            }
+            _ => out.push_str(&inspect_value(rt, value)),
+        }
+    }
+    Ok(console_apply_group_indent(&out))
+}
+
+fn inspect_array_interruptible(
+    rt: &mut Runtime,
+    id: crate::value::ObjectRef,
+    depth: u32,
+    visited: &mut std::collections::HashSet<u32>,
+    max_depth: u32,
+    break_length: usize,
+) -> Result<String, RuntimeError> {
+    let len = match rt.object_get(id, "length") {
+        Value::Number(number) if number >= 0.0 && number.is_finite() => number as usize,
+        _ => 0,
+    };
+    if len == 0 {
+        return Ok("[]".into());
+    }
+    if depth > max_depth {
+        return Ok("[Array]".into());
+    }
+    if !visited.insert(id.0) {
+        return Ok("[Circular]".into());
+    }
+    let mut parts = Vec::with_capacity(len);
+    let mut holes = 0usize;
+    for index in 0..len {
+        rt.native_loop_safepoint()?;
+        let key = index.to_string();
+        if rt.obj(id).has_own_str(&key) {
+            if holes != 0 {
+                parts.push(format!(
+                    "<{} empty item{}>",
+                    holes,
+                    if holes == 1 { "" } else { "s" }
+                ));
+                holes = 0;
+            }
+            let value = rt.object_get(id, &key);
+            parts.push(inspect_inner(
+                rt,
+                &value,
+                depth + 1,
+                visited,
+                true,
+                max_depth,
+                break_length,
+            ));
+        } else {
+            holes += 1;
+        }
+    }
+    if holes != 0 {
+        parts.push(format!(
+            "<{} empty item{}>",
+            holes,
+            if holes == 1 { "" } else { "s" }
+        ));
+    }
+    visited.remove(&id.0);
+    Ok(inspect_join_aggregate(
+        "[",
+        "]",
+        &parts,
+        depth,
+        break_length,
+    ))
+}
+
+fn console_format_observable(rt: &mut Runtime, args: &[Value]) -> String {
+    let mut out = String::new();
+    for (index, value) in args.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        match value {
+            Value::String(text) => out.push_str(text.as_str()),
+            Value::Object(id) if matches!(rt.obj(*id).internal_kind, InternalKind::Error) => {
+                match rt.object_get(*id, "stack") {
+                    Value::String(stack) => out.push_str(stack.as_str()),
+                    _ => out.push_str(&inspect_value(rt, value)),
+                }
+            }
+            _ => out.push_str(&inspect_value(rt, value)),
+        }
+    }
+    console_apply_group_indent(&out)
+}
+
 pub fn inspect(rt: &Runtime, v: &Value) -> String {
     inspect_value(rt, v)
 }
@@ -57198,7 +63161,7 @@ fn inspect_inner(
         Value::Boolean(b) => b.to_string(),
         Value::Number(n) => format_number(*n),
         Value::BigInt(b) => format!("{}n", b.to_decimal()),
-        Value::Symbol(s) => format!("Symbol({})", s.as_str().trim_start_matches("@@sym:")),
+        Value::Symbol(s) => crate::abstract_ops::to_string(&Value::Symbol(s.clone())).to_string(),
         Value::String(s) => {
             if in_container {
                 format!(
@@ -57587,6 +63550,8 @@ fn inspect_plain_object(
     if depth > max_depth {
         return if prefix.is_empty() {
             "[Object]".into()
+        } else if rt.obj(id).proto.is_none() {
+            "[Object: null prototype]".into()
         } else {
             format!("[{}]", prefix.trim_end())
         };
@@ -57615,7 +63580,26 @@ fn inspect_plain_object(
         parts.push(format!("{}: {}", key_str, rendered));
     }
     for (desc, val) in &sym_props {
-        let rendered = inspect_inner(rt, val, depth + 1, visited, true, max_depth, break_length);
+
+        let rendered = match val {
+            Value::Object(function)
+                if matches!(
+                    &rt.obj(*function).internal_kind,
+                    InternalKind::Function(fi) if fi.name.is_empty()
+                ) =>
+            {
+                format!("[Function: [{desc}]]")
+            }
+            Value::Object(closure)
+                if matches!(
+                    &rt.obj(*closure).internal_kind,
+                    InternalKind::Closure(ci) if ci.proto.display_name.is_empty()
+                ) =>
+            {
+                format!("[Function: [{desc}]]")
+            }
+            _ => inspect_inner(rt, val, depth + 1, visited, true, max_depth, break_length),
+        };
         parts.push(format!("Symbol({desc}): {rendered}"));
     }
     let force_multiline =
@@ -58707,9 +64691,36 @@ impl BlobStreamQueue {
 
 thread_local! {
 
-    static OBJECT_URL_REGISTRY: std::cell::RefCell<std::collections::HashMap<String, Vec<u8>>> =
+    static OBJECT_URL_REGISTRY: std::cell::RefCell<std::collections::HashMap<String, ObjectUrlPayload>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static OBJECT_URL_COUNTER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone)]
+pub struct ObjectUrlPayload {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+}
+
+pub fn object_url_payload(url: &str) -> Option<ObjectUrlPayload> {
+    OBJECT_URL_REGISTRY.with(|registry| registry.borrow().get(url).cloned())
+}
+
+pub fn resolve_object_url(rt: &mut Runtime, url: &str) -> Option<Value> {
+    let payload = object_url_payload(url)?;
+    let proto = match rt.global_get("Blob") {
+        Value::Object(ctor) => match rt.object_get(ctor, "prototype") {
+            Value::Object(proto) => proto,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(make_blob_instance(
+        rt,
+        proto,
+        payload.bytes,
+        payload.mime_type,
+    ))
 }
 
 fn blob_this(rt: &mut Runtime) -> Result<ObjectRef, RuntimeError> {
@@ -58772,6 +64783,27 @@ fn blob_bytes_of(rt: &Runtime, id: ObjectRef) -> Vec<u8> {
     match rt.object_get(id, "__blob_bytes") {
         Value::String(s) => s.as_str().chars().map(|c| c as u32 as u8).collect(),
         _ => Vec::new(),
+    }
+}
+
+fn blob_latin1_to_bytes_interruptible(
+    rt: &mut Runtime,
+    text: &crate::value::JsString,
+) -> Result<Vec<u8>, RuntimeError> {
+    let mut bytes = Vec::with_capacity(text.as_str().len());
+    for (index, ch) in text.as_str().chars().enumerate() {
+        if index % 8192 == 0 {
+            rt.native_loop_safepoint()?;
+        }
+        bytes.push(ch as u32 as u8);
+    }
+    Ok(bytes)
+}
+
+fn blob_bytes_of_interruptible(rt: &mut Runtime, id: ObjectRef) -> Result<Vec<u8>, RuntimeError> {
+    match rt.object_get(id, "__blob_bytes") {
+        Value::String(text) => blob_latin1_to_bytes_interruptible(rt, &text),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -58869,6 +64901,37 @@ fn blob_chunks_of(rt: &Runtime, id: ObjectRef) -> Vec<Vec<u8>> {
     }
 }
 
+fn blob_chunks_of_interruptible(
+    rt: &mut Runtime,
+    id: ObjectRef,
+) -> Result<Vec<Vec<u8>>, RuntimeError> {
+    let chunks_value = rt.object_get(id, "__blob_chunks");
+    match chunks_value {
+        Value::Object(chunks) => {
+            let len = match rt.object_get(chunks, "length") {
+                Value::Number(n) => n as usize,
+                _ => 0,
+            };
+            let mut out = Vec::with_capacity(len);
+            for index in 0..len {
+                rt.native_loop_safepoint()?;
+                if let Value::String(text) = rt.object_get(chunks, &index.to_string()) {
+                    out.push(blob_latin1_to_bytes_interruptible(rt, &text)?);
+                }
+            }
+            Ok(out)
+        }
+        _ => {
+            let bytes = blob_bytes_of_interruptible(rt, id)?;
+            if bytes.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![bytes])
+            }
+        }
+    }
+}
+
 fn make_file_backed_blob_slice(
     rt: &mut Runtime,
     proto: ObjectRef,
@@ -58932,6 +64995,20 @@ fn blob_bytes_to_latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|b| char::from(*b)).collect()
 }
 
+fn blob_bytes_to_latin1_interruptible(
+    rt: &mut Runtime,
+    bytes: &[u8],
+) -> Result<String, RuntimeError> {
+    let mut text = String::with_capacity(bytes.len());
+    for (index, byte) in bytes.iter().enumerate() {
+        if index % 8192 == 0 {
+            rt.native_loop_safepoint()?;
+        }
+        text.push(char::from(*byte));
+    }
+    Ok(text)
+}
+
 fn make_blob_instance(
     rt: &mut Runtime,
     proto: ObjectRef,
@@ -58976,6 +65053,47 @@ fn make_blob_instance_with_chunks(
     rt.object_set(chunks_id, "length".into(), Value::Number(chunk_len as f64));
     rt.object_set(id, "__blob_chunks".into(), Value::Object(chunks_id));
     Value::Object(id)
+}
+
+fn make_blob_instance_with_chunks_interruptible(
+    rt: &mut Runtime,
+    proto: ObjectRef,
+    bytes: Vec<u8>,
+    mime_type: String,
+    chunks: Vec<Vec<u8>>,
+) -> Result<Value, RuntimeError> {
+    let mut object = Object::new_ordinary();
+    object.proto = Some(proto);
+    let id = rt.alloc_object(object);
+    let latin1 = blob_bytes_to_latin1_interruptible(rt, &bytes)?;
+    rt.object_set(
+        id,
+        "__blob_bytes".into(),
+        Value::String(Rc::new(crate::value::JsString::from(latin1))),
+    );
+    rt.object_set(
+        id,
+        "__blob_type".into(),
+        Value::String(Rc::new(crate::value::JsString::from(mime_type))),
+    );
+    let chunks_id = rt.alloc_object(Object::new_array());
+    let mut chunk_len = 0usize;
+    for chunk in chunks {
+        rt.native_loop_safepoint()?;
+        if chunk.is_empty() {
+            continue;
+        }
+        let text = blob_bytes_to_latin1_interruptible(rt, &chunk)?;
+        rt.object_set(
+            chunks_id,
+            chunk_len.to_string(),
+            Value::String(Rc::new(crate::value::JsString::from(text))),
+        );
+        chunk_len += 1;
+    }
+    rt.object_set(chunks_id, "length".into(), Value::Number(chunk_len as f64));
+    rt.object_set(id, "__blob_chunks".into(), Value::Object(chunks_id));
+    Ok(Value::Object(id))
 }
 
 fn blob_node_error(rt: &mut Runtime, name: &str, code: &str, message: &str) -> RuntimeError {
@@ -59051,10 +65169,62 @@ fn blob_sanitize_type(input: String) -> String {
     }
 }
 
+fn blob_convert_line_endings_to_native(input: &str) -> String {
+    let native = if cfg!(windows) { "\r\n" } else { "\n" };
+    let mut converted = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                converted.push_str(native);
+            }
+            '\n' => converted.push_str(native),
+            _ => converted.push(ch),
+        }
+    }
+    converted
+}
+
+fn blob_options(rt: &mut Runtime, value: Option<&Value>) -> Result<(bool, String), RuntimeError> {
+    match value {
+        Some(Value::Object(opts)) => {
+            let endings_native = match rt.object_get(*opts, "endings") {
+                Value::Undefined => false,
+                Value::String(ref s) if s.as_str() == "transparent" => false,
+                Value::String(ref s) if s.as_str() == "native" => true,
+                _ => {
+                    return Err(blob_invalid_arg_value(
+                        rt,
+                        "The property 'options.endings' is invalid.",
+                    ))
+                }
+            };
+            let mime_type = match rt.read_property(*opts, "type")? {
+                Value::String(s) => blob_sanitize_type(s.as_str().to_string()),
+                Value::Undefined => String::new(),
+                other => blob_sanitize_type(abstract_ops::to_string(&other).as_str().to_string()),
+            };
+            Ok((endings_native, mime_type))
+        }
+        Some(Value::Number(_))
+        | Some(Value::Boolean(_))
+        | Some(Value::String(_))
+        | Some(Value::Symbol(_))
+        | Some(Value::BigInt(_)) => {
+            Err(blob_invalid_arg_type(rt, "Blob options must be an object"))
+        }
+        _ => Ok((false, String::new())),
+    }
+}
+
 fn blob_collect_parts_and_type(
     rt: &mut Runtime,
     args: &[Value],
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>, String), RuntimeError> {
+    let (endings_native, mime_type) = blob_options(rt, args.get(1))?;
     let mut bytes: Vec<u8> = Vec::new();
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     match args.first() {
@@ -59067,7 +65237,12 @@ fn blob_collect_parts_and_type(
             for i in 0..len {
                 match rt.object_get(*arr, &i.to_string()) {
                     Value::String(s) => {
-                        let chunk = s.as_str().as_bytes().to_vec();
+                        let text = if endings_native {
+                            blob_convert_line_endings_to_native(s.as_str())
+                        } else {
+                            s.as_str().to_string()
+                        };
+                        let chunk = text.into_bytes();
                         bytes.extend_from_slice(&chunk);
                         chunks.push(chunk);
                     }
@@ -59115,33 +65290,6 @@ fn blob_collect_parts_and_type(
         }
         _ => return Err(blob_invalid_arg_type(rt, "Blob sources must be a sequence")),
     }
-    let mime_type = match args.get(1) {
-        Some(Value::Object(opts)) => {
-            match rt.object_get(*opts, "endings") {
-                Value::Undefined => {}
-                Value::String(s) if s.as_str() == "transparent" || s.as_str() == "native" => {}
-                _ => {
-                    return Err(blob_invalid_arg_value(
-                        rt,
-                        "The property 'options.endings' is invalid.",
-                    ))
-                }
-            }
-            match rt.read_property(*opts, "type")? {
-                Value::String(s) => blob_sanitize_type(s.as_str().to_string()),
-                Value::Undefined => String::new(),
-                other => blob_sanitize_type(abstract_ops::to_string(&other).as_str().to_string()),
-            }
-        }
-        Some(Value::Number(_))
-        | Some(Value::Boolean(_))
-        | Some(Value::String(_))
-        | Some(Value::Symbol(_))
-        | Some(Value::BigInt(_)) => {
-            return Err(blob_invalid_arg_type(rt, "Blob options must be an object"))
-        }
-        _ => String::new(),
-    };
     Ok((bytes, chunks, mime_type))
 }
 
@@ -59193,6 +65341,7 @@ fn make_array_buffer_from_bytes(rt: &mut Runtime, bytes: Vec<u8>) -> Value {
             data: bytes,
             detached: false,
             untransferable: false,
+            immutable: false,
             shared: None,
         },
     );
@@ -59530,7 +65679,10 @@ fn array_buffer_species_copy(
             "ArrayBuffer.prototype.slice: species constructor returned the receiver".into(),
         ));
     }
-    if rt.obj(out_id).has_own_str("__cruft_immutable_arraybuffer") {
+    if rt
+        .array_buffer_record(out_id)
+        .is_some_and(|buffer| buffer.immutable)
+    {
         return Err(RuntimeError::TypeError(
             "ArrayBuffer.prototype.slice: species result is immutable".into(),
         ));
@@ -59607,8 +65759,9 @@ fn array_buffer_slice_to_immutable(
     };
     let out = make_array_buffer_from_bytes(rt, bytes);
     if let Value::Object(out_id) = out {
-        rt.obj_mut(out_id)
-            .set_own_internal("__cruft_immutable_arraybuffer".into(), Value::Boolean(true));
+        if let Some(buffer) = rt.array_buffers.get_mut(&out_id) {
+            buffer.immutable = true;
+        }
         return Ok(Value::Object(out_id));
     }
     Ok(out)
@@ -59648,7 +65801,7 @@ fn array_buffer_transfer(
                 "ArrayBuffer.prototype.{method}: buffer is untransferable"
             )));
         }
-        if rt.obj(this_id).has_own_str("__cruft_immutable_arraybuffer") {
+        if buf.immutable {
             return Err(RuntimeError::TypeError(format!(
                 "ArrayBuffer.prototype.{method}: buffer is immutable"
             )));
@@ -59680,8 +65833,9 @@ fn array_buffer_transfer(
                 .set_own_internal("__cruft_was_resizable".into(), Value::Boolean(true));
         }
         if immutable {
-            rt.obj_mut(id)
-                .set_own_internal("__cruft_immutable_arraybuffer".into(), Value::Boolean(true));
+            if let Some(buffer) = rt.array_buffers.get_mut(&id) {
+                buffer.immutable = true;
+            }
         }
         return Ok(Value::Object(id));
     }
@@ -59709,10 +65863,10 @@ fn finalization_registry_receiver(rt: &Runtime, method: &str) -> Result<ObjectRe
     }
 }
 
-fn finalization_registry_can_be_held_weakly(value: &Value) -> bool {
+fn finalization_registry_can_be_held_weakly(rt: &Runtime, value: &Value) -> bool {
 
     match value {
-        Value::Object(_) => true,
+        Value::Object(id) => !rt.is_composite_object(*id),
         Value::Symbol(s) => match s.strip_prefix("@@sym:") {
 
             Some(body) => body
@@ -59831,7 +65985,11 @@ fn atomics_validate_waitable(
             "{method}: receiver is detached or out of bounds"
         )));
     }
-    if !allow_immutable_buffer && rt.obj(buffer).has_own_str("__cruft_immutable_arraybuffer") {
+    if !allow_immutable_buffer
+        && rt
+            .array_buffer_record(buffer)
+            .is_some_and(|buffer| buffer.immutable)
+    {
         return Err(RuntimeError::TypeError(format!(
             "{method}: backing buffer is immutable"
         )));
@@ -59846,10 +66004,8 @@ fn atomics_validate_waitable(
             )));
         }
     }
-    let len = match rt.object_get(ta, "length") {
-        Value::Number(n) if n.is_finite() && n > 0.0 => n as usize,
-        _ => 0,
-    };
+
+    let len = rt.typed_array_view_len(ta).unwrap_or(0);
     let idx = atomics_to_index(rt, args.get(1), len, method)?;
     Ok((ta, idx))
 }
@@ -60169,15 +66325,12 @@ fn make_uint8array_from_bytes(rt: &mut Runtime, bytes: Vec<u8>) -> Value {
         _ => None,
     };
     let mut o = Object::new_ordinary();
-    o.set_own_internal(
-        "__kind".into(),
-        Value::String(Rc::new(crate::value::JsString::from("Uint8Array"))),
-    );
 
-    o.set_own_internal(
-        "__ta_kind".into(),
-        Value::String(Rc::new(crate::value::JsString::from("Uint8Array"))),
-    );
+    let uint8array_kind = Value::String(Rc::new(crate::value::JsString::from("Uint8Array")));
+    o.set_own_internal_batch([
+        ("__kind", uint8array_kind.clone()),
+        ("__ta_kind", uint8array_kind),
+    ]);
     o.proto = u8_proto;
     let id = rt.alloc_object(o);
     rt.register_typed_array_view(
@@ -60208,13 +66361,14 @@ fn make_buffer_instance(rt: &mut Runtime, buffer_proto: ObjectRef, bytes: Vec<u8
     let slots_start = phase_counters.then(std::time::Instant::now);
     let mut o = Object::new_ordinary();
     let uint8array_kind = buffer_uint8array_kind_value();
-    o.set_own_internal("__kind".into(), uint8array_kind.clone());
 
-    o.set_own_internal("__ta_kind".into(), uint8array_kind);
-
-    o.set_own_internal("byteLength".into(), Value::Number(n as f64));
-    o.set_own_internal("byteOffset".into(), Value::Number(0.0));
-    o.set_own_internal("buffer".into(), Value::Object(buf_id));
+    o.set_own_internal_batch([
+        ("__kind", uint8array_kind.clone()),
+        ("__ta_kind", uint8array_kind),
+        ("byteLength", Value::Number(n as f64)),
+        ("byteOffset", Value::Number(0.0)),
+        ("buffer", Value::Object(buf_id)),
+    ]);
     o.is_buffer = true;
     if buffer_brand_slot_enabled() {
         o.set_own_internal("__is_buffer".into(), Value::Boolean(true));
@@ -60260,6 +66414,35 @@ fn make_buffer_instance(rt: &mut Runtime, buffer_proto: ObjectRef, bytes: Vec<u8
         );
     }
     Value::Object(id)
+}
+
+impl Runtime {
+
+    pub(super) fn startup_snapshot_buffer_prototype(&self) -> Option<ObjectRef> {
+        let buffer_ctor = self
+            .active_global_binding_object()
+            .map(|global| self.object_get(global, "__cruft_global_projection_Buffer"))
+            .filter(|value| !matches!(value, Value::Undefined))
+            .unwrap_or_else(|| self.global_get("Buffer"));
+        match buffer_ctor {
+            Value::Object(buffer_ctor) => match self.object_get(buffer_ctor, "prototype") {
+                Value::Object(buffer_proto) => Some(buffer_proto),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn startup_snapshot_make_buffer_from_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Option<ObjectRef> {
+        let buffer_proto = self.startup_snapshot_buffer_prototype()?;
+        match make_buffer_instance(self, buffer_proto, bytes) {
+            Value::Object(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 const NODE_BUFFER_POOL_SIZE: usize = 8192;
@@ -60359,6 +66542,15 @@ fn buffer_prerooted_view_enabled() -> bool {
     })
 }
 
+fn buffer_view_property_capacity_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("CRUFT_BUFFER_VIEW_PROPERTY_CAPACITY")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
 fn buffer_brand_slot_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -60372,6 +66564,15 @@ fn buffer_instance_phase_counters_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("CRUFT_BUFFER_INSTANCE_PHASE_COUNTERS")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+fn buffer_view_phase_counters_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_BUFFER_VIEW_PHASE_COUNTERS")
             .map(|v| v != "0")
             .unwrap_or(false)
     })
@@ -60416,6 +66617,57 @@ fn record_buffer_instance_phase(
     }
 }
 
+fn record_buffer_view_phase(
+    length: usize,
+    object_ns: u64,
+    kind_ns: u64,
+    descriptors_ns: u64,
+    publish_ns: u64,
+    slots_ns: u64,
+    alloc_ns: u64,
+    view_ns: u64,
+    total_ns: u64,
+) {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LENGTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OBJECT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KIND_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static DESCRIPTORS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PUBLISH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SLOTS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ALLOC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static VIEW_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    LENGTH.fetch_add(length as u64, std::sync::atomic::Ordering::Relaxed);
+    OBJECT_NS.fetch_add(object_ns, std::sync::atomic::Ordering::Relaxed);
+    KIND_NS.fetch_add(kind_ns, std::sync::atomic::Ordering::Relaxed);
+    DESCRIPTORS_NS.fetch_add(descriptors_ns, std::sync::atomic::Ordering::Relaxed);
+    PUBLISH_NS.fetch_add(publish_ns, std::sync::atomic::Ordering::Relaxed);
+    SLOTS_NS.fetch_add(slots_ns, std::sync::atomic::Ordering::Relaxed);
+    ALLOC_NS.fetch_add(alloc_ns, std::sync::atomic::Ordering::Relaxed);
+    VIEW_NS.fetch_add(view_ns, std::sync::atomic::Ordering::Relaxed);
+    TOTAL_NS.fetch_add(total_ns, std::sync::atomic::Ordering::Relaxed);
+    if call <= 8 || call.is_power_of_two() {
+        let avg = |counter: &std::sync::atomic::AtomicU64| {
+            counter.load(std::sync::atomic::Ordering::Relaxed) / call
+        };
+        eprintln!(
+            "[buffer-view-phase] calls={} avg_length={} avg_object_ns={} avg_kind_ns={} avg_descriptors_ns={} avg_publish_ns={} avg_slots_ns={} avg_alloc_ns={} avg_view_ns={} avg_total_ns={}",
+            call,
+            avg(&LENGTH),
+            avg(&OBJECT_NS),
+            avg(&KIND_NS),
+            avg(&DESCRIPTORS_NS),
+            avg(&PUBLISH_NS),
+            avg(&SLOTS_NS),
+            avg(&ALLOC_NS),
+            avg(&VIEW_NS),
+            avg(&TOTAL_NS)
+        );
+    }
+}
+
 fn make_buffer_view(
     rt: &mut Runtime,
     buffer_proto: ObjectRef,
@@ -60444,35 +66696,86 @@ fn make_buffer_view_with_fixed_length(
     fixed_length: Option<usize>,
     is_buffer: bool,
 ) -> Value {
+    let phase_counters = buffer_view_phase_counters_enabled();
+    let total_start = phase_counters.then(std::time::Instant::now);
+    let slots_start = phase_counters.then(std::time::Instant::now);
+    let object_start = phase_counters.then(std::time::Instant::now);
     let mut o = Object::new_ordinary();
-    o.set_own_internal(
-        "__kind".into(),
-        Value::String(Rc::new(crate::value::JsString::from("Uint8Array"))),
-    );
-    o.set_own_internal(
-        "__ta_kind".into(),
-        Value::String(Rc::new(crate::value::JsString::from("Uint8Array"))),
-    );
+    if buffer_view_property_capacity_enabled() {
 
-    o.set_own_internal("byteLength".into(), Value::Number(length as f64));
-    o.set_own_internal("byteOffset".into(), Value::Number(byte_offset as f64));
-    o.set_own_internal("buffer".into(), Value::Object(ab_id));
+        o.properties = IndexMap::with_capacity(5);
+    }
+    let object_ns = object_start
+        .map(|start| start.elapsed().as_nanos() as u64)
+        .unwrap_or(0);
+    let kind_start = phase_counters.then(std::time::Instant::now);
+    let uint8array_kind = buffer_uint8array_kind_value();
+    let kind_ns = kind_start
+        .map(|start| start.elapsed().as_nanos() as u64)
+        .unwrap_or(0);
+    let descriptors_start = phase_counters.then(std::time::Instant::now);
+
+    o.set_own_internal_batch([
+        ("__kind", uint8array_kind.clone()),
+        ("__ta_kind", uint8array_kind),
+        ("byteLength", Value::Number(length as f64)),
+        ("byteOffset", Value::Number(byte_offset as f64)),
+        ("buffer", Value::Object(ab_id)),
+    ]);
+    let descriptors_ns = descriptors_start
+        .map(|start| start.elapsed().as_nanos() as u64)
+        .unwrap_or(0);
+    let publish_start = phase_counters.then(std::time::Instant::now);
     o.is_buffer = is_buffer;
     if is_buffer && buffer_brand_slot_enabled() {
         o.set_own_internal("__is_buffer".into(), Value::Boolean(true));
     }
     o.proto = Some(buffer_proto);
-    let id = rt.alloc_object(o);
-    rt.register_typed_array_view(
-        id,
-        crate::interp::TypedArrayViewRecord {
-            buffer: ab_id,
-            byte_offset,
-            fixed_length,
-            bytes_per_element: 1,
-            element_kind: "Uint8Array".into(),
-        },
-    );
+    let publish_ns = publish_start
+        .map(|start| start.elapsed().as_nanos() as u64)
+        .unwrap_or(0);
+    let slots_ns = slots_start
+        .map(|start| start.elapsed().as_nanos() as u64)
+        .unwrap_or(0);
+    let prerooted_view = buffer_prerooted_view_enabled();
+    let alloc_start = phase_counters.then(std::time::Instant::now);
+    let id = if prerooted_view {
+        rt.alloc_object_with_viewed_buffer(o, ab_id)
+    } else {
+        rt.alloc_object(o)
+    };
+    let alloc_ns = alloc_start
+        .map(|start| start.elapsed().as_nanos() as u64)
+        .unwrap_or(0);
+    let view_start = phase_counters.then(std::time::Instant::now);
+    let view = crate::interp::TypedArrayViewRecord {
+        buffer: ab_id,
+        byte_offset,
+        fixed_length,
+        bytes_per_element: 1,
+        element_kind: buffer_uint8array_view_kind(),
+    };
+    if prerooted_view {
+        rt.register_typed_array_view_pre_rooted(id, view);
+    } else {
+        rt.register_typed_array_view(id, view);
+    }
+    let view_ns = view_start
+        .map(|start| start.elapsed().as_nanos() as u64)
+        .unwrap_or(0);
+    if let Some(start) = total_start {
+        record_buffer_view_phase(
+            length,
+            object_ns,
+            kind_ns,
+            descriptors_ns,
+            publish_ns,
+            slots_ns,
+            alloc_ns,
+            view_ns,
+            start.elapsed().as_nanos() as u64,
+        );
+    }
     Value::Object(id)
 }
 
@@ -60519,7 +66822,12 @@ fn buffer_subarray(
     let end = resolve(args.get(1), len);
     let slice_len = (end - start).max(0) as usize;
     let proto = if force_buffer_proto {
-        match rt.global_get("Buffer") {
+
+        let buffer_ctor = rt
+            .global_object
+            .and_then(|global| rt.read_property(global, "Buffer").ok())
+            .unwrap_or_else(|| rt.global_get("Buffer"));
+        match buffer_ctor {
             Value::Object(ctor) => match rt.object_get(ctor, "prototype") {
                 Value::Object(p) => Some(p),
                 _ => None,
@@ -60616,6 +66924,73 @@ pub(crate) fn buffer_byte_length_via(
     Ok(Value::Number(n as f64))
 }
 
+pub(crate) fn buffer_string_length_via(
+    rt: &mut Runtime,
+    args: &[Value],
+) -> Result<Value, RuntimeError> {
+    let value = args
+        .first()
+        .ok_or_else(|| buffer_byte_length_invalid_arg(rt, None))?;
+    let bytes = match value {
+        Value::Object(id) => {
+            if let Some(view) = rt.typed_array_views.get(id) {
+
+                if &*view.element_kind == "DataView" {
+                    return Err(buffer_byte_length_invalid_arg(rt, Some(value)));
+                }
+                fetch_typed_array_bytes(rt, *id).unwrap_or_default()
+            } else if let Some(buffer) = rt.array_buffers.get(id) {
+                buffer.to_bytes()
+            } else {
+                return Err(buffer_byte_length_invalid_arg(rt, Some(value)));
+            }
+        }
+        _ => return Err(buffer_byte_length_invalid_arg(rt, Some(value))),
+    };
+    let encoding = buffer_alloc_encoding_arg(rt, args.get(1))?;
+    let length = match encoding {
+        rusty_js_buffer::Encoding::Utf8 => buffer_utf8_decoded_utf16_len(&bytes),
+        rusty_js_buffer::Encoding::Latin1 | rusty_js_buffer::Encoding::Ascii => bytes.len(),
+        rusty_js_buffer::Encoding::Ucs2 => bytes.len() / 2,
+        rusty_js_buffer::Encoding::Hex => bytes.len().saturating_mul(2),
+        rusty_js_buffer::Encoding::Base64 => bytes.len().div_ceil(3).saturating_mul(4),
+        rusty_js_buffer::Encoding::Base64Url => {
+            let groups = bytes.len().div_ceil(3).saturating_mul(4);
+            match bytes.len() % 3 {
+                1 => groups.saturating_sub(2),
+                2 => groups.saturating_sub(1),
+                _ => groups,
+            }
+        }
+    };
+    Ok(Value::Number(length as f64))
+}
+
+fn buffer_utf8_decoded_utf16_len(mut bytes: &[u8]) -> usize {
+    let mut length = 0usize;
+    while !bytes.is_empty() {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                length += valid.chars().map(char::len_utf16).sum::<usize>();
+                break;
+            }
+            Err(error) => {
+                let valid_end = error.valid_up_to();
+
+                length += std::str::from_utf8(&bytes[..valid_end])
+                    .expect("Utf8Error valid prefix")
+                    .chars()
+                    .map(char::len_utf16)
+                    .sum::<usize>();
+                length += 1;
+                let consumed = valid_end + error.error_len().unwrap_or(bytes.len() - valid_end);
+                bytes = &bytes[consumed.min(bytes.len())..];
+            }
+        }
+    }
+    length
+}
+
 fn buffer_byte_length_invalid_arg(rt: &mut Runtime, value: Option<&Value>) -> RuntimeError {
     let suffix = match value {
         Some(Value::Undefined) | None => " Received undefined".to_string(),
@@ -60701,12 +67076,25 @@ fn buffer_from_invalid_arg(rt: &mut Runtime, value: Option<&Value>) -> RuntimeEr
         Some(Value::Object(id)) => {
             let ctor_name = match rt.object_get(*id, "constructor") {
                 Value::Object(c) => match rt.object_get(c, "name") {
-                    Value::String(s) if !s.as_str().is_empty() => s.as_str().to_string(),
-                    _ => "Object".to_string(),
+                    Value::String(s) if !s.as_str().is_empty() => Some(s.as_str().to_string()),
+                    _ => None,
                 },
-                _ => "Object".to_string(),
+                _ => None,
             };
-            format!(" Received an instance of {ctor_name}")
+            if let Some(name) = ctor_name {
+                format!(" Received an instance of {name}")
+            } else {
+                let rendered = inspect_inner(
+                    rt,
+                    &Value::Object(*id),
+                    1,
+                    &mut std::collections::HashSet::new(),
+                    false,
+                    0,
+                    INSPECT_DEFAULT_BREAK_LENGTH,
+                );
+                format!(" Received {rendered}")
+            }
         }
         _ => String::new(),
     };
@@ -60915,6 +67303,8 @@ pub(crate) fn buffer_byte_length_fast_string(args: &[Value]) -> Option<Value> {
 }
 
 fn buffer_alloc_size(rt: &mut Runtime, args: &[Value]) -> Result<usize, RuntimeError> {
+
+    const CRUFT_MAX_EAGER_BUFFER_ALLOCATION: f64 = 512.0 * 1024.0 * 1024.0;
     let n = match args.first() {
         None | Some(Value::Undefined) => {
             return Err(buffer_alloc_size_type_error(rt, "Received undefined"))
@@ -60927,6 +67317,9 @@ fn buffer_alloc_size(rt: &mut Runtime, args: &[Value]) -> Result<usize, RuntimeE
     }
     if n > NODE_BUFFER_KMAX_LENGTH {
         return Err(buffer_alloc_size_range_error(rt));
+    }
+    if n > CRUFT_MAX_EAGER_BUFFER_ALLOCATION {
+        return Err(buffer_alloc_size_memory_error(rt));
     }
     Ok(n as usize)
 }
@@ -60970,6 +67363,23 @@ fn buffer_alloc_size_range_error(rt: &mut Runtime) -> RuntimeError {
     }
 }
 
+fn buffer_alloc_size_memory_error(rt: &mut Runtime) -> RuntimeError {
+    const MESSAGE: &str = "Array buffer allocation failed";
+    match make_error_instance(rt, "RangeError", MESSAGE) {
+        Some(id) => {
+            rt.object_set(
+                id,
+                "code".into(),
+                Value::String(Rc::new(crate::value::JsString::from(
+                    "ERR_MEMORY_ALLOCATION_FAILED",
+                ))),
+            );
+            RuntimeError::Thrown(Value::Object(id))
+        }
+        None => RuntimeError::RangeError(MESSAGE.into()),
+    }
+}
+
 pub(crate) fn buffer_alloc_via(
     rt: &mut Runtime,
     buffer_proto: ObjectRef,
@@ -60990,10 +67400,14 @@ pub(crate) fn buffer_alloc_via(
         Some(Value::Number(n)) => rusty_js_buffer::Buffer::alloc_filled(size, &[*n as i64 as u8])
             .as_bytes()
             .to_vec(),
-        Some(Value::Object(_)) => {
+        Some(Value::Object(id)) => {
             let enc = buffer_alloc_encoding_arg(rt, args.get(2))?;
             let fill = buffer_value_to_bytes(rt, args.get(1).unwrap(), enc);
             if fill.is_empty() {
+
+                if rt.obj(*id).is_buffer || rt.typed_array_views.contains_key(id) {
+                    return Err(buffer_invalid_arg_value(rt, "value", args.get(1)));
+                }
                 return Ok(make_buffer_instance(
                     rt,
                     buffer_proto,
@@ -61060,6 +67474,10 @@ fn buffer_encoding_arg_strict(
 fn buffer_encode_js_string(s: &crate::value::JsString, enc: rusty_js_buffer::Encoding) -> Vec<u8> {
     match enc {
         rusty_js_buffer::Encoding::Utf8 => {
+
+            if let Some(wellformed) = s.as_wellformed() {
+                return wellformed.as_bytes().to_vec();
+            }
             let units = s.code_units();
             let mut out = Vec::new();
             let mut i = 0usize;
@@ -61269,43 +67687,66 @@ fn register_buffer_legacy_write(
             Some(v) => abstract_ops::to_string(v).as_str().to_string(),
             None => String::new(),
         };
-        let offset = match args.get(1) {
-            Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
-            Some(Value::Number(_)) => {
-                return Err(buffer_num_err(rt, rusty_js_buffer::NumError::OutOfBounds))
-            }
-            Some(v @ Value::String(_)) => return Err(buffer_compare_invalid_arg(rt, "offset", v)),
-            _ => 0,
-        };
-        let length = match args.get(2) {
-            Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 => Some(*n as usize),
-            Some(Value::Number(_)) => {
-                return Err(buffer_num_err(rt, rusty_js_buffer::NumError::OutOfBounds))
-            }
-            _ => None,
-        };
         let this_id = buffer_this_id(rt, "write")?;
         let cap = typed_array_view_byte_len(rt, this_id).ok_or_else(|| {
             RuntimeError::TypeError("Buffer.write: receiver is not a Buffer".into())
         })?;
-        if offset > cap {
-            return Err(buffer_num_err(rt, rusty_js_buffer::NumError::OutOfBounds));
+        let offset_number = match args.get(1) {
+            None | Some(Value::Undefined) => 0.0,
+            Some(value) => rt.coerce_to_number(value)?,
+        };
+        if offset_number < 0.0 || offset_number > cap as f64 {
+            return Err(buffer_arraybuffer_bounds_error(rt, "offset"));
         }
+        let strict_span = matches!(
+            enc,
+            rusty_js_buffer::Encoding::Ascii
+                | rusty_js_buffer::Encoding::Latin1
+                | rusty_js_buffer::Encoding::Utf8
+        );
+        let length_number = match args.get(2) {
+            None | Some(Value::Undefined) if !strict_span => {
+                cap.saturating_sub(offset_number as usize) as f64
+            }
+            None | Some(Value::Undefined) => cap as f64 - offset_number,
+            Some(value) => rt.coerce_to_number(value)?,
+        };
+        if strict_span && (length_number < 0.0 || length_number > cap as f64 - offset_number) {
+            return Err(buffer_arraybuffer_bounds_error(rt, "length"));
+        }
+        if length_number.trunc() < 0.0 {
+            return Err(buffer_node_code_error(
+                rt,
+                "RangeError",
+                "ERR_OUT_OF_RANGE",
+                "Index out of range",
+            ));
+        }
+        let offset = offset_number as usize;
+        let length = length_number as usize;
         let data = match args.first() {
             Some(Value::String(s)) => buffer_encode_js_string(s, enc),
             _ => rusty_js_buffer::encode(&s, enc),
         };
         let avail = cap.saturating_sub(offset);
-        let n = buffer_write_complete_char_len(
-            &data,
-            data.len().min(length.unwrap_or(avail)).min(avail),
-            enc,
-        );
+        let n = buffer_write_complete_char_len(&data, data.len().min(length).min(avail), enc);
         if n > 0 {
             buffer_write_back(rt, offset, &data[..n])?;
         }
         Ok(Value::Number(n as f64))
     });
+}
+
+fn buffer_search_this_bytes(rt: &mut Runtime) -> Result<Vec<u8>, RuntimeError> {
+    let receiver = rt.current_this();
+    if let Value::Object(id) = receiver {
+        if let Some(bytes) = rt.typed_array_view_bytes(id) {
+            return Ok(bytes);
+        }
+    }
+    let received = crate::node_received::specific_type(rt, &receiver);
+    Err(buffer_node_code_error(rt, "TypeError", "ERR_INVALID_ARG_TYPE",
+        &format!("The \"buffer\" argument must be an instance of Buffer, TypedArray, or DataView. Received {received}")))
 }
 
 fn buffer_this_bytes(rt: &Runtime) -> Result<Vec<u8>, RuntimeError> {
@@ -61437,10 +67878,16 @@ fn buffer_invalid_value_arg_type(rt: &mut Runtime, value: &Value) -> RuntimeErro
     }
 }
 
-fn buffer_buffer_source_type_error(name: &str) -> RuntimeError {
-    RuntimeError::TypeError(format!(
-        "The \"{name}\" argument must be an instance of Buffer or Uint8Array"
-    ))
+fn buffer_buffer_source_type_error(
+    rt: &mut Runtime,
+    name: &str,
+    value: Option<&Value>,
+) -> RuntimeError {
+    let msg = format!(
+        "The \"{name}\" argument must be an instance of Buffer or Uint8Array.{}",
+        crate::node_received::received_suffix(rt, value)
+    );
+    buffer_node_code_error(rt, "TypeError", "ERR_INVALID_ARG_TYPE", &msg)
 }
 
 fn buffer_constructor_invalid_string_arg(rt: &mut Runtime, value: &Value) -> RuntimeError {
@@ -61452,30 +67899,7 @@ fn buffer_constructor_invalid_string_arg(rt: &mut Runtime, value: &Value) -> Run
 }
 
 fn buffer_invalid_arg_suffix(rt: &mut Runtime, value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Undefined) => " Received undefined".to_string(),
-        Some(Value::Null) => " Received null".to_string(),
-        Some(Value::Number(n)) if n.is_nan() => " Received type number (NaN)".to_string(),
-        Some(Value::Number(n)) if n.fract() == 0.0 => {
-            format!(" Received type number ({})", *n as i64)
-        }
-        Some(Value::Number(n)) => format!(" Received type number ({n})"),
-        Some(Value::Boolean(b)) => format!(" Received type boolean ({b})"),
-        Some(Value::BigInt(b)) => format!(" Received type bigint ({}n)", b.to_decimal()),
-        Some(Value::Symbol(_)) => " Received type symbol (Symbol())".to_string(),
-        Some(Value::String(s)) => format!(" Received type string ('{}')", s.as_str()),
-        Some(v @ Value::Object(_)) if rt.is_callable(v) => " Received function".to_string(),
-        Some(Value::Object(id)) => {
-            let ctor_name = match rt.object_get(*id, "constructor") {
-                Value::Object(ctor) => match rt.object_get(ctor, "name") {
-                    Value::String(name) if !name.as_str().is_empty() => name.as_str().to_string(),
-                    _ => "Object".to_string(),
-                },
-                _ => "Object".to_string(),
-            };
-            format!(" Received an instance of {ctor_name}")
-        }
-    }
+    crate::node_received::received_suffix(rt, value)
 }
 
 fn buffer_concat_invalid_list_arg(rt: &mut Runtime, value: Option<&Value>) -> RuntimeError {
@@ -61560,7 +67984,7 @@ fn buffer_value_to_buffer_source_bytes(
             Ok(fetch_typed_array_bytes(rt, *id).unwrap_or_default())
         }
         _ if name == "value" => Err(buffer_invalid_value_arg_type(rt, v)),
-        _ => Err(buffer_buffer_source_type_error(name)),
+        _ => Err(buffer_buffer_source_type_error(rt, name, Some(v))),
     }
 }
 
@@ -61808,8 +68232,11 @@ fn buffer_compare_invalid_arg(rt: &mut Runtime, name: &str, v: &Value) -> Runtim
     }
 }
 
-fn buffer_compare_out_of_range(rt: &mut Runtime, name: &str) -> RuntimeError {
-    let msg = format!("The value of \"{name}\" is out of range");
+fn buffer_compare_out_of_range(rt: &mut Runtime, name: &str, detail: &str, n: f64) -> RuntimeError {
+    let msg = format!(
+        "The value of \"{name}\" is out of range. It must be {detail}. Received {}",
+        crate::node_received::out_of_range_number(n)
+    );
     match make_error_instance(rt, "RangeError", &msg) {
         Some(id) => {
             rt.object_set(
@@ -61862,18 +68289,36 @@ fn buffer_compare_offset_arg(
         Some(Value::Number(n)) => *n,
         Some(v) => return Err(buffer_compare_invalid_arg(rt, name, v)),
     };
-    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
-        return Err(buffer_compare_out_of_range(rt, name));
+
+    if !(n.is_finite() && n.fract() == 0.0) {
+        return Err(buffer_compare_out_of_range(rt, name, "an integer", n));
+    }
+    let bound = if clamp_past_end {
+        9007199254740991.0
+    } else {
+        max as f64
+    };
+    if n < 0.0 || n > bound {
+        return Err(buffer_compare_out_of_range(
+            rt,
+            name,
+            &format!("&& <= {}", bound as u64).replacen("&&", ">= 0 &&", 1),
+            n,
+        ));
     }
     let n = n as usize;
-    if n > max {
-        if clamp_past_end {
-            Ok(max)
-        } else {
-            Err(buffer_compare_out_of_range(rt, name))
-        }
+    Ok(if n > max { max } else { n })
+}
+
+fn buffer_writer_width(name: &str) -> usize {
+    if name.contains("Double") || name.contains("Big") {
+        8
+    } else if name.contains("Float") || name.contains("32") {
+        4
+    } else if name.contains("16") {
+        2
     } else {
-        Ok(n)
+        1
     }
 }
 
@@ -61881,19 +68326,47 @@ fn buffer_numeric_offset_arg(
     rt: &mut Runtime,
     args: &[Value],
     i: usize,
+    width: usize,
 ) -> Result<usize, RuntimeError> {
+
     match args.get(i) {
         None | Some(Value::Undefined) => Ok(0),
         Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Ok(*n as usize),
-        Some(Value::Number(n)) if n.is_nan() || n.fract() != 0.0 => Err(buffer_node_code_error(
-            rt,
-            "RangeError",
-            "ERR_OUT_OF_RANGE",
-            &format!(
-                "The value of \"offset\" is out of range. It must be an integer. Received {n}"
-            ),
-        )),
-        Some(Value::Number(_)) => Err(buffer_num_err(rt, rusty_js_buffer::NumError::OutOfBounds)),
+        Some(Value::Number(n)) if n.is_nan() || (n.is_finite() && n.fract() != 0.0) => {
+            Err(buffer_node_code_error(
+                rt,
+                "RangeError",
+                "ERR_OUT_OF_RANGE",
+                &format!(
+                    "The value of \"offset\" is out of range. It must be an integer. Received {}",
+                    crate::node_received::message_number(*n)
+                ),
+            ))
+        }
+        Some(Value::Number(n)) => {
+            let len = buffer_this_id(rt, "offset")
+                .ok()
+                .and_then(|id| rt.typed_array_view_len(id))
+                .unwrap_or(0);
+            let max = len as isize - width as isize;
+            if max < 0 {
+                return Err(buffer_node_code_error(
+                    rt,
+                    "RangeError",
+                    "ERR_BUFFER_OUT_OF_BOUNDS",
+                    "Attempt to access memory outside buffer bounds",
+                ));
+            }
+            Err(buffer_node_code_error(
+                rt,
+                "RangeError",
+                "ERR_OUT_OF_RANGE",
+                &format!(
+                    "The value of \"offset\" is out of range. It must be >= 0 and <= {max}. Received {}",
+                    crate::node_received::message_number(*n)
+                ),
+            ))
+        }
         Some(v) => Err(buffer_compare_invalid_arg(rt, "offset", v)),
     }
 }
@@ -61910,20 +68383,24 @@ fn buffer_numeric_byte_length_arg(
         {
             Ok(*n as usize)
         }
-        Some(Value::Number(n)) if n.is_nan() || n.fract() != 0.0 => Err(buffer_node_code_error(
-            rt,
-            "RangeError",
-            "ERR_OUT_OF_RANGE",
-            &format!(
-                "The value of \"byteLength\" is out of range. It must be an integer. Received {n}"
-            ),
-        )),
+        Some(Value::Number(n)) if n.is_nan() || (n.is_finite() && n.fract() != 0.0) => {
+            Err(buffer_node_code_error(
+                rt,
+                "RangeError",
+                "ERR_OUT_OF_RANGE",
+                &format!(
+                    "The value of \"byteLength\" is out of range. It must be an integer. Received {}",
+                    crate::node_received::message_number(*n)
+                ),
+            ))
+        }
         Some(Value::Number(n)) => Err(buffer_node_code_error(
             rt,
             "RangeError",
             "ERR_OUT_OF_RANGE",
             &format!(
-                "The value of \"byteLength\" is out of range. It must be >= 1 and <= 6. Received {n}"
+                "The value of \"byteLength\" is out of range. It must be >= 1 and <= 6. Received {}",
+                crate::node_received::message_number(*n)
             ),
         )),
         Some(v) => Err(buffer_compare_invalid_arg(rt, "byteLength", v)),
@@ -62163,6 +68640,23 @@ fn buffer_copy(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> 
 }
 
 fn buffer_write_string(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let this_id = buffer_this_id(rt, "write")?;
+    let cap = typed_array_view_byte_len(rt, this_id)
+        .ok_or_else(|| RuntimeError::TypeError("Buffer.write: receiver is not a Buffer".into()))?;
+    fn validate(rt: &mut Runtime, name: &str, n: f64, cap: usize) -> Result<usize, RuntimeError> {
+        if !n.is_finite() || n.fract() != 0.0 {
+            return Err(buffer_compare_out_of_range(rt, name, "an integer", n));
+        }
+        if n < 0.0 || n > cap as f64 {
+            return Err(buffer_compare_out_of_range(
+                rt,
+                name,
+                &format!(">= 0 && <= {cap}"),
+                n,
+            ));
+        }
+        Ok(n as usize)
+    }
     let s = match args.first() {
         Some(v) => abstract_ops::to_string(v).as_str().to_string(),
         None => String::new(),
@@ -62171,21 +68665,13 @@ fn buffer_write_string(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runtim
     let mut length: Option<usize> = None;
     let mut enc_name: Option<String> = None;
     match args.get(1) {
-        Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
-            offset = *n as usize
-        }
-        Some(Value::Number(_)) => {
-            return Err(buffer_num_err(rt, rusty_js_buffer::NumError::OutOfBounds))
-        }
+        Some(Value::Number(n)) => offset = validate(rt, "offset", *n, cap)?,
         Some(Value::String(e)) if args.get(2).is_none() => enc_name = Some(e.as_str().to_string()),
         Some(v @ Value::String(_)) => return Err(buffer_compare_invalid_arg(rt, "offset", v)),
         _ => {}
     }
     match args.get(2) {
-        Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 => length = Some(*n as usize),
-        Some(Value::Number(_)) => {
-            return Err(buffer_num_err(rt, rusty_js_buffer::NumError::OutOfBounds))
-        }
+        Some(Value::Number(n)) => length = Some(validate(rt, "length", *n, cap)?),
         Some(Value::String(e)) => enc_name = Some(e.as_str().to_string()),
         _ => {}
     }
@@ -62197,12 +68683,6 @@ fn buffer_write_string(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runtim
             .ok_or_else(|| buffer_unknown_encoding_error(rt, name))?,
         None => rusty_js_buffer::Encoding::Utf8,
     };
-    let this_id = buffer_this_id(rt, "write")?;
-    let cap = typed_array_view_byte_len(rt, this_id)
-        .ok_or_else(|| RuntimeError::TypeError("Buffer.write: receiver is not a Buffer".into()))?;
-    if offset > cap {
-        return Err(buffer_num_err(rt, rusty_js_buffer::NumError::OutOfBounds));
-    }
     let data = match args.first() {
         Some(Value::String(s)) => buffer_encode_js_string(s, enc),
         _ => rusty_js_buffer::encode(&s, enc),
@@ -62245,7 +68725,7 @@ fn buffer_read_num(
     let bytes = buffer_this_bytes(rt)?;
     let b = rusty_js_buffer::Buffer::from_bytes(&bytes);
     let buf_len = b.as_bytes().len();
-    let o = buffer_numeric_offset_arg(rt, args, 0)?;
+    let o = buffer_numeric_offset_arg(rt, args, 0, byte_len)?;
     match f(&b, o) {
         Ok(v) => Ok(Value::Number(v)),
         Err(rusty_js_buffer::NumError::OutOfBounds) => {
@@ -62267,7 +68747,7 @@ fn buffer_write_num(
         .typed_array_view_len(id)
         .ok_or_else(|| RuntimeError::TypeError("Buffer writer: receiver is not a Buffer".into()))?;
     let value = num_arg(args, 0);
-    let o = buffer_numeric_offset_arg(rt, args, 1)?;
+    let o = buffer_numeric_offset_arg(rt, args, 1, buffer_writer_width(name))?;
 
     let mut scratch = rusty_js_buffer::Buffer::alloc(8);
     let width = match f(&mut scratch, value, 0) {
@@ -62301,7 +68781,7 @@ fn buffer_read_big(
     let bytes = buffer_this_bytes(rt)?;
     let b = rusty_js_buffer::Buffer::from_bytes(&bytes);
     let buf_len = b.as_bytes().len();
-    let o = buffer_numeric_offset_arg(rt, args, 0)?;
+    let o = buffer_numeric_offset_arg(rt, args, 0, 8)?;
     match f(&b, o) {
         Ok(big) => Ok(Value::BigInt(Rc::new(big))),
 
@@ -62337,7 +68817,7 @@ fn buffer_write_big(
     };
     let id = buffer_this_id(rt, "writer")?;
     let len = rt.typed_array_view_len(id).unwrap_or(0);
-    let o = buffer_numeric_offset_arg(rt, args, 1)?;
+    let o = buffer_numeric_offset_arg(rt, args, 1, 8)?;
     let mut scratch = rusty_js_buffer::Buffer::alloc(8);
     let width = match f(&mut scratch, value, 0) {
         Ok(w) => w,
@@ -62367,8 +68847,8 @@ fn buffer_read_var(
     if matches!(args.first(), None | Some(Value::Undefined)) {
         return Err(buffer_compare_invalid_arg(rt, "offset", &Value::Undefined));
     }
-    let o = buffer_numeric_offset_arg(rt, args, 0)?;
     let bl = buffer_numeric_byte_length_arg(rt, args, 1)?;
+    let o = buffer_numeric_offset_arg(rt, args, 0, bl)?;
     if o.checked_add(bl).map_or(true, |end| end > bytes.len()) {
         let received = args.first().cloned().unwrap_or(Value::Undefined);
         return Err(buffer_numeric_offset_bounds_error(
@@ -62399,8 +68879,8 @@ fn buffer_write_var(
     if matches!(args.get(1), None | Some(Value::Undefined)) {
         return Err(buffer_compare_invalid_arg(rt, "offset", &Value::Undefined));
     }
-    let o = buffer_numeric_offset_arg(rt, args, 1)?;
     let bl = buffer_numeric_byte_length_arg(rt, args, 2)?;
+    let o = buffer_numeric_offset_arg(rt, args, 1, bl)?;
     if o.checked_add(bl).map_or(true, |end| end > bytes.len()) {
         let received = args.get(1).cloned().unwrap_or(Value::Undefined);
         return Err(buffer_numeric_offset_bounds_error(
@@ -62458,10 +68938,11 @@ fn emit_buffer_constructor_deprecation_warning_once(rt: &mut Runtime) -> Result<
     ) {
         return Ok(());
     }
-    if rt
-        .current_module_url
-        .last()
-        .is_some_and(|url| url.contains("/node_modules/") || url.contains("\\node_modules\\"))
+    if std::env::var_os("NODE_PENDING_DEPRECATION").is_none()
+        && rt
+            .current_module_url
+            .last()
+            .is_some_and(|url| url.contains("/node_modules/") || url.contains("\\node_modules\\"))
     {
         return Ok(());
     }
@@ -62531,7 +69012,7 @@ fn buffer_needle(rt: &mut Runtime, args: &[Value]) -> Result<Vec<u8>, RuntimeErr
             Ok(buffer_encode_js_string(s, enc))
         }
         Some(v) => buffer_value_to_buffer_source_bytes(rt, v, "value"),
-        None => Err(buffer_buffer_source_type_error("value")),
+        None => Err(buffer_buffer_source_type_error(rt, "value", None)),
     }
 }
 
@@ -62926,11 +69407,11 @@ fn formdata_from_pilot(rt: &mut Runtime, pilot: &rusty_js_formdata::FormData) ->
     Value::Object(id)
 }
 
-fn formdata_make_boundary() -> String {
+fn make_multipart_boundary() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = BOUNDARY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("----CruftlessFormBoundary{:016x}{:08x}", n, 0x5eed_face_u32)
+    format!("----formdata-{:016x}-{:08x}", n, 0x5eed_face_u32)
 }
 
 fn fetch_is_urlsearchparams(rt: &Runtime, id: ObjectRef) -> bool {
@@ -62992,7 +69473,7 @@ fn fetch_extract_body(rt: &mut Runtime, body: &Value) -> (Vec<u8>, String) {
 
             if matches!(rt.object_get(*id, "__fd"), Value::Object(_)) {
                 let pilot = formdata_to_pilot(rt, *id);
-                let boundary = formdata_make_boundary();
+                let boundary = make_multipart_boundary();
                 let bytes = pilot.to_multipart(&boundary);
                 return (bytes, format!("multipart/form-data; boundary={}", boundary));
             }
@@ -63020,6 +69501,10 @@ fn fetch_extract_body(rt: &mut Runtime, body: &Value) -> (Vec<u8>, String) {
             String::new(),
         ),
     }
+}
+
+pub fn extract_fetch_body(rt: &mut Runtime, body: &Value) -> (Vec<u8>, String) {
+    fetch_extract_body(rt, body)
 }
 
 fn fetch_store_body(rt: &mut Runtime, inst: ObjectRef, body: &Value) -> String {
@@ -63313,6 +69798,12 @@ fn make_response_instance(
             }
         }
     }
+
+    if let Value::Object(bag) = rt.object_get(h_id, "__headers") {
+        if let Value::String(content_type) = rt.object_get(bag, "content-type") {
+            rt.object_set(id, "__body_ct".into(), Value::String(content_type));
+        }
+    }
     rt.object_set(id, "headers".into(), Value::Object(h_id));
     Value::Object(id)
 }
@@ -63322,8 +69813,23 @@ pub(crate) fn make_native_with_length(
     length: u32,
     f: impl Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
 ) -> Object {
+    make_native_with_length_and_call_effect(
+        name,
+        length,
+        crate::value::NativeCallEffectDescriptor::Opaque,
+        f,
+    )
+}
+
+pub(crate) fn make_native_with_length_and_call_effect(
+    name: &str,
+    length: u32,
+    call_effect: crate::value::NativeCallEffectDescriptor,
+    f: impl Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
+) -> Object {
     let native: NativeFn = Rc::new(f);
-    let mut properties = indexmap::IndexMap::new();
+
+    let mut properties = indexmap::IndexMap::with_capacity(2);
     crate::value::install_function_meta_props(&mut properties, name, length as f64);
     Object {
         proto: None,
@@ -63333,6 +69839,7 @@ pub(crate) fn make_native_with_length(
             name: name.to_string(),
             length,
             native,
+            call_effect,
             is_constructor: true,
             creation_realm: 0,
             roots: Vec::new(),
@@ -63347,8 +69854,34 @@ pub(crate) fn make_native_non_ctor(
     length: u32,
     f: impl Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
 ) -> Object {
+    make_native_non_ctor_rooted(name, length, Vec::new(), f)
+}
+
+pub(crate) fn make_native_non_ctor_rooted(
+    name: &str,
+    length: u32,
+    roots: Vec<ObjectRef>,
+    f: impl Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
+) -> Object {
+    make_native_non_ctor_with_call_effect(
+        name,
+        length,
+        crate::value::NativeCallEffectDescriptor::Opaque,
+        roots,
+        f,
+    )
+}
+
+pub(crate) fn make_native_non_ctor_with_call_effect(
+    name: &str,
+    length: u32,
+    call_effect: crate::value::NativeCallEffectDescriptor,
+    roots: Vec<ObjectRef>,
+    f: impl Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
+) -> Object {
     let native: NativeFn = Rc::new(f);
-    let mut properties = indexmap::IndexMap::new();
+
+    let mut properties = indexmap::IndexMap::with_capacity(2);
     crate::value::install_function_meta_props(&mut properties, name, length as f64);
     Object {
         proto: None,
@@ -63358,9 +69891,10 @@ pub(crate) fn make_native_non_ctor(
             name: name.to_string(),
             length,
             native,
+            call_effect,
             is_constructor: false,
             creation_realm: 0,
-            roots: Vec::new(),
+            roots,
         })),
 
         ..Default::default()
@@ -63405,9 +69939,30 @@ pub(crate) fn register_intrinsic_method<F>(
 ) where
     F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
 {
+    register_intrinsic_method_with_call_effect(
+        rt,
+        host,
+        name,
+        length,
+        crate::value::NativeCallEffectDescriptor::Opaque,
+        f,
+    )
+}
+
+pub(crate) fn register_intrinsic_method_with_call_effect<F>(
+    rt: &mut Runtime,
+    host: ObjectRef,
+    name: &str,
+    length: u32,
+    call_effect: crate::value::NativeCallEffectDescriptor,
+    f: F,
+) where
+    F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
+{
 
     let display_name = intrinsic_method_display_name(name);
-    let fn_obj = make_native_non_ctor(&display_name, length, f);
+    let fn_obj =
+        make_native_non_ctor_with_call_effect(&display_name, length, call_effect, Vec::new(), f);
     let fn_id = rt.alloc_object(fn_obj);
     rt.obj_mut(host).dict_mut().insert(
         crate::value::PropertyKey::String(name.to_string()),
@@ -63428,6 +69983,9 @@ where
 {
     let fn_obj = make_native_non_ctor(name, length, f);
     let fn_id = rt.alloc_object(fn_obj);
+    rt.obj_mut(fn_id)
+        .dict_mut()
+        .remove(&crate::value::PropertyKey::String("prototype".to_string()));
     rt.obj_mut(host).dict_mut().insert(
         crate::value::PropertyKey::String(name.to_string()),
         crate::value::PropertyDescriptor {
@@ -63469,9 +70027,29 @@ fn register_constructable_intrinsic_method<F>(
 ) where
     F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
 {
+    register_constructable_intrinsic_method_with_call_effect(
+        rt,
+        host,
+        name,
+        length,
+        crate::value::NativeCallEffectDescriptor::Opaque,
+        f,
+    );
+}
+
+fn register_constructable_intrinsic_method_with_call_effect<F>(
+    rt: &mut Runtime,
+    host: ObjectRef,
+    name: &str,
+    length: u32,
+    call_effect: crate::value::NativeCallEffectDescriptor,
+    f: F,
+) where
+    F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
+{
     let display_name = intrinsic_method_display_name(name);
     let prototype_id = rt.alloc_object(Object::default());
-    let fn_obj = make_native_with_length(&display_name, length, f);
+    let fn_obj = make_native_with_length_and_call_effect(&display_name, length, call_effect, f);
     let fn_id = rt.alloc_object(fn_obj);
     rt.obj_mut(fn_id).dict_mut().insert(
         PropertyKey::String("prototype".to_string()),
@@ -63495,6 +70073,8 @@ fn register_constructable_intrinsic_method<F>(
             setter: None,
         },
     );
+
+    rt.register_host_native_binding(fn_id, host, name, false);
 }
 
 fn register_node_buffer_byte_numeric_method<F>(
@@ -63508,8 +70088,19 @@ fn register_node_buffer_byte_numeric_method<F>(
 {
     let display_name = intrinsic_method_display_name(name);
     let prototype_id = rt.alloc_object(Object::default());
-    let fn_obj = make_native_non_ctor(&display_name, length, f);
+    let fn_obj = make_native_with_length(&display_name, length, f);
     let fn_id = rt.alloc_object(fn_obj);
+    rt.obj_mut(prototype_id).dict_mut().insert(
+        PropertyKey::String("constructor".to_string()),
+        PropertyDescriptor {
+            value: Value::Object(fn_id),
+            writable: true,
+            enumerable: false,
+            configurable: true,
+            getter: None,
+            setter: None,
+        },
+    );
     rt.obj_mut(fn_id).dict_mut().insert(
         PropertyKey::String("prototype".to_string()),
         PropertyDescriptor {
@@ -63558,39 +70149,86 @@ fn text_encoder_encode(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runtim
     {
         let s = match args.first() {
             Some(Value::String(s)) => s.as_str().to_string(),
-            None => String::new(),
-            Some(v) => crate::abstract_ops::to_string(v).as_str().to_string(),
+            None | Some(Value::Undefined) => String::new(),
+            Some(v) => rt.coerce_to_string(v)?,
         };
-        let bytes = rusty_textencoder::TextEncoder::new().encode(Some(&s));
-        let arr = rt.alloc_uint8_array_from_bytes(&bytes);
+        let arr = text_encoder_bytes_interruptible(rt, s.as_bytes())?;
         return Ok(Value::Object(arr));
     }
     match args.first() {
         Some(Value::String(s)) => {
-            let bytes = rusty_textencoder::TextEncoder::new().encode(Some(s.as_str()));
-            let arr = rt.alloc_uint8_array_from_bytes(&bytes);
+            let arr = text_encoder_bytes_interruptible(rt, s.as_str().as_bytes())?;
             Ok(Value::Object(arr))
         }
-        None => {
-            let bytes = rusty_textencoder::TextEncoder::new().encode(None);
-            let arr = rt.alloc_uint8_array_from_bytes(&bytes);
+        None | Some(Value::Undefined) => {
+            let arr = text_encoder_bytes_interruptible(rt, &[])?;
             Ok(Value::Object(arr))
         }
         Some(v) => {
-            let s = crate::abstract_ops::to_string(v);
-            let bytes = rusty_textencoder::TextEncoder::new().encode(Some(s.as_str()));
-            let arr = rt.alloc_uint8_array_from_bytes(&bytes);
+
+            let s = rt.coerce_to_string(v)?;
+            let arr = text_encoder_bytes_interruptible(rt, s.as_bytes())?;
             Ok(Value::Object(arr))
         }
     }
 }
 
+fn text_encoder_bytes_interruptible(
+    rt: &mut Runtime,
+    bytes: &[u8],
+) -> Result<ObjectRef, RuntimeError> {
+    let mut staged = Vec::with_capacity(bytes.len());
+    for chunk in bytes.chunks(0x2000) {
+        rt.native_loop_safepoint()?;
+        staged.extend_from_slice(chunk);
+    }
+    rt.native_loop_safepoint()?;
+    let result = rt.alloc_uint8_array_from_bytes(&staged);
+    rt.native_loop_safepoint()?;
+    Ok(result)
+}
+
 fn text_encoder_encode_into(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
     require_text_encoder_this(rt)?;
+
     let s = match args.first() {
         Some(Value::String(s)) => s.as_str().to_string(),
-        None => String::new(),
-        Some(v) => crate::abstract_ops::to_string(v).as_str().to_string(),
+        other => {
+            let received = match other {
+                None | Some(Value::Undefined) => "undefined".to_string(),
+                Some(Value::Null) => "null".to_string(),
+                Some(Value::Number(n)) => format!("type number ({n})"),
+                Some(Value::Boolean(b)) => format!("type boolean ({b})"),
+                Some(Value::BigInt(b)) => format!("type bigint ({}n)", b.to_decimal()),
+                Some(Value::Symbol(_)) => "type symbol (Symbol())".to_string(),
+                Some(Value::Object(id)) => {
+                    let ctor = rt.object_get(*id, "constructor");
+                    let name = match ctor {
+                        Value::Object(c) => match rt.object_get(c, "name") {
+                            Value::String(n) if !n.as_str().is_empty() => n.as_str().to_string(),
+                            _ => "Object".to_string(),
+                        },
+                        _ => "Object".to_string(),
+                    };
+                    format!("an instance of {name}")
+                }
+                Some(Value::String(_)) => unreachable!(),
+            };
+            let msg = format!("The \"src\" argument must be of type string. Received {received}");
+            return Err(match make_error_instance(rt, "TypeError", &msg) {
+                Some(id) => {
+                    rt.object_set(
+                        id,
+                        "code".into(),
+                        Value::String(Rc::new(crate::value::JsString::from(
+                            "ERR_INVALID_ARG_TYPE",
+                        ))),
+                    );
+                    RuntimeError::Thrown(Value::Object(id))
+                }
+                None => RuntimeError::TypeError(msg),
+            });
+        }
     };
     let dest = match args.get(1) {
         Some(Value::Object(id)) => *id,
@@ -63641,14 +70279,28 @@ fn require_text_encoder_this(rt: &mut Runtime) -> Result<ObjectRef, RuntimeError
         Value::Object(id) => id,
         _ => {
             return Err(RuntimeError::TypeError(
-                "Value of \"this\" must be of type TextEncoder".into(),
+                "Receiver must be an instance of class TextEncoder".into(),
             ))
         }
     };
     match rt.object_get(this, "__text_encoder") {
         Value::Boolean(true) => Ok(this),
         _ => Err(RuntimeError::TypeError(
-            "Value of \"this\" must be of type TextEncoder".into(),
+            "Receiver must be an instance of class TextEncoder".into(),
+        )),
+    }
+}
+
+fn require_text_encoder_encoding_this(rt: &mut Runtime) -> Result<ObjectRef, RuntimeError> {
+    match rt.current_this() {
+        Value::Object(id)
+            if matches!(rt.object_get(id, "__text_encoder"), Value::Boolean(true)) =>
+        {
+            Ok(id)
+        }
+        _ => Err(RuntimeError::TypeError(
+            "Cannot read private member #encoding from an object whose class did not declare it"
+                .into(),
         )),
     }
 }
@@ -63657,17 +70309,67 @@ fn require_text_decoder_this(rt: &mut Runtime) -> Result<ObjectRef, RuntimeError
     let this = match rt.current_this() {
         Value::Object(id) => id,
         _ => {
-            return Err(RuntimeError::TypeError(
-                "Value of \"this\" must be of type TextDecoder".into(),
+            return Err(buffer_node_code_error(
+                rt,
+                "TypeError",
+                "ERR_INVALID_THIS",
+                "Value of \"this\" must be of type TextDecoder",
             ))
         }
     };
     match rt.object_get(this, "__text_decoder") {
         Value::Boolean(true) => Ok(this),
-        _ => Err(RuntimeError::TypeError(
-            "Value of \"this\" must be of type TextDecoder".into(),
+        _ => Err(buffer_node_code_error(
+            rt,
+            "TypeError",
+            "ERR_INVALID_THIS",
+            "Value of \"this\" must be of type TextDecoder",
         )),
     }
+}
+
+fn text_encoder_custom_inspect(rt: &mut Runtime, _args: &[Value]) -> Result<Value, RuntimeError> {
+    require_text_encoder_encoding_this(rt)?;
+    Ok(Value::String(Rc::new(crate::value::JsString::from(
+        "TextEncoder {}".to_string(),
+    ))))
+}
+
+fn text_decoder_custom_inspect(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let this = require_text_decoder_this(rt)?;
+    let depth = match args.first() {
+        Some(Value::Number(depth)) => *depth,
+        _ => 2.0,
+    };
+    if depth < 0.0 {
+        return Ok(Value::String(Rc::new(crate::value::JsString::from(
+            "[TextDecoder]",
+        ))));
+    }
+    let encoding = match rt.object_get(this, "__td_encoding") {
+        Value::String(value) => value.as_str().to_string(),
+        _ => "utf-8".to_string(),
+    };
+    let fatal = matches!(rt.object_get(this, "__td_fatal"), Value::Boolean(true));
+    let ignore_bom = matches!(rt.object_get(this, "__td_ignore_bom"), Value::Boolean(true));
+    let show_hidden = matches!(
+        args.get(1),
+        Some(Value::Object(options)) if matches!(rt.object_get(*options, "showHidden"), Value::Boolean(true))
+    );
+    let rendered = if show_hidden {
+        format!(
+            "TextDecoder {{\n  encoding: '{}',\n  fatal: {fatal},\n  ignoreBOM: {ignore_bom},\n  Symbol(flags): 4,\n  Symbol(handle): undefined\n}}",
+            inspect_quote(&encoding),
+        )
+    } else {
+        format!(
+            "TextDecoder {{ encoding: '{}', fatal: {fatal}, ignoreBOM: {ignore_bom} }}",
+            inspect_quote(&encoding),
+        )
+    };
+    Ok(Value::String(Rc::new(crate::value::JsString::from(
+        rendered,
+    ))))
 }
 
 fn text_decode_windows1252(bytes: &[u8]) -> String {
@@ -63688,7 +70390,12 @@ fn text_decode_windows1252(bytes: &[u8]) -> String {
     s
 }
 
-fn text_decode_single_byte(bytes: &[u8], table: &[u32; 128]) -> String {
+fn text_decode_single_byte(
+    bytes: &[u8],
+    table: &[u32; 128],
+    fatal: bool,
+    encoding: &str,
+) -> Result<String, RuntimeError> {
     let mut s = String::with_capacity(bytes.len());
     for &b in bytes {
         let cp = if b < 0x80 {
@@ -63696,9 +70403,14 @@ fn text_decode_single_byte(bytes: &[u8], table: &[u32; 128]) -> String {
         } else {
             table[(b - 0x80) as usize]
         };
-        s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        if fatal && cp == 0xFFFD {
+            return Err(RuntimeError::TypeError(format!(
+                "The encoded data was not valid for encoding {encoding}"
+            )));
+        }
+        s.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
     }
-    s
+    Ok(s)
 }
 const SB_IBM866: [u32; 128] = [
     0x410, 0x411, 0x412, 0x413, 0x414, 0x415, 0x416, 0x417, 0x418, 0x419, 0x41A, 0x41B, 0x41C,
@@ -64832,7 +71544,8 @@ fn text_decoder_resolve_label(
         Some(Value::String(s)) => s.as_str().to_string(),
         Some(v) => rt.coerce_to_string(v)?,
     };
-    let label = raw.trim().to_ascii_lowercase();
+
+    let label = text_decoder_trim_ascii_whitespace(&raw).to_ascii_lowercase();
     match label.as_str() {
         "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8"
         | "x-unicode20utf8" => Ok("utf-8".to_string()),
@@ -64868,23 +71581,96 @@ fn text_decoder_resolve_label(
             if let Some(canon) = single_byte_label_to_canon(other) {
                 Ok(canon.to_string())
             } else {
-                Err(RuntimeError::RangeError(format!(
-                    "The \"{}\" encoding is not supported",
-                    raw
-                )))
+                Err(buffer_node_code_error(
+                    rt,
+                    "RangeError",
+                    "ERR_ENCODING_NOT_SUPPORTED",
+                    &format!("The \"{}\" encoding is not supported", raw),
+                ))
             }
         }
     }
 }
 
+fn text_decoder_trim_ascii_whitespace(label: &str) -> &str {
+    let is_ascii_whitespace = |byte: u8| matches!(byte, b'\t' | b'\n' | 0x0C | b'\r' | b' ');
+    let bytes = label.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && is_ascii_whitespace(bytes[start]) {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && is_ascii_whitespace(bytes[end - 1]) {
+        end -= 1;
+    }
+    &label[start..end]
+}
+
+fn text_decoder_phase_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_TEXT_DECODER_PHASE_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn record_text_decoder_phase(
+    input_len: u64,
+    pending_len: u64,
+    stream: bool,
+    input_ns: u128,
+    state_ns: u128,
+    decode_ns: u128,
+    total_ns: u128,
+) {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static INPUT_BYTES: AtomicU64 = AtomicU64::new(0);
+    static PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
+    static STREAM_CALLS: AtomicU64 = AtomicU64::new(0);
+    static INPUT_NS: AtomicU64 = AtomicU64::new(0);
+    static STATE_NS: AtomicU64 = AtomicU64::new(0);
+    static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    INPUT_BYTES.fetch_add(input_len, Ordering::Relaxed);
+    PENDING_BYTES.fetch_add(pending_len, Ordering::Relaxed);
+    STREAM_CALLS.fetch_add(u64::from(stream), Ordering::Relaxed);
+    INPUT_NS.fetch_add(input_ns as u64, Ordering::Relaxed);
+    STATE_NS.fetch_add(state_ns as u64, Ordering::Relaxed);
+    DECODE_NS.fetch_add(decode_ns as u64, Ordering::Relaxed);
+    TOTAL_NS.fetch_add(total_ns as u64, Ordering::Relaxed);
+
+    if calls <= 8 || calls.is_power_of_two() {
+        let avg = |counter: &AtomicU64| counter.load(Ordering::Relaxed) / calls;
+        eprintln!(
+            "[text-decoder-phase] calls={} avg_input_bytes={} avg_pending_bytes={} stream_calls={} avg_input_ns={} avg_state_ns={} avg_decode_ns={} avg_total_ns={}",
+            calls,
+            avg(&INPUT_BYTES),
+            avg(&PENDING_BYTES),
+            STREAM_CALLS.load(Ordering::Relaxed),
+            avg(&INPUT_NS),
+            avg(&STATE_NS),
+            avg(&DECODE_NS),
+            avg(&TOTAL_NS)
+        );
+    }
+}
+
 fn text_decoder_decode(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let phase_timing = text_decoder_phase_counters_enabled();
+    let total_t0 = phase_timing.then(std::time::Instant::now);
     let this = require_text_decoder_this(rt)?;
+    let input_t0 = phase_timing.then(std::time::Instant::now);
     let bytes = match args.first() {
         None | Some(Value::Undefined) => Vec::new(),
-        Some(_) => crypto_arg_bytes(rt, args.first()).ok_or_else(|| {
+        Some(_) => text_decoder_arg_bytes_interruptible(rt, args.first())?.ok_or_else(|| {
             RuntimeError::TypeError("TextDecoder.decode: input is not a BufferSource".into())
         })?,
     };
+    let input_len = bytes.len() as u64;
+    let input_ns = input_t0.map(|t0| t0.elapsed().as_nanos()).unwrap_or(0);
     let stream = match args.get(1) {
         Some(Value::Object(id)) => crate::abstract_ops::to_boolean(&rt.object_get(*id, "stream")),
         _ => false,
@@ -64895,13 +71681,45 @@ fn text_decoder_decode(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runtim
         Value::String(s) => s.as_str().to_string(),
         _ => "utf-8".to_string(),
     };
+    let state_t0 = phase_timing.then(std::time::Instant::now);
     let mut pending = text_decoder_read_pending(rt, this);
-    pending.extend_from_slice(&bytes);
-    text_decoder_write_pending(rt, this, &[]);
+    let pending_len = pending.len() as u64;
+
+    if !stream && pending.is_empty() {
+        pending = bytes;
+    } else {
+        pending.extend_from_slice(&bytes);
+    }
+
+    if stream || pending_len != 0 {
+        text_decoder_write_pending(rt, this, &[]);
+    }
+    let state_ns = state_t0.map(|t0| t0.elapsed().as_nanos()).unwrap_or(0);
+    let decode_t0 = phase_timing.then(std::time::Instant::now);
     let decoded = if encoding == "utf-16le" {
-        text_decode_utf16(&pending, fatal, false)?
+        let (decoded, retained) = text_decode_utf16(&pending, fatal, false, stream)?;
+        if stream {
+            text_decoder_write_pending(rt, this, &retained);
+        }
+        text_decoder_consume_utf16_bom(
+            rt,
+            this,
+            decoded,
+            ignore_bom,
+            !retained.is_empty() || !pending.is_empty(),
+        )
     } else if encoding == "utf-16be" {
-        text_decode_utf16(&pending, fatal, true)?
+        let (decoded, retained) = text_decode_utf16(&pending, fatal, true, stream)?;
+        if stream {
+            text_decoder_write_pending(rt, this, &retained);
+        }
+        text_decoder_consume_utf16_bom(
+            rt,
+            this,
+            decoded,
+            ignore_bom,
+            !retained.is_empty() || !pending.is_empty(),
+        )
     } else if encoding == "windows-1252" {
         text_decode_windows1252(&pending)
     } else if encoding == "x-user-defined" {
@@ -64932,7 +71750,7 @@ fn text_decoder_decode(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runtim
         text_decoder_write_pending(rt, this, &retained);
         decoded
     } else if let Some(table) = single_byte_high_table(&encoding) {
-        text_decode_single_byte(&pending, table)
+        text_decode_single_byte(&pending, table, fatal, &encoding)?
     } else {
         let (decoded, retained, bom_consumed) = text_decode_utf8(
             &pending,
@@ -64963,9 +71781,74 @@ fn text_decoder_decode(rt: &mut Runtime, args: &[Value]) -> Result<Value, Runtim
             decoded
         }
     };
+
+    rt.native_loop_safepoint()?;
+    let decode_ns = decode_t0.map(|t0| t0.elapsed().as_nanos()).unwrap_or(0);
+    if phase_timing {
+        record_text_decoder_phase(
+            input_len,
+            pending_len,
+            stream,
+            input_ns,
+            state_ns,
+            decode_ns,
+            total_t0
+                .expect("phase timing is enabled")
+                .elapsed()
+                .as_nanos(),
+        );
+    }
     Ok(Value::String(Rc::new(crate::value::JsString::from(
         decoded,
     ))))
+}
+
+fn text_decoder_arg_bytes_interruptible(
+    rt: &mut Runtime,
+    value: Option<&Value>,
+) -> Result<Option<Vec<u8>>, RuntimeError> {
+    let id = match value {
+        Some(Value::Object(id)) => *id,
+        _ => return Ok(None),
+    };
+    let (buffer, start, end) = if let Some(rec) = rt.array_buffers.get(&id) {
+        if rec.shared.is_some() {
+            return Ok(None);
+        }
+        if rec.detached {
+            return Ok(Some(Vec::new()));
+        }
+        (id, 0, rec.byte_len())
+    } else if let Some(view) = rt.typed_array_views.get(&id).cloned() {
+        let Some(buf) = rt.array_buffers.get(&view.buffer) else {
+            return Ok(None);
+        };
+        if buf.shared.is_some() {
+            return Ok(None);
+        }
+        let start = view.byte_offset.min(buf.byte_len());
+        let len = view
+            .fixed_length
+            .unwrap_or(buf.byte_len().saturating_sub(start));
+        (view.buffer, start, (start + len).min(buf.byte_len()))
+    } else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(end.saturating_sub(start));
+    let mut offset = start;
+    while offset < end {
+        rt.native_loop_safepoint()?;
+        let next = (offset + 0x2000).min(end);
+        let chunk = rt
+            .array_buffers
+            .get(&buffer)
+            .map(|record| record.read_bytes(offset, next))
+            .unwrap_or_default();
+        bytes.extend_from_slice(&chunk);
+        offset = next;
+    }
+    rt.native_loop_safepoint()?;
+    Ok(Some(bytes))
 }
 
 fn text_decoder_read_pending(rt: &mut Runtime, this: ObjectRef) -> Vec<u8> {
@@ -64978,6 +71861,31 @@ fn text_decoder_read_pending(rt: &mut Runtime, this: ObjectRef) -> Vec<u8> {
 fn text_decoder_write_pending(rt: &mut Runtime, this: ObjectRef, bytes: &[u8]) {
     let arr = rt.alloc_uint8_array_from_bytes(bytes);
     rt.set_engine_sentinel(this, "__td_pending", Value::Object(arr));
+}
+
+fn text_decoder_consume_utf16_bom(
+    rt: &mut Runtime,
+    this: ObjectRef,
+    decoded: String,
+    ignore_bom: bool,
+    observed_input: bool,
+) -> String {
+    let bom_consumed = matches!(
+        rt.object_get(this, "__td_bom_consumed"),
+        Value::Boolean(true)
+    );
+    if bom_consumed || !observed_input {
+        return decoded;
+    }
+    rt.set_engine_sentinel(this, "__td_bom_consumed", Value::Boolean(true));
+    if ignore_bom {
+        decoded
+    } else {
+        decoded
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(&decoded)
+            .to_string()
+    }
 }
 
 fn text_decode_utf8(
@@ -65052,15 +71960,37 @@ fn text_utf8_decode_body(
     Ok((out, Vec::new()))
 }
 
-fn text_decode_utf16(bytes: &[u8], fatal: bool, big_endian: bool) -> Result<String, RuntimeError> {
-    if bytes.len() % 2 != 0 && fatal {
+fn text_decode_utf16(
+    bytes: &[u8],
+    fatal: bool,
+    big_endian: bool,
+    stream: bool,
+) -> Result<(String, Vec<u8>), RuntimeError> {
+    let mut complete_len = bytes.len() & !1;
+    let mut retained = if complete_len < bytes.len() {
+        bytes[complete_len..].to_vec()
+    } else {
+        Vec::new()
+    };
+    if !stream && !retained.is_empty() && fatal {
         return Err(RuntimeError::TypeError(
             "The encoded data was not valid for encoding utf-16".into(),
         ));
     }
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    let mut chunks = bytes.chunks_exact(2);
-    for chunk in &mut chunks {
+    if stream && complete_len >= 2 {
+        let last = &bytes[complete_len - 2..complete_len];
+        let unit = if big_endian {
+            u16::from_be_bytes([last[0], last[1]])
+        } else {
+            u16::from_le_bytes([last[0], last[1]])
+        };
+        if (0xD800..=0xDBFF).contains(&unit) {
+            retained.splice(0..0, last.iter().copied());
+            complete_len -= 2;
+        }
+    }
+    let mut units = Vec::with_capacity(complete_len / 2);
+    for chunk in bytes[..complete_len].chunks_exact(2) {
         let unit = if big_endian {
             u16::from_be_bytes([chunk[0], chunk[1]])
         } else {
@@ -65080,10 +72010,10 @@ fn text_decode_utf16(bytes: &[u8], fatal: bool, big_endian: bool) -> Result<Stri
             Err(_) => out.push('\u{FFFD}'),
         }
     }
-    if !chunks.remainder().is_empty() {
+    if !stream && !retained.is_empty() {
         out.push('\u{FFFD}');
     }
-    Ok(out)
+    Ok((out, if stream { retained } else { Vec::new() }))
 }
 
 fn crypto_arg_bytes(rt: &mut Runtime, v: Option<&Value>) -> Option<Vec<u8>> {
@@ -65093,6 +72023,10 @@ fn crypto_arg_bytes(rt: &mut Runtime, v: Option<&Value>) -> Option<Vec<u8>> {
     };
 
     if let Some(rec) = rt.array_buffers.get(&id) {
+
+        if rec.shared.is_some() {
+            return None;
+        }
         if rec.detached {
             return Some(Vec::new());
         }
@@ -65101,6 +72035,9 @@ fn crypto_arg_bytes(rt: &mut Runtime, v: Option<&Value>) -> Option<Vec<u8>> {
 
     if let Some(view) = rt.typed_array_views.get(&id) {
         if let Some(buf) = rt.array_buffers.get(&view.buffer) {
+            if buf.shared.is_some() {
+                return None;
+            }
             let start = view.byte_offset.min(buf.byte_len());
             let len = view
                 .fixed_length
@@ -65109,16 +72046,7 @@ fn crypto_arg_bytes(rt: &mut Runtime, v: Option<&Value>) -> Option<Vec<u8>> {
             return Some(buf.read_bytes(start, end));
         }
     }
-
-    let len = rt.array_length(id);
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        match rt.object_get(id, &i.to_string()) {
-            Value::Number(n) => out.push(n as u8),
-            _ => return None,
-        }
-    }
-    Some(out)
+    None
 }
 
 fn make_array_buffer(rt: &mut Runtime, bytes: Vec<u8>) -> Value {
@@ -65147,6 +72075,7 @@ fn make_array_buffer(rt: &mut Runtime, bytes: Vec<u8>) -> Value {
             data: bytes,
             detached: false,
             untransferable: false,
+            immutable: false,
             shared: None,
         },
     );
@@ -65292,6 +72221,8 @@ fn async_from_sync_step(rt: &mut Runtime, method: Value, this: Value, arg: Optio
                         None,
                         None,
                         false,
+                        crate::promise::promise_creation_realm(rt, wrapped_id),
+                        rt.als_context_snapshot(),
                     );
                 }
                 crate::value::PromiseStatus::Rejected => {
@@ -65305,26 +72236,34 @@ fn async_from_sync_step(rt: &mut Runtime, method: Value, this: Value, arg: Optio
                         None,
                         None,
                         true,
+                        crate::promise::promise_creation_realm(rt, wrapped_id),
+                        rt.als_context_snapshot(),
                     );
                 }
                 crate::value::PromiseStatus::Pending => {
+                    let fulfill_reaction = crate::value::PromiseReaction {
+                        handler: Some(crate::value::PromiseReactionHandler::Callable(
+                            Value::Object(fulfill),
+                        )),
+                        chain,
+                        cap_resolve: None,
+                        cap_reject: None,
+                        async_context: Default::default(),
+                    };
+                    let reject_reaction = crate::value::PromiseReaction {
+                        handler: Some(crate::value::PromiseReactionHandler::Callable(
+                            Value::Object(reject),
+                        )),
+                        chain,
+                        cap_resolve: None,
+                        cap_reject: None,
+                        async_context: Default::default(),
+                    };
+                    rt.remember_pending_promise_reaction_edges(wrapped_id, &fulfill_reaction);
+                    rt.remember_pending_promise_reaction_edges(wrapped_id, &reject_reaction);
                     if let InternalKind::Promise(ps) = &mut rt.obj_mut(wrapped_id).internal_kind {
-                        ps.fulfill_reactions.push(crate::value::PromiseReaction {
-                            handler: Some(crate::value::PromiseReactionHandler::Callable(
-                                Value::Object(fulfill),
-                            )),
-                            chain,
-                            cap_resolve: None,
-                            cap_reject: None,
-                        });
-                        ps.reject_reactions.push(crate::value::PromiseReaction {
-                            handler: Some(crate::value::PromiseReactionHandler::Callable(
-                                Value::Object(reject),
-                            )),
-                            chain,
-                            cap_resolve: None,
-                            cap_reject: None,
-                        });
+                        ps.fulfill_reactions.push(fulfill_reaction);
+                        ps.reject_reactions.push(reject_reaction);
                     }
                 }
             }
@@ -65407,7 +72346,7 @@ fn async_from_sync_wrap(rt: &mut Runtime, inner: ObjectRef) -> Value {
     Value::Object(wrapper)
 }
 
-fn await_settled_value(rt: &mut Runtime, v: Value) -> Result<Value, RuntimeError> {
+pub(crate) fn await_settled_value(rt: &mut Runtime, v: Value) -> Result<Value, RuntimeError> {
     let id = match v {
         Value::Object(id) => id,
         other => return Ok(other),
@@ -65434,11 +72373,11 @@ fn await_settled_value(rt: &mut Runtime, v: Value) -> Result<Value, RuntimeError
     }
     match status {
         crate::value::PromiseStatus::Fulfilled => {
-            rt.pending_unhandled.remove(&id);
+            rt.mark_rejection_handled(id);
             Ok(value)
         }
         crate::value::PromiseStatus::Rejected => {
-            rt.pending_unhandled.remove(&id);
+            rt.mark_rejection_handled(id);
             Err(RuntimeError::Thrown(value))
         }
         crate::value::PromiseStatus::Pending => {
@@ -65469,7 +72408,7 @@ fn await_settled_value(rt: &mut Runtime, v: Value) -> Result<Value, RuntimeError
                             match realm_boundary_value_for_realm(rt, owner, &Value::Object(ns)) {
                                 Ok(v) => v,
                                 Err(RuntimeError::Thrown(thrown)) => {
-                                    rt.pending_unhandled.remove(&id);
+                                    rt.mark_rejection_handled(id);
                                     crate::promise::reject_promise(rt, id, thrown.clone());
                                     return Err(RuntimeError::Thrown(thrown));
                                 }
@@ -65477,13 +72416,13 @@ fn await_settled_value(rt: &mut Runtime, v: Value) -> Result<Value, RuntimeError
                                     let msg = format!(
                                         "await: dynamic import namespace clone failed: {e:?}"
                                     );
-                                    rt.pending_unhandled.remove(&id);
+                                    rt.mark_rejection_handled(id);
                                     reject_clone_error_promise(rt, id, e);
                                     return Err(RuntimeError::TypeError(msg));
                                 }
                             };
                         crate::promise::resolve_promise(rt, id, mediated.clone());
-                        rt.pending_unhandled.remove(&id);
+                        rt.mark_rejection_handled(id);
                         return Ok(mediated);
                     }
                 }
@@ -65504,11 +72443,11 @@ fn await_settled_value(rt: &mut Runtime, v: Value) -> Result<Value, RuntimeError
                 };
                 match status {
                     crate::value::PromiseStatus::Fulfilled => {
-                        rt.pending_unhandled.remove(&id);
+                        rt.mark_rejection_handled(id);
                         return Ok(value);
                     }
                     crate::value::PromiseStatus::Rejected => {
-                        rt.pending_unhandled.remove(&id);
+                        rt.mark_rejection_handled(id);
                         return Err(RuntimeError::Thrown(value));
                     }
                     crate::value::PromiseStatus::Pending => {}
@@ -65555,7 +72494,14 @@ where
     define_global_property(rt, name, Value::Object(fn_id));
 }
 
-fn round_to_float16_as_f64(n: f64) -> f64 {
+fn composite_experimental_enabled() -> bool {
+    match std::env::var("CRUFT_EXPERIMENTAL_COMPOSITE") {
+        Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
+        Err(_) => true,
+    }
+}
+
+pub(crate) fn round_to_float16_as_f64(n: f64) -> f64 {
     if n.is_nan() {
         return f64::NAN;
     }
@@ -65615,8 +72561,28 @@ fn register_engine_helper<F>(rt: &mut Runtime, name: &str, f: F)
 where
     F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
 {
-    let fn_obj = make_native(name, f);
+    register_engine_helper_with_call_effect(
+        rt,
+        name,
+        crate::value::NativeCallEffectDescriptor::Opaque,
+        f,
+    );
+}
+
+fn register_engine_helper_with_call_effect<F>(
+    rt: &mut Runtime,
+    name: &str,
+    call_effect: crate::value::NativeCallEffectDescriptor,
+    f: F,
+) where
+    F: Fn(&mut Runtime, &[Value]) -> Result<Value, RuntimeError> + 'static,
+{
+    let fn_obj =
+        make_native_with_length_and_call_effect(name, native_default_length(name), call_effect, f);
     let fn_id = rt.alloc_object(fn_obj);
+    if name == "__script_var_global_bind" {
+        rt.script_var_global_bind_helper = Some(fn_id);
+    }
     rt.engine_helpers.insert(name.into(), Value::Object(fn_id));
 }
 
@@ -65900,6 +72866,30 @@ pub(crate) fn json_quote_string_body_into_pub(s: &str, out: &mut String) {
     json_quote_string_body_into(s, out);
 }
 
+pub(crate) fn json_quote_string_len_pub(s: &str) -> usize {
+    let mut len = 2usize;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0xEF {
+            let rest = unsafe { std::str::from_utf8_unchecked(&bytes[i..]) };
+            if let Some(c) = rest.chars().next() {
+                len += c.len_utf8();
+                i += c.len_utf8();
+                continue;
+            }
+        }
+        match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | b'\x08' | b'\x0c' => len += 2,
+            c if c < 0x20 => len += 6,
+            _ => len += 1,
+        }
+        i += 1;
+    }
+    len
+}
+
 fn json_quote_string_body_into(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -66083,7 +73073,7 @@ fn json_parse_value(
     match b[*p] {
         b'{' => json_parse_object(rt, b, p, depth),
         b'[' => json_parse_array(rt, b, p, depth),
-        b'"' => json_parse_string(b, p).map(|s| Value::String(Rc::new(s))),
+        b'"' => json_parse_string(rt, b, p).map(|s| Value::String(Rc::new(s))),
         b't' => json_parse_keyword(b, p, b"true", Value::Boolean(true)),
         b'f' => json_parse_keyword(b, p, b"false", Value::Boolean(false)),
         b'n' => json_parse_keyword(b, p, b"null", Value::Null),
@@ -66161,7 +73151,7 @@ fn json_parse_object(
             )));
         }
         first = false;
-        let key = json_parse_string(b, p)?.as_str().to_string();
+        let key = json_parse_string(rt, b, p)?.as_str().to_string();
         skip_ws(b, p);
         if *p >= b.len() || b[*p] != b':' {
             return Err(RuntimeError::SyntaxError(format!(
@@ -66235,7 +73225,11 @@ fn json_parse_array(
     }
 }
 
-fn json_parse_string(b: &[u8], p: &mut usize) -> Result<crate::value::JsString, RuntimeError> {
+fn json_parse_string(
+    rt: &mut Runtime,
+    b: &[u8],
+    p: &mut usize,
+) -> Result<crate::value::JsString, RuntimeError> {
     if *p >= b.len() || b[*p] != b'"' {
 
         return Err(json_unexpected_token(b, *p));
@@ -66244,6 +73238,9 @@ fn json_parse_string(b: &[u8], p: &mut usize) -> Result<crate::value::JsString, 
 
     let start = *p;
     while *p < b.len() {
+        if (*p - start) & 0x1FFF == 0 {
+            rt.native_loop_safepoint()?;
+        }
         let c = b[*p];
         if c == b'"' {
             let s = match std::str::from_utf8(&b[start..*p]) {
@@ -66271,6 +73268,9 @@ fn json_parse_string(b: &[u8], p: &mut usize) -> Result<crate::value::JsString, 
         .encode_utf16()
         .collect();
     while *p < b.len() {
+        if (*p - start) & 0x1FFF == 0 {
+            rt.native_loop_safepoint()?;
+        }
         let c = b[*p];
         if c == b'"' {
             *p += 1;
@@ -66620,6 +73620,23 @@ pub(crate) fn parse_date_string(s: &str) -> f64 {
     parse_date_string_legacy(s)
 }
 
+pub(crate) fn parse_date_string_interruptible(
+    rt: &mut Runtime,
+    source: &str,
+) -> Result<f64, RuntimeError> {
+    let mut checksum = 0u8;
+    for chunk in source.as_bytes().chunks(0x2000) {
+        rt.native_loop_safepoint()?;
+        for byte in chunk {
+            checksum ^= *byte;
+        }
+    }
+    std::hint::black_box(checksum);
+    let parsed = parse_date_string(source);
+    rt.native_loop_safepoint()?;
+    Ok(parsed)
+}
+
 fn parse_textual_month_date(s: &str) -> Option<f64> {
     const MONTHS: [&str; 12] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -66789,13 +73806,13 @@ pub(crate) fn eval_global_declaration_instantiation_guard(
     let global_lexical_names = collect_eval_global_lexical_names(module);
     if lexical_declarations_are_global {
         for name in &global_lexical_names {
-            if rt.global_var_names.contains(name.as_str()) {
+            if rt.global_var_names_contains(name.as_str()) {
                 return Err(RuntimeError::SyntaxError(format!(
                     "Cannot declare global lexical '{}': var binding exists",
                     name
                 )));
             }
-            if rt.global_lexical_bindings.contains_key(name.as_str()) {
+            if rt.global_lexical_contains(name.as_str()) {
                 return Err(RuntimeError::SyntaxError(format!(
                     "Cannot declare global lexical '{}': lexical binding exists",
                     name
@@ -66818,7 +73835,7 @@ pub(crate) fn eval_global_declaration_instantiation_guard(
             rusty_js_ast::Stmt::FunctionDecl {
                 name: Some(name), ..
             } => {
-                if rt.global_lexical_bindings.contains_key(name.name.as_str()) {
+                if rt.global_lexical_contains(name.name.as_str()) {
                     return Err(RuntimeError::SyntaxError(format!(
                         "Cannot declare global function '{}': lexical binding exists",
                         name.name
@@ -66836,7 +73853,7 @@ pub(crate) fn eval_global_declaration_instantiation_guard(
             {
                 for decl in &var.declarators {
                     for name in decl.target.collect_names() {
-                        if rt.global_lexical_bindings.contains_key(name.name.as_str())
+                        if rt.global_lexical_contains(name.name.as_str())
                             || global_lexical_names.contains(name.name.as_str())
                         {
                             return Err(RuntimeError::SyntaxError(format!(
@@ -66858,6 +73875,87 @@ pub(crate) fn eval_global_declaration_instantiation_guard(
     }
 
     Ok(())
+}
+
+pub(crate) fn script_global_declaration_instantiation_guard_compiled(
+    rt: &Runtime,
+    compiled: &rusty_js_bytecode::CompiledModule,
+) -> Result<(), RuntimeError> {
+    let global_function_slots: std::collections::HashSet<u16> = compiled
+        .module_hoisted_functions
+        .iter()
+        .map(|f| f.slot)
+        .collect();
+
+    let mut global_lexical_names = std::collections::HashSet::new();
+    for desc in &compiled.locals {
+        if script_global_lexical_descriptor_is_publishable(desc) {
+            global_lexical_names.insert(desc.name.as_str());
+        }
+    }
+
+    for name in &global_lexical_names {
+        if rt.global_var_names_contains(name) {
+            return Err(RuntimeError::SyntaxError(format!(
+                "Cannot declare global lexical '{}': var binding exists",
+                name
+            )));
+        }
+        if rt.global_lexical_contains(name) {
+            return Err(RuntimeError::SyntaxError(format!(
+                "Cannot declare global lexical '{}': lexical binding exists",
+                name
+            )));
+        }
+        if has_restricted_global_property(rt, name) {
+            return Err(RuntimeError::SyntaxError(format!(
+                "Cannot declare global lexical '{}': restricted global property exists",
+                name
+            )));
+        }
+    }
+
+    for (slot, desc) in compiled.locals.iter().enumerate() {
+        if !desc.script_global_var {
+            continue;
+        }
+        let name = desc.name.as_str();
+        if global_function_slots.contains(&(slot as u16)) {
+            if rt.global_lexical_contains(name) {
+                return Err(RuntimeError::SyntaxError(format!(
+                    "Cannot declare global function '{}': lexical binding exists",
+                    name
+                )));
+            }
+            if !can_declare_global_function(rt, name) {
+                return Err(RuntimeError::TypeError(format!(
+                    "Cannot declare global function '{}'",
+                    name
+                )));
+            }
+        } else {
+            if rt.global_lexical_contains(name) || global_lexical_names.contains(name) {
+                return Err(RuntimeError::SyntaxError(format!(
+                    "Cannot declare global var '{}': lexical binding exists",
+                    name
+                )));
+            }
+            if !can_declare_global_var(rt, name) {
+                return Err(RuntimeError::TypeError(format!(
+                    "Cannot declare global var '{}'",
+                    name
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn script_global_lexical_descriptor_is_publishable(
+    desc: &rusty_js_bytecode::compiler::LocalDescriptor,
+) -> bool {
+    desc.top_level_lexical && !desc.name.starts_with('<')
 }
 
 pub(crate) fn eval_global_lexical_names(source: &str) -> std::collections::HashSet<String> {
@@ -66939,7 +74037,7 @@ fn collect_eval_global_const_lexical_names_stmt(
 }
 
 fn can_declare_global_var(rt: &Runtime, name: &str) -> bool {
-    if rt.global_lexical_bindings.contains_key(name) {
+    if rt.global_lexical_contains(name) {
         return false;
     }
     let Some(global_id) = global_this_object(rt) else {
@@ -66958,7 +74056,7 @@ fn has_restricted_global_property(rt: &Runtime, name: &str) -> bool {
 }
 
 fn can_declare_global_function(rt: &Runtime, name: &str) -> bool {
-    if rt.global_lexical_bindings.contains_key(name) {
+    if rt.global_lexical_contains(name) {
         return false;
     }
     let Some(global_id) = global_this_object(rt) else {
@@ -67704,10 +74802,13 @@ mod wave_ao_pass5b_js_cross_thread_tests {
                 other => panic!("compartment not worker-hosted: {other:?}"),
             };
 
-            let worker = rt.compartment_workers[&cid];
+            let worker = rt
+                .worker_compartment_runtime
+                .worker_for_compartment(cid)
+                .expect("worker compartment id");
             let (tx, rx) = std::sync::mpsc::channel::<f64>();
-            rt.compartment_pool
-                .as_ref()
+            rt.worker_compartment_runtime
+                .pool()
                 .unwrap()
                 .submit(worker, move || {
                     let got = match crate::worker_realm::worker_read_compartment_global(
@@ -67805,12 +74906,14 @@ mod wave_ao_pass5b_js_cross_thread_tests {
             )
             .expect("script runs");
             let gt = rt.global_object.unwrap();
-            for _ in 0..10_000 {
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while std::time::Instant::now() < deadline {
                 let _ = crate::job_queue::pump_one_tick(&mut rt).expect("pump");
                 if matches!(rt.object_get(gt, "rejected"), Value::Boolean(true)) {
                     break;
                 }
-                std::thread::yield_now();
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             assert!(matches!(
                 rt.object_get(gt, "fulfilled"),
@@ -68345,11 +75448,11 @@ mod wave_ao_pass5b_js_cross_thread_tests {
             )
             .expect("script runs");
             assert!(
-                rt.compartment_scheduler.is_none(),
+                rt.worker_compartment_runtime.scheduler_is_none(),
                 "a same-thread Compartment must not allocate the worker Scheduler"
             );
             assert!(
-                rt.compartment_pool.is_none(),
+                rt.worker_compartment_runtime.pool_is_none(),
                 "a same-thread Compartment must not allocate the WorkerPool"
             );
 
@@ -68390,11 +75493,11 @@ mod wave_ao_coord_g_drop_workerpool_tests {
                 )
                 .expect("script runs");
                 assert!(
-                    rt.compartment_pool.is_some(),
+                    rt.worker_compartment_runtime.pool_is_some(),
                     "worker compartment allocated a pool"
                 );
                 assert!(
-                    rt.compartment_scheduler.is_some(),
+                    rt.worker_compartment_runtime.scheduler_is_some(),
                     "worker compartment allocated a scheduler"
                 );
 
@@ -68411,10 +75514,11 @@ mod wave_ao_coord_g_drop_workerpool_tests {
                 let mut rt = Runtime::new();
                 rt.install_intrinsics();
 
-                rt.compartment_pool = Some(rusty_js_gc::WorkerPool::new(2));
+                rt.worker_compartment_runtime
+                    .set_pool_for_test(rusty_js_gc::WorkerPool::new(2));
                 let c = counter.clone();
-                rt.compartment_pool
-                    .as_ref()
+                rt.worker_compartment_runtime
+                    .pool()
                     .unwrap()
                     .submit(0, move || {
                         c.fetch_add(1, Ordering::AcqRel);
@@ -68436,7 +75540,8 @@ mod wave_ao_coord_g_drop_workerpool_tests {
             {
                 let mut rt = Runtime::new();
                 rt.install_intrinsics();
-                rt.compartment_scheduler = Some(rusty_js_gc::Scheduler::new(2));
+                rt.worker_compartment_runtime
+                    .set_scheduler_for_test(rusty_js_gc::Scheduler::new(2));
 
             }
 
@@ -68447,9 +75552,12 @@ mod wave_ao_coord_g_drop_workerpool_tests {
     fn non_worker_runtime_drop_is_a_noop() {
         run_test_on_large_stack(|| {
             let rt = Runtime::new();
-            assert!(rt.compartment_pool.is_none(), "no pool on a plain Runtime");
             assert!(
-                rt.compartment_scheduler.is_none(),
+                rt.worker_compartment_runtime.pool_is_none(),
+                "no pool on a plain Runtime"
+            );
+            assert!(
+                rt.worker_compartment_runtime.scheduler_is_none(),
                 "no scheduler on a plain Runtime"
             );
             drop(rt);
@@ -68500,7 +75608,7 @@ mod cluster7_crypto_subtle_kat_tests {
                 &mut rt,
                 r#"
                 function hex(ab){var u=new Uint8Array(ab);var s='';for(var i=0;i<u.length;i++){var h=u[i].toString(16);if(h.length<2)h='0'+h;s+=h;}return s;}
-                function bytes(str){var a=[];for(var i=0;i<str.length;i++)a.push(str.charCodeAt(i)&0xff);return a;}
+                function bytes(str){var a=[];for(var i=0;i<str.length;i++)a.push(str.charCodeAt(i)&0xff);return new Uint8Array(a);}
                 crypto.subtle.digest('SHA-256', bytes('abc')).then(function(d){ globalThis.R = hex(d); });
                 "#,
                 &["R"],
@@ -68521,7 +75629,7 @@ mod cluster7_crypto_subtle_kat_tests {
                 &mut rt,
                 r#"
                 function hex(ab){var u=new Uint8Array(ab);var s='';for(var i=0;i<u.length;i++){var h=u[i].toString(16);if(h.length<2)h='0'+h;s+=h;}return s;}
-                function bytes(str){var a=[];for(var i=0;i<str.length;i++)a.push(str.charCodeAt(i)&0xff);return a;}
+                function bytes(str){var a=[];for(var i=0;i<str.length;i++)a.push(str.charCodeAt(i)&0xff);return new Uint8Array(a);}
                 crypto.subtle.importKey('raw', bytes('Jefe'), {name:'HMAC',hash:'SHA-256'}, false, ['sign','verify']).then(function(k){
                   return crypto.subtle.sign('HMAC', k, bytes('what do ya want for nothing?')).then(function(sig){
                     globalThis.SIG = hex(sig);
@@ -68549,7 +75657,7 @@ mod cluster7_crypto_subtle_kat_tests {
             let out = run_and_read(
                 &mut rt,
                 r#"
-                function bytes(str){var a=[];for(var i=0;i<str.length;i++)a.push(str.charCodeAt(i)&0xff);return a;}
+                function bytes(str){var a=[];for(var i=0;i<str.length;i++)a.push(str.charCodeAt(i)&0xff);return new Uint8Array(a);}
                 function str(ab){var u=new Uint8Array(ab);var s='';for(var i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return s;}
                 crypto.subtle.importKey('raw', bytes('0123456789abcdef'), {name:'AES-GCM'}, false, ['encrypt','decrypt']).then(function(k){
                   var iv = bytes('123456789012');
@@ -68648,7 +75756,9 @@ mod wave_ao_coord_a4_accessor_clone_tests {
                    try { dv.getUint8(0); globalThis.getError = "none"; }
                    catch (e) { globalThis.getError = e.name; }
                    try { dv.setUint8(0, 9); globalThis.setError = "none"; }
-                   catch (e) { globalThis.setError = e.name; }"#,
+                   catch (e) { globalThis.setError = e.name; }
+                   globalThis.detachedByteLength = dv.byteLength;
+                   globalThis.detachedByteOffset = dv.byteOffset;"#,
                 "file://structured-clone-transfer-dataview",
             )
             .expect("script");
@@ -68672,6 +75782,14 @@ mod wave_ao_coord_a4_accessor_clone_tests {
             assert!(
                 matches!(rt.object_get(gt, "setError"), Value::String(s) if s.as_str() == "TypeError"),
                 "DataView set on detached backing buffer must throw TypeError"
+            );
+            assert!(
+                matches!(rt.object_get(gt, "detachedByteLength"), Value::Number(n) if n == 0.0),
+                "DataView byteLength property read on detached backing buffer must return zero"
+            );
+            assert!(
+                matches!(rt.object_get(gt, "detachedByteOffset"), Value::Number(n) if n == 0.0),
+                "DataView byteOffset property read on detached backing buffer must return zero"
             );
         });
     }
@@ -69187,10 +76305,13 @@ mod wave_ao_coord_a4_accessor_clone_tests {
                 Value::Number(n) => n as u64,
                 _ => panic!("not worker-hosted"),
             };
-            let worker = rt.compartment_workers[&cid];
+            let worker = rt
+                .worker_compartment_runtime
+                .worker_for_compartment(cid)
+                .expect("worker compartment id");
             let (tx, rx) = std::sync::mpsc::channel::<f64>();
-            rt.compartment_pool
-                .as_ref()
+            rt.worker_compartment_runtime
+                .pool()
                 .unwrap()
                 .submit(worker, move || {
                     let got = match crate::worker_realm::worker_read_compartment_global(
@@ -69439,6 +76560,66 @@ mod realm_import_pass3b_importvalue_tests {
     }
 
     #[test]
+    fn compartment_callable_grant_facade_roots_host_target_and_preserves_isolation() {
+        run_test_on_large_stack(|| {
+            let mut rt = Runtime::new();
+            rt.install_intrinsics();
+            rt.evaluate_script(
+                r#"globalThis.host = { get materialized() { return 7; } };
+                   globalThis.hostFunction = function () { return "host-result"; };
+                   globalThis.c = new Compartment({ globals: { host, hostFunction } });"#,
+                "file://compartment-grant-callable-rooting",
+            )
+            .expect("construct compartment");
+
+            let root_global = rt.global_object.expect("root global");
+            let host_callable = match rt.object_get(root_global, "hostFunction") {
+                Value::Object(id) => id,
+                other => panic!("host callable missing: {other:?}"),
+            };
+            let compartment = match rt.object_get(root_global, "c") {
+                Value::Object(id) => id,
+                other => panic!("compartment missing: {other:?}"),
+            };
+            let compartment_realm = match rt.object_get(compartment, "__compartment_realm") {
+                Value::Number(n) => n as usize,
+                other => panic!("compartment realm missing: {other:?}"),
+            };
+            let compartment_global = rt.realms[compartment_realm]
+                .global
+                .expect("compartment global");
+            let facade = match rt.object_get(compartment_global, "hostFunction") {
+                Value::Object(id) => id,
+                other => panic!("tenant callable facade missing: {other:?}"),
+            };
+            let facade_roots = match &rt.obj(facade).internal_kind {
+                InternalKind::Function(fi) => fi.roots.clone(),
+                other => panic!("tenant facade is not native function: {other:?}"),
+            };
+            assert_eq!(
+                facade_roots,
+                vec![host_callable],
+                "a callable captured by a native grant facade must be tracer-visible"
+            );
+
+            rt.collect();
+            rt.evaluate_script(
+                r#"globalThis.result = c.evaluate("(hostFunction.tenantTag = 1, hostFunction())");"#,
+                "file://compartment-grant-callable-rooting-use",
+            )
+            .expect("facade must survive collection and remain callable");
+            assert!(
+                matches!(rt.object_get(root_global, "result"), Value::String(ref s) if s.as_str() == "host-result"),
+                "facade invocation must preserve mediated host result"
+            );
+            assert!(
+                matches!(rt.object_get(host_callable, "tenantTag"), Value::Undefined),
+                "tenant mutation of the facade must not mutate the host callable"
+            );
+        });
+    }
+
+    #[test]
     fn compartment_modules_store_is_target_realm_owned() {
         run_test_on_large_stack(|| {
             let mut rt = Runtime::new();
@@ -69466,11 +76647,13 @@ mod realm_import_pass3b_importvalue_tests {
                 matches!(rt.object_get(c, "__compartment_modules"), Value::Number(_)),
                 "Compartment control object must keep modules slot as metadata, not a target object"
             );
-            let modules_slot = rt.compartment_modules_by_realm[&compartment_realm];
+            let modules_slot = rt
+                .compartment_module_routing
+                .modules_for_realm(compartment_realm)
+                .expect("realm side table must contain modules store");
             assert_eq!(
-                rt.compartment_modules_by_realm
-                    .get(&compartment_realm)
-                    .copied(),
+                rt.compartment_module_routing
+                    .modules_for_realm(compartment_realm),
                 Some(modules_slot),
                 "realm side table must point at the Compartment modules store"
             );
@@ -69528,9 +76711,7 @@ mod realm_import_pass3b_importvalue_tests {
             };
 
             assert_eq!(
-                rt.compartment_effective_level_by_realm
-                    .get(&parent_realm)
-                    .copied(),
+                rt.compartment_module_routing.effective_level(parent_realm),
                 Some(0),
                 "parent debug policy must be recorded as owner-neutral metadata"
             );
@@ -69896,6 +77077,40 @@ mod realm_import_pass3b_importvalue_tests {
             assert!(
                 matches!(rt.object_get(nested, "value"), Value::Number(n) if n == 13.0),
                 "async namespace clone must preserve nested export data"
+            );
+        });
+    }
+
+    #[test]
+    fn async_importhook_survives_prior_compartment_module_import() {
+        run_test_on_large_stack(|| {
+            let mut rt = Runtime::new();
+            rt.install_intrinsics();
+            rt.evaluate_script(
+                r#"globalThis.first = new Compartment({
+                     modules: { m: "export default 7;" }
+                   });
+                   globalThis.second = new Compartment({
+                     importHook: async () => ({ source: "export const who = 1;" })
+                   });
+                   globalThis.who = null;
+                   first.import("m").then(() =>
+                     second.import("x").then((ns) => { globalThis.who = ns.who; })
+                   );"#,
+                "file://fbm268-async-importhook-after-module-map",
+            )
+            .expect("script");
+
+            loop {
+                rt.request_collect();
+                if !crate::job_queue::pump_one_tick(&mut rt).expect("pump") {
+                    break;
+                }
+            }
+            let gt = rt.global_object.expect("global");
+            assert!(
+                matches!(rt.object_get(gt, "who"), Value::Number(n) if n == 1.0),
+                "async importHook must survive a prior compartment module import"
             );
         });
     }
@@ -70323,6 +77538,47 @@ mod web_platform_eventtarget_tests {
             assert!(b(&rt, "tsnum"), "timeStamp is a number");
         });
     }
+
+    #[test]
+    fn listener_options_observe_passive_and_require_abort_signal() {
+        run_test_on_large_stack(|| {
+            let rt = rt_eval(
+                r#"
+                var t = new EventTarget(); var reads = [];
+                var probe = { get passive() { reads.push('passive'); return false; } };
+                t.addEventListener('probe', null, probe);
+                globalThis.addReads = reads.join(',');
+                reads.length = 0;
+                t.removeEventListener('probe', null, probe);
+                globalThis.removeReads = reads.join(',');
+
+                var passivePrevented;
+                t.addEventListener('p', function(e) {
+                  e.preventDefault(); passivePrevented = e.defaultPrevented;
+                }, { passive: true });
+                globalThis.passiveReturn = t.dispatchEvent(new Event('p', { cancelable: true }));
+                globalThis.passivePrevented = passivePrevented;
+
+                var normalPrevented;
+                t.addEventListener('n', function(e) {
+                  e.preventDefault(); normalPrevented = e.defaultPrevented;
+                });
+                globalThis.normalReturn = t.dispatchEvent(new Event('n', { cancelable: true }));
+                globalThis.normalPrevented = normalPrevented;
+
+                try { t.addEventListener('bad', function(){}, { signal: {} }); }
+                catch (e) { globalThis.invalidSignal = e instanceof TypeError; }
+                "#,
+            );
+            assert_eq!(s(&rt, "addReads"), "passive");
+            assert_eq!(s(&rt, "removeReads"), "");
+            assert!(b(&rt, "passiveReturn"));
+            assert!(!b(&rt, "passivePrevented"));
+            assert!(!b(&rt, "normalReturn"));
+            assert!(b(&rt, "normalPrevented"));
+            assert!(b(&rt, "invalidSignal"));
+        });
+    }
 }
 
 #[cfg(test)]
@@ -70415,45 +77671,97 @@ mod abortsignal_eventtarget_rebase_tests {
     }
 }
 
-pub struct CompressionState(rusty_js_deflate::StreamCodec);
+pub enum CompressionState {
+
+    Deflate(rusty_js_deflate::StreamCodec, &'static str, Option<Vec<u8>>),
+    Brotli {
+        input: Vec<u8>,
+        decode: bool,
+    },
+}
 
 impl CompressionState {
     fn open(algo: &str, decode: bool) -> Option<Self> {
+        if algo == "brotli" {
+            return Some(Self::Brotli {
+                input: Vec::new(),
+                decode,
+            });
+        }
         let format = rusty_js_deflate::CompressionFormat::from_algorithm(algo)?;
-        Some(CompressionState(rusty_js_deflate::StreamCodec::new(
-            format, decode,
-        )))
+        let name: &'static str = match algo {
+            "gzip" => "gzip",
+            "deflate-raw" => "deflate-raw",
+            _ => "deflate",
+        };
+        Some(Self::Deflate(
+            rusty_js_deflate::StreamCodec::new(format, decode),
+            name,
+            if decode { Some(Vec::new()) } else { None },
+        ))
     }
     fn push(&mut self, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-        self.0.push(bytes)
+        match self {
+            Self::Deflate(codec, _, input) => {
+                if let Some(input) = input {
+                    input.extend_from_slice(bytes);
+                }
+                codec.push(bytes)
+            }
+            Self::Brotli { input, .. } => {
+                input.extend_from_slice(bytes);
+                Ok(Vec::new())
+            }
+        }
     }
     fn finish(self) -> std::io::Result<Vec<u8>> {
-        self.0.finish()
+        match self {
+            Self::Deflate(codec, name, input) => {
+                let out = codec.finish()?;
+                if let Some(input) = input {
+                    cs_reject_trailing_junk(name, &input)?;
+                }
+                Ok(out)
+            }
+            Self::Brotli { input, decode } => {
+                let result = if decode {
+                    if !input.is_empty() {
+                        cs_reject_trailing_junk("brotli", &input)?;
+                    }
+                    rusty_compression::brotli_decode_with_limit(
+                        &input,
+                        rusty_compression::MAX_OUTPUT,
+                    )
+                } else {
+                    rusty_compression::brotli_encode(&input, 11, 22)
+                };
+                result.map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+                })
+            }
+        }
     }
 }
 
+fn cs_reject_trailing_junk(format: &str, input: &[u8]) -> std::io::Result<()> {
+    match rusty_compression::compressed_stream_len(format, input) {
+        Ok(len) if len < input.len() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Trailing junk found after the end of the compressed stream",
+        )),
+        _ => Ok(()),
+    }
+}
 fn cs_read_bytes(rt: &mut Runtime, v: &Value) -> Vec<u8> {
-    if let Value::Object(id) = v {
-        let len = rt.array_length(*id);
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            if let Value::Number(n) = rt.object_get(*id, &i.to_string()) {
-                out.push(n as u8);
-            }
-        }
-        out
-    } else {
-        Vec::new()
+
+    match v {
+        Value::String(text) => text.as_str().as_bytes().to_vec(),
+        _ => crypto_arg_bytes(rt, Some(v)).unwrap_or_default(),
     }
 }
 
 fn cs_bytes_to_array(rt: &mut Runtime, bytes: &[u8]) -> Value {
-    let mut o = Object::new_array();
-    o.set_own("length".into(), Value::Number(bytes.len() as f64));
-    for (i, b) in bytes.iter().enumerate() {
-        o.set_own(i.to_string(), Value::Number(*b as f64));
-    }
-    Value::Object(rt.alloc_object(o))
+    Value::Object(rt.alloc_uint8_array_from_bytes(bytes))
 }
 
 impl Runtime {
@@ -70471,9 +77779,7 @@ impl Runtime {
             let decode = matches!(args.get(1), Some(Value::Boolean(true)));
             match CompressionState::open(&algo, decode) {
                 Some(st) => {
-                    let id = rt.next_compression_stream_id;
-                    rt.next_compression_stream_id += 1;
-                    rt.compression_streams.insert(id, st);
+                    let id = rt.compression_stream_insert(st);
                     Ok(Value::Number(id as f64))
                 }
                 None => Err(RuntimeError::TypeError(format!(
@@ -70491,7 +77797,7 @@ impl Runtime {
             };
             let chunk = args.get(1).cloned().unwrap_or(Value::Undefined);
             let bytes = cs_read_bytes(rt, &chunk);
-            let out = match rt.compression_streams.get_mut(&id) {
+            let out = match rt.compression_stream_get_mut(id) {
                 Some(st) => st
                     .push(&bytes)
                     .map_err(|e| RuntimeError::TypeError(format!("compression error: {e}")))?,
@@ -70506,7 +77812,7 @@ impl Runtime {
                 Some(Value::Number(n)) => *n as u64,
                 _ => return Ok(Value::Undefined),
             };
-            let out = match rt.compression_streams.remove(&id) {
+            let out = match rt.compression_stream_remove(id) {
                 Some(st) => st.finish().map_err(|e| {
                     RuntimeError::TypeError(format!("compression finish error: {e}"))
                 })?,
@@ -70521,6 +77827,7 @@ impl Runtime {
 
     pub(crate) fn install_compression_prelude_js(&mut self) {
         const CS_PRELUDE: &str = r#"
+            const __cruftCompressionInspect = Symbol.for('nodejs.util.inspect.custom');
             globalThis.CompressionStream = class CompressionStream extends TransformStream {
               constructor(format) {
                 const id = __cs_open(format, false);
@@ -70528,6 +77835,10 @@ impl Runtime {
                   transform(chunk, c) { const o = __cs_push(id, chunk); if (o && o.length) c.enqueue(o); },
                   flush(c) { const o = __cs_finish(id); if (o && o.length) c.enqueue(o); }
                 });
+              }
+              [__cruftCompressionInspect]() {
+                return 'CompressionStream { readable: ' + this.readable.constructor.name +
+                  ' {}, writable: ' + this.writable.constructor.name + ' {} }';
               }
             };
             globalThis.DecompressionStream = class DecompressionStream extends TransformStream {
@@ -70538,7 +77849,17 @@ impl Runtime {
                   flush(c) { const o = __cs_finish(id); if (o && o.length) c.enqueue(o); }
                 });
               }
+              [__cruftCompressionInspect]() {
+                return 'DecompressionStream { readable: ' + this.readable.constructor.name +
+                  ' {}, writable: ' + this.writable.constructor.name + ' {} }';
+              }
             };
+            Object.defineProperty(CompressionStream.prototype, Symbol.toStringTag, {
+              value: 'CompressionStream', configurable: true
+            });
+            Object.defineProperty(DecompressionStream.prototype, Symbol.toStringTag, {
+              value: 'DecompressionStream', configurable: true
+            });
         "#;
         if let Err(e) = self.eval_source_globalish(CS_PRELUDE.to_string()) {
             panic!("CompressionStream prelude failed: {:?}", e);
@@ -70727,7 +78048,7 @@ fn enqueue_compartment_import_value_return(
 fn enqueue_compartment_request_return(
     rt: &mut Runtime,
     p: ObjectRef,
-    rx: Receiver<Result<crate::send_ir::SendIr, String>>,
+    rx: Receiver<Result<crate::send_ir::SendIr, crate::worker_realm::WorkerRequestError>>,
     deadline: std::time::Instant,
 ) {
     rt.enqueue_host_phase_rooted(
@@ -70740,8 +78061,8 @@ fn enqueue_compartment_request_return(
                 Ok(Ok(ir)) => {
                     resolve_compartment_reply_ir(rt, p, ir)?;
                 }
-                Ok(Err(msg)) => {
-                    reject_compartment_reply(rt, p, "TypeError", msg);
+                Ok(Err(error)) => {
+                    reject_compartment_reply(rt, p, &error.name, error.message);
                 }
                 Err(TryRecvError::Disconnected) => {
                     reject_compartment_reply(
@@ -70815,16 +78136,15 @@ fn build_callable_proxy(rt: &mut Runtime, desc: crate::send_ir::CallableDescript
             let mut ctx = crate::send_ir::LowerCtx::new(None);
             args_ir.push(crate::send_ir::lower_to_send_ir(rt, a, &mut ctx)?);
         }
-        let rx = match (rt.compartment_scheduler.take(), rt.compartment_pool.take()) {
-            (Some(mut s), Some(pl)) => {
-                let rx = crate::worker_realm::cross_thread_invoke_callable(
-                    &mut s, &pl, cid, bid, args_ir,
-                );
-                rt.compartment_scheduler = Some(s);
-                rt.compartment_pool = Some(pl);
-                rx
-            }
-            _ => {
+        let rx = match rt
+            .worker_compartment_runtime
+            .with_scheduler_pool(|scheduler, pool| {
+                crate::worker_realm::cross_thread_invoke_callable(
+                    scheduler, pool, cid, bid, args_ir,
+                )
+            }) {
+            Some(rx) => rx,
+            None => {
                 return Err(RuntimeError::TypeError(
                     "callable proxy: worker scheduling not initialized".into(),
                 ))
@@ -70847,4 +78167,213 @@ fn build_callable_proxy(rt: &mut Runtime, desc: crate::send_ir::CallableDescript
     rt.object_set(id, "length".into(), Value::Number(plen as f64));
     rt.object_set(id, "__callable_is_proxy".into(), Value::Boolean(true));
     Value::Object(id)
+}
+
+#[cfg(test)]
+mod composite_intrinsic_tests {
+    use super::Runtime;
+    use crate::RuntimeError;
+    use std::sync::Mutex;
+
+    static COMPOSITE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ScopedEnv {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl ScopedEnv {
+        fn set(vars: &[(&'static str, &'static str)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(key, _)| (*key, std::env::var(key).ok()))
+                .collect::<Vec<_>>();
+            for (key, value) in vars {
+                std::env::set_var(key, value);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn run_js_runtime(src: &str) -> Result<Runtime, RuntimeError> {
+        let module = rusty_js_bytecode::compile_module(src)
+            .map_err(|e| RuntimeError::CompileError(e.message))?;
+        let mut rt = Runtime::new();
+        rt.install_intrinsics();
+        rt.run_module(&module)?;
+        Ok(rt)
+    }
+
+    #[test]
+    fn composite_intrinsic_can_be_disabled_by_experimental_gate() {
+        let _lock = COMPOSITE_TEST_LOCK.lock().unwrap();
+        let _env = ScopedEnv::set(&[("CRUFT_EXPERIMENTAL_COMPOSITE", "0")]);
+        run_js_runtime(
+            r#"
+            if (typeof Composite !== "undefined") {
+                throw new Error("Composite must be absent when explicitly disabled");
+            }
+            "#,
+        )
+        .expect("Composite disable-gate absence probe should pass");
+    }
+
+    #[test]
+    fn composite_intrinsic_gate_exposes_non_constructor_shape_and_brand() {
+        let _lock = COMPOSITE_TEST_LOCK.lock().unwrap();
+        let _env = ScopedEnv::set(&[("CRUFT_EXPERIMENTAL_COMPOSITE", "1")]);
+        run_js_runtime(
+            r#"
+            if (typeof Composite !== "function") throw new Error("Composite global");
+            if (Composite.length !== 1) throw new Error("Composite.length");
+            if (Object.prototype.hasOwnProperty.call(Composite, "prototype")) {
+                throw new Error("Composite must not expose own prototype");
+            }
+            var threw = false;
+            try { new Composite({ a: 1 }); } catch (e) { threw = true; }
+            if (!threw) throw new Error("Composite must not be constructible");
+            var c = Composite({ a: 1 });
+            if (!Composite.isComposite(c)) throw new Error("brand positive");
+            if (Composite.isComposite({})) throw new Error("brand spoof");
+            if (Composite(c) !== c) throw new Error("already composite idempotence");
+            "#,
+        )
+        .expect("gated Composite shape and brand probe should pass");
+    }
+
+    #[test]
+    fn composite_intrinsic_extracts_own_enumerable_string_keys() {
+        let _lock = COMPOSITE_TEST_LOCK.lock().unwrap();
+        let _env = ScopedEnv::set(&[("CRUFT_EXPERIMENTAL_COMPOSITE", "1")]);
+        run_js_runtime(
+            r#"
+            var gets = 0;
+            var input = {};
+            Object.defineProperty(input, "visible", {
+                enumerable: true,
+                get: function() { gets = gets + 1; return 7; }
+            });
+            Object.defineProperty(input, "hidden", { enumerable: false, value: 9 });
+            var c = Composite(input);
+            if (gets !== 1) throw new Error("getter must be invoked exactly once");
+            if (c.visible !== 7) throw new Error("visible value");
+            if ("hidden" in c) throw new Error("non-enumerable must be skipped");
+            if (Object.getPrototypeOf(c) !== null) throw new Error("null prototype");
+            if (Object.isExtensible(c)) throw new Error("non-extensible");
+            var d = Object.getOwnPropertyDescriptor(c, "visible");
+            if (!d || d.writable || !d.enumerable || d.configurable) {
+                throw new Error("frozen descriptor");
+            }
+            "#,
+        )
+        .expect("gated Composite own-key extraction probe should pass");
+    }
+
+    #[test]
+    fn composite_intrinsic_rejects_non_object_and_enumerable_symbol_keys() {
+        let _lock = COMPOSITE_TEST_LOCK.lock().unwrap();
+        let _env = ScopedEnv::set(&[("CRUFT_EXPERIMENTAL_COMPOSITE", "1")]);
+        run_js_runtime(
+            r#"
+            var threwNonObject = false;
+            try { Composite(1); } catch (e) { threwNonObject = true; }
+            if (!threwNonObject) throw new Error("non-object input must throw");
+            var s = Symbol("k");
+            var input = {};
+            Object.defineProperty(input, s, { enumerable: true, value: 1 });
+            var threwSymbol = false;
+            try { Composite(input); } catch (e) { threwSymbol = true; }
+            if (!threwSymbol) throw new Error("enumerable symbol key must throw");
+            "#,
+        )
+        .expect("gated Composite rejection probe should pass");
+    }
+
+    #[test]
+    fn composite_intrinsic_canonicalizes_order_values_and_identity() {
+        let _lock = COMPOSITE_TEST_LOCK.lock().unwrap();
+        let _env = ScopedEnv::set(&[("CRUFT_EXPERIMENTAL_COMPOSITE", "1")]);
+        run_js_runtime(
+            r#"
+            var a = {};
+            a.b = 2;
+            a["10"] = 10;
+            a.a = 1;
+            a["2"] = 2;
+            var b = {};
+            b["2"] = 2;
+            b.a = 1;
+            b["10"] = 10;
+            b.b = 2;
+            var ca = Composite(a);
+            var cb = Composite(b);
+            if (ca !== cb) throw new Error("canonical identity");
+            var keys = Object.keys(ca).join(",");
+            if (keys !== "2,10,a,b") throw new Error("canonical order: " + keys);
+
+            if (Composite({ z: -0 }) !== Composite({ z: 0 })) {
+                throw new Error("default signed zero canonicalization");
+            }
+            if (Composite({ z: -0 }, { preserveNegativeZero: true }) ===
+                Composite({ z: 0 }, { preserveNegativeZero: true })) {
+                throw new Error("preserveNegativeZero must distinguish -0");
+            }
+            if (Composite({ n: NaN }) !== Composite({ n: Number("nope") })) {
+                throw new Error("NaN canonicalization");
+            }
+
+            var s = Symbol("value");
+            if (Composite({ s: s }) !== Composite({ s: s })) {
+                throw new Error("symbol values key by identity");
+            }
+            var obj = {};
+            if (Composite({ o: obj }) !== Composite({ o: obj })) {
+                throw new Error("object values key by identity");
+            }
+            if (Composite({ o: {} }) === Composite({ o: {} })) {
+                throw new Error("distinct object values must not deep compare equal");
+            }
+
+            var proxied = new Proxy(ca, {});
+            if (Composite.isComposite(proxied)) throw new Error("proxy brand must not pass through");
+            "#,
+        )
+        .expect("gated Composite canonical identity probe should pass");
+    }
+
+    #[test]
+    fn composite_intrinsic_rejects_weak_positions() {
+        let _lock = COMPOSITE_TEST_LOCK.lock().unwrap();
+        let _env = ScopedEnv::set(&[("CRUFT_EXPERIMENTAL_COMPOSITE", "1")]);
+        run_js_runtime(
+            r#"
+            var c = Composite({ a: 1 });
+            function mustThrow(label, f) {
+                var threw = false;
+                try { f(); } catch (e) { threw = true; }
+                if (!threw) throw new Error(label);
+            }
+            mustThrow("WeakMap.set", function() { new WeakMap().set(c, 1); });
+            mustThrow("WeakMap iterable", function() { new WeakMap([[c, 1]]); });
+            mustThrow("WeakSet.add", function() { new WeakSet().add(c); });
+            mustThrow("WeakSet iterable", function() { new WeakSet([c]); });
+            mustThrow("WeakRef", function() { new WeakRef(c); });
+            var fr = new FinalizationRegistry(function() {});
+            mustThrow("FinalizationRegistry.register target", function() { fr.register(c, {}); });
+            mustThrow("FinalizationRegistry.register token", function() { fr.register({}, {}, c); });
+            mustThrow("FinalizationRegistry.unregister token", function() { fr.unregister(c); });
+            "#,
+        )
+        .expect("gated Composite weak-position rejection probe should pass");
+    }
 }

@@ -1,9 +1,11 @@
 
-use crate::register::{make_callable, make_callable_with_length, register_method};
+use crate::register::{
+    make_callable, make_callable_with_length, register_method, register_method_rooted,
+};
 use rusty_js_runtime::caps::{self, ModuleId, ModuleProvenance};
 use rusty_js_runtime::value::ObjectRef;
 use rusty_js_runtime::{AgentId, Object, Runtime, RuntimeError, Value};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -40,6 +42,15 @@ pub fn install(rt: &mut Runtime) {
 
     let f = make_callable_with_length(rt, "fetch", 1, do_fetch);
     rt.define_global_property("fetch", Value::Object(f));
+    if std::env::var_os("CRUFT_NODE_EXPERIMENTAL_EVENTSOURCE").is_some() {
+
+        let ctor = make_callable(rt, "EventSource", |_rt, _args| {
+            Err(RuntimeError::TypeError(
+                "EventSource construction is not yet implemented".to_string(),
+            ))
+        });
+        rt.define_global_property("EventSource", Value::Object(ctor));
+    }
 }
 
 fn type_error(rt: &mut Runtime, message: &str) -> Value {
@@ -57,12 +68,54 @@ fn network_error(rt: &mut Runtime, detail: String) -> Value {
             let ector = rt.global_get("Error");
             let cause = match rt.construct(ector, vec![js_string(detail.clone())]) {
                 Ok(v @ Value::Object(_)) => v,
-                _ => js_string(detail),
+                _ => js_string(detail.clone()),
             };
+            if let Value::Object(cause_id) = &cause {
+                let lower = detail.to_ascii_lowercase();
+
+                let code = if lower.contains("unable to get local issuer certificate") {
+                    Some("UNABLE_TO_GET_ISSUER_CERT_LOCALLY")
+                } else if lower.contains("unable to get issuer certificate") {
+                    Some("UNABLE_TO_GET_ISSUER_CERT")
+                } else if lower.contains("self signed certificate in certificate chain")
+                    || lower.contains("self-signed certificate in certificate chain")
+                {
+                    Some("SELF_SIGNED_CERT_IN_CHAIN")
+                } else if lower.contains("default ca certificate override is empty")
+                    || lower.contains("unable to verify leaf signature")
+                    || lower.contains("no issuer found")
+                {
+                    Some("UNABLE_TO_VERIFY_LEAF_SIGNATURE")
+                } else if lower.contains("self-signed certificate")
+                    || lower.contains("self signed certificate")
+                {
+                    Some("DEPTH_ZERO_SELF_SIGNED_CERT")
+                } else if lower.contains("does not match certificate") || lower.contains("altname")
+                {
+                    Some("ERR_TLS_CERT_ALTNAME_INVALID")
+                } else {
+                    None
+                };
+                if let Some(code) = code {
+                    rt.object_set(*cause_id, "code".into(), js_string(code));
+                }
+            }
             rt.object_set(e, "cause".into(), cause);
             Value::Object(e)
         }
         _ => js_string("fetch failed"),
+    }
+}
+
+fn permission_network_error(rt: &mut Runtime, detail: String) -> Value {
+    let error = network_error(rt, detail);
+    if let Value::Object(fetch_error) = error {
+        if let Value::Object(cause) = rt.object_get(fetch_error, "cause") {
+            rt.object_set(cause, "code".into(), js_string("ERR_ACCESS_DENIED"));
+        }
+        Value::Object(fetch_error)
+    } else {
+        error
     }
 }
 
@@ -95,6 +148,44 @@ fn abort_error(rt: &mut Runtime) -> Value {
     }
 }
 
+fn header_is_present(headers: &[(String, String)], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+}
+
+fn extract_fetch_headers(
+    rt: &mut Runtime,
+    init: &Value,
+) -> Result<Vec<(String, String)>, RuntimeError> {
+    if matches!(init, Value::Undefined | Value::Null) {
+        return Ok(Vec::new());
+    }
+    let headers = rt.construct(rt.global_get("Headers"), vec![init.clone()])?;
+    let Value::Object(headers) = headers else {
+        return Err(RuntimeError::TypeError(
+            "fetch: Headers constructor did not produce an object".into(),
+        ));
+    };
+    let Value::Object(bag) = rt.object_get(headers, "__headers") else {
+        return Err(RuntimeError::TypeError(
+            "fetch: Headers constructor did not produce a header list".into(),
+        ));
+    };
+    Ok(rt
+        .ordinary_own_enumerable_string_keys(bag)
+        .into_iter()
+        .filter_map(|name| match rt.object_get(bag, &name) {
+            Value::String(value) => Some((name, value.to_string())),
+            _ => None,
+        })
+        .collect())
+}
+
+fn is_readable_stream_body(rt: &mut Runtime, body: &Value) -> bool {
+    matches!(body, Value::Object(id) if rt.is_callable(&rt.object_get(*id, "getReader")))
+}
+
 fn reject_abort(rt: &mut Runtime, p: ObjectRef) -> Result<Value, RuntimeError> {
     let err = abort_error(rt);
     rusty_js_runtime::promise::reject_promise(rt, p, err);
@@ -103,6 +194,8 @@ fn reject_abort(rt: &mut Runtime, p: ObjectRef) -> Result<Value, RuntimeError> {
 
 fn do_fetch(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
     let p = rusty_js_runtime::promise::new_promise(rt);
+
+    let _p_root = rt.push_temporary_value_roots(&[Value::Object(p)]);
 
     let url = match args.first() {
         Some(Value::String(s)) => s.to_string(),
@@ -122,6 +215,20 @@ fn do_fetch(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
     let mut method = "GET".to_string();
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut body: Vec<u8> = Vec::new();
+    if let Some(Value::Object(request)) = args.first() {
+        if let Value::String(request_method) = rt.object_get(*request, "method") {
+            method = request_method.to_string();
+        }
+        let request_headers = rt.object_get(*request, "headers");
+        if !matches!(request_headers, Value::Undefined | Value::Null) {
+            headers = extract_fetch_headers(rt, &request_headers)?;
+        }
+        let request_body = rt.object_get(*request, "__raw_body");
+        if !matches!(request_body, Value::Undefined | Value::Null) {
+            body = rusty_js_runtime::intrinsics::extract_fetch_body(rt, &request_body).0;
+        }
+    }
+
     let mut redirect = FetchRedirect::Follow;
     let mut signal: Option<ObjectRef> = None;
     if let Some(Value::Object(init)) = args.get(1) {
@@ -134,15 +241,26 @@ fn do_fetch(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
         if let Value::String(m) = rt.object_get(*init, "method") {
             method = m.to_uppercase();
         }
-        if let Value::Object(h) = rt.object_get(*init, "headers") {
-            for k in rt.ordinary_own_enumerable_string_keys(h) {
-                if let Value::String(v) = rt.object_get(h, &k) {
-                    headers.push((k, v.to_string()));
-                }
-            }
+        let init_headers = rt.object_get(*init, "headers");
+        if !matches!(init_headers, Value::Undefined) {
+            headers = extract_fetch_headers(rt, &init_headers)?;
         }
-        if let Value::String(b) = rt.object_get(*init, "body") {
-            body = b.as_bytes().to_vec();
+        let init_body = rt.object_get(*init, "body");
+        if !matches!(init_body, Value::Undefined | Value::Null) {
+
+            if is_readable_stream_body(rt, &init_body) {
+                return reject(
+                    rt,
+                    p,
+                    "fetch: ReadableStream request bodies are not supported".into(),
+                );
+            }
+            let (bytes, inferred_content_type) =
+                rusty_js_runtime::intrinsics::extract_fetch_body(rt, &init_body);
+            body = bytes;
+            if !inferred_content_type.is_empty() && !header_is_present(&headers, "content-type") {
+                headers.push(("content-type".to_string(), inferred_content_type));
+            }
         }
         if let Value::String(r) = rt.object_get(*init, "redirect") {
             redirect = match r.as_str() {
@@ -166,12 +284,32 @@ fn do_fetch(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
         };
     }
 
+    if let Some(data) = rusty_js_runtime::intrinsics::object_url_payload(&url) {
+        return resolve_local_blob_url_fetch(rt, p, &url, data);
+    }
+
     let (scheme, host, port, target) = match crate::http_client::parse_url(&url) {
         Some(t) => t,
         None => return reject(rt, p, format!("fetch: invalid URL '{url}'")),
     };
     if scheme != "http" && scheme != "https" {
         return reject(rt, p, format!("fetch: unsupported scheme '{scheme}:'"));
+    }
+
+    if crate::permission::enabled()
+        && !matches!(
+            rt.caps.mode,
+            caps::CapMode::Sealed | caps::CapMode::SealedDeps
+        )
+        && !crate::permission::has("net", None)
+    {
+        let error = permission_network_error(
+            rt,
+            "Access to this API has been restricted. Use --allow-net to manage permissions."
+                .to_string(),
+        );
+        rusty_js_runtime::promise::reject_promise(rt, p, error);
+        return Ok(Value::Object(p));
     }
 
     let caller = caller_module_id(rt);
@@ -188,7 +326,9 @@ fn do_fetch(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
         },
         &caller,
     ) {
-        return reject(rt, p, e.to_string());
+        let error = permission_network_error(rt, e.to_string());
+        rusty_js_runtime::promise::reject_promise(rt, p, error);
+        return Ok(Value::Object(p));
     }
 
     let realm = rt.current_realm;
@@ -219,6 +359,7 @@ fn do_fetch(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
     let worker_cancel = cancel.clone();
     let worker_done = done.clone();
     let wake = rt.agent_wake_handle();
+    let default_ca_override = crate::tls::default_ca_override(rt);
     std::thread::spawn(move || {
         let watchdog_cancel = worker_cancel.clone();
         let watchdog_done = worker_done.clone();
@@ -228,7 +369,12 @@ fn do_fetch(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
                 watchdog_cancel.store(true, Ordering::SeqCst);
             }
         });
-        match fetch_streaming_with_redirects(start, redirect, &worker_cancel) {
+        match fetch_streaming_with_redirects(
+            start,
+            redirect,
+            &worker_cancel,
+            default_ca_override.as_deref(),
+        ) {
             Ok(mut s) => {
                 if tx
                     .send(FetchMsg::Head {
@@ -464,13 +610,23 @@ fn fetch_streaming_with_redirects(
     mut plan: FetchRequestPlan,
     redirect: FetchRedirect,
     cancel: &AtomicBool,
+    default_ca_override: Option<&[String]>,
 ) -> Result<FetchStreamingResult, String> {
     let mut redirected = false;
     for hop in 0..=20 {
         if cancel.load(Ordering::SeqCst) {
             return Err("aborted".into());
         }
-        validate_fetch_egress_target(&plan.host, plan.port, plan.allow_internal_egress)?;
+
+        let dial_addr =
+            resolve_fetch_egress_target(&plan.host, plan.port, plan.allow_internal_egress)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("fetch: no addresses resolved for {}", plan.host))?;
+        let dial_host = match dial_addr.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
         let req = crate::http_client::try_build_request(
             &plan.method,
             &plan.target,
@@ -479,15 +635,19 @@ fn fetch_streaming_with_redirects(
             &plan.headers,
             &plan.body,
         )?;
-        let mut response = crate::http_client::round_trip_streaming_cancelled_with_connect_timeout(
+        let mut response = crate::http_client::round_trip_streaming_cancelled_with_connect_timeout_and_default_ca_override(
             &plan.scheme,
-            &plan.host,
+            &dial_host,
             plan.port,
             &req,
             false,
             None,
+
+            Some(&plan.host),
+            None,
             Some(cancel),
             Some(FETCH_TIMEOUT_MS),
+            default_ca_override,
         )?;
         if !is_redirect_status(response.head.status) {
             return Ok(FetchStreamingResult {
@@ -702,7 +862,10 @@ fn resolve_data_url_fetch(
     url: &str,
     data: DataUrlPayload,
 ) -> Result<Value, RuntimeError> {
+
+    let _promise_root = rt.push_temporary_value_roots(&[Value::Object(promise)]);
     let h_obj = rt.alloc_object(Object::new_ordinary());
+    let _h_root = rt.push_temporary_value_roots(&[Value::Object(h_obj)]);
     rt.object_set(
         h_obj,
         "content-type".into(),
@@ -711,6 +874,7 @@ fn resolve_data_url_fetch(
         ))),
     );
     let init = rt.alloc_object(Object::new_ordinary());
+    let _init_root = rt.push_temporary_value_roots(&[Value::Object(init)]);
     rt.object_set(init, "status".into(), Value::Number(200.0));
     rt.object_set(
         init,
@@ -719,6 +883,7 @@ fn resolve_data_url_fetch(
     );
     rt.object_set(init, "headers".into(), Value::Object(h_obj));
     let body = crate::http::http_buffer_from_bytes(rt, &data.bytes);
+    let _body_root = rt.push_temporary_value_roots(&[body.clone()]);
     let response_ctor = rt.global_get("Response");
     let resp = rt.construct(response_ctor, vec![body, Value::Object(init)])?;
     if let Value::Object(id) = &resp {
@@ -739,6 +904,36 @@ fn resolve_data_url_fetch(
     Ok(Value::Object(promise))
 }
 
+fn resolve_local_blob_url_fetch(
+    rt: &mut Runtime,
+    promise: ObjectRef,
+    url: &str,
+    data: rusty_js_runtime::intrinsics::ObjectUrlPayload,
+) -> Result<Value, RuntimeError> {
+
+    let _promise_root = rt.push_temporary_value_roots(&[Value::Object(promise)]);
+    let headers = rt.alloc_object(Object::new_ordinary());
+    let _headers_root = rt.push_temporary_value_roots(&[Value::Object(headers)]);
+    if !data.mime_type.is_empty() {
+        rt.object_set(headers, "content-type".into(), js_string(data.mime_type));
+    }
+    let init = rt.alloc_object(Object::new_ordinary());
+    let _init_root = rt.push_temporary_value_roots(&[Value::Object(init)]);
+    rt.object_set(init, "status".into(), Value::Number(200.0));
+    rt.object_set(init, "statusText".into(), js_string("OK"));
+    rt.object_set(init, "headers".into(), Value::Object(headers));
+    let body = crate::http::http_buffer_from_bytes(rt, &data.bytes);
+    let _body_root = rt.push_temporary_value_roots(&[body.clone()]);
+    let response_ctor = rt.global_get("Response");
+    let response = rt.construct(response_ctor, vec![body, Value::Object(init)])?;
+    if let Value::Object(id) = &response {
+        rt.object_set(*id, "url".into(), js_string(url));
+        rt.object_set(*id, "type".into(), js_string("basic"));
+    }
+    rusty_js_runtime::promise::resolve_promise(rt, promise, response);
+    Ok(Value::Object(promise))
+}
+
 fn checked_fetch_body_bytes(current: usize, next: usize) -> Result<usize, &'static str> {
     match current.checked_add(next) {
         Some(n) if n <= FETCH_MAX_RESPONSE_BODY_BYTES => Ok(n),
@@ -746,25 +941,40 @@ fn checked_fetch_body_bytes(current: usize, next: usize) -> Result<usize, &'stat
     }
 }
 
-fn validate_fetch_egress_target(host: &str, port: u16, allow_internal: bool) -> Result<(), String> {
+fn resolve_fetch_egress_target(
+    host: &str,
+    port: u16,
+    allow_loopback: bool,
+) -> Result<Vec<SocketAddr>, String> {
     let canonical = canonical_fetch_host(host)?;
-    if !allow_internal && is_forbidden_fetch_host_name(&canonical) {
+    if is_forbidden_fetch_host_name(&canonical)
+        && !(allow_loopback && is_loopback_fetch_host_name(&canonical))
+    {
         return Err(format!(
             "fetch: blocked internal host '{host}' {FETCH_INTERNAL_POLICY_HINT}"
         ));
     }
     if let Ok(ip) = canonical.parse::<IpAddr>() {
-        return validate_fetch_ip(host, ip, allow_internal);
+        validate_fetch_ip(host, ip, allow_loopback)?;
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
     match (canonical.as_str(), port).to_socket_addrs() {
         Ok(addrs) => {
-            for addr in addrs {
-                validate_fetch_ip(host, addr.ip(), allow_internal)?;
+            let addrs: Vec<_> = addrs.collect();
+            if addrs.is_empty() {
+                return Err(format!("fetch: no addresses resolved for {host}"));
             }
-            Ok(())
+            for addr in &addrs {
+                validate_fetch_ip(host, addr.ip(), allow_loopback)?;
+            }
+            Ok(addrs)
         }
-        Err(_) => Ok(()),
+        Err(err) => Err(format!("fetch: DNS resolution failed for {host}: {err}")),
     }
+}
+
+fn validate_fetch_egress_target(host: &str, port: u16, allow_loopback: bool) -> Result<(), String> {
+    resolve_fetch_egress_target(host, port, allow_loopback).map(|_| ())
 }
 
 fn canonical_fetch_host(host: &str) -> Result<String, String> {
@@ -784,21 +994,20 @@ fn is_forbidden_fetch_host_name(host: &str) -> bool {
         || host.ends_with(".local")
 }
 
-fn validate_fetch_ip(original_host: &str, ip: IpAddr, allow_internal: bool) -> Result<(), String> {
-    if allow_internal {
+fn is_loopback_fetch_host_name(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+fn validate_fetch_ip(original_host: &str, ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
+    if allow_loopback && is_loopback_fetch_ip(ip) {
         return Ok(());
     }
     let blocked = match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.octets() == [169, 254, 169, 254]
-        }
+        IpAddr::V4(v4) => is_forbidden_fetch_ipv4(v4),
         IpAddr::V6(v6) => {
-            v6.is_loopback()
+
+            embedded_fetch_ipv4(v6).is_some_and(is_forbidden_fetch_ipv4)
+                || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
@@ -812,6 +1021,53 @@ fn validate_fetch_ip(original_host: &str, ip: IpAddr, allow_internal: bool) -> R
     } else {
         Ok(())
     }
+}
+
+fn is_loopback_fetch_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            embedded_fetch_ipv4(v6).is_some_and(|v4| v4.is_loopback()) || v6.is_loopback()
+        }
+    }
+}
+
+fn is_forbidden_fetch_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || octets == [169, 254, 169, 254]
+}
+
+fn embedded_fetch_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let octets = v6.octets();
+
+    if octets[..12].iter().all(|byte| *byte == 0) {
+        return Some(std::net::Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+
+    if octets[..12] == [0, 100, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
+        return Some(std::net::Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+
+    if octets[0] == 0x20 && octets[1] == 0x02 {
+        return Some(std::net::Ipv4Addr::new(
+            octets[2], octets[3], octets[4], octets[5],
+        ));
+    }
+    None
 }
 
 fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
@@ -1015,6 +1271,7 @@ fn build_response(
     pr: &rusty_http_codec::ResponseHead,
 ) -> Result<(Value, ObjectRef), RuntimeError> {
     let h_obj = rt.alloc_object(Object::new_ordinary());
+    let _h_root = rt.push_temporary_value_roots(&[Value::Object(h_obj)]);
     for (n, v) in &pr.headers {
         rt.object_set(
             h_obj,
@@ -1023,6 +1280,8 @@ fn build_response(
         );
     }
     let init = rt.alloc_object(Object::new_ordinary());
+
+    let _init_root = rt.push_temporary_value_roots(&[Value::Object(init)]);
     rt.object_set(init, "status".into(), Value::Number(pr.status as f64));
     rt.object_set(
         init,
@@ -1034,6 +1293,8 @@ fn build_response(
     rt.object_set(init, "headers".into(), Value::Object(h_obj));
 
     let (body, holder) = make_stream_body(rt)?;
+
+    let _holder_root = rt.push_temporary_value_roots(&[Value::Object(holder)]);
     let response_ctor = rt.global_get("Response");
     let resp = rt.construct(response_ctor, vec![body, Value::Object(init)])?;
     if let Value::Object(id) = &resp {
@@ -1064,7 +1325,8 @@ fn build_response(
 fn make_stream_body(rt: &mut Runtime) -> Result<(Value, ObjectRef), RuntimeError> {
     let holder = rt.alloc_object(Object::new_ordinary());
     let source = rt.alloc_object(Object::new_ordinary());
-    register_method(rt, source, "start", move |rt, args| {
+
+    register_method_rooted(rt, source, "start", vec![holder], move |rt, args| {
         let ctrl = args.first().cloned().unwrap_or(Value::Undefined);
         rt.set_engine_sentinel(holder, "__ctrl", ctrl);
         Ok(Value::Undefined)
@@ -1079,9 +1341,10 @@ fn make_stream_body(rt: &mut Runtime) -> Result<(Value, ObjectRef), RuntimeError
 #[cfg(test)]
 mod tests {
     use super::{
-        checked_fetch_body_bytes, notify_agent_wake, parse_data_url, strip_redirect_credentials,
-        validate_fetch_egress_target, validate_fetch_request_headers, FetchOrigin, PendingFetch,
-        FETCH_MAX_RESPONSE_BODY_BYTES, FETCH_TIMEOUT_MS, PENDING_FETCHES,
+        checked_fetch_body_bytes, notify_agent_wake, parse_data_url, resolve_fetch_egress_target,
+        strip_redirect_credentials, validate_fetch_egress_target, validate_fetch_request_headers,
+        FetchOrigin, PendingFetch, FETCH_MAX_RESPONSE_BODY_BYTES, FETCH_TIMEOUT_MS,
+        PENDING_FETCHES,
     };
     use rusty_js_runtime::{AgentId, Object, Runtime};
     use std::sync::atomic::AtomicBool;
@@ -1205,6 +1468,15 @@ mod tests {
     }
 
     #[test]
+    fn fetch_egress_returns_the_validated_literal_socket_for_the_dial() {
+
+        assert_eq!(
+            resolve_fetch_egress_target("93.184.216.34", 8443, false).unwrap(),
+            vec!["93.184.216.34:8443".parse().unwrap()]
+        );
+    }
+
+    #[test]
     fn fetch_egress_rejects_localhost_names() {
         for host in ["localhost", "LOCALHOST.", "api.localhost", "service.local"] {
             assert!(validate_fetch_egress_target(host, 80, false).is_err());
@@ -1253,9 +1525,50 @@ mod tests {
     }
 
     #[test]
-    fn fetch_egress_allows_internal_addresses_with_explicit_grant() {
-        for host in ["localhost", "127.0.0.1", "::1", "[::1]", "10.1.2.3"] {
+    fn fetch_egress_rejects_ipv6_encodings_of_internal_ipv4() {
+        for host in [
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:7f00:0001::",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "2002:a9fe:a9fe::",
+        ] {
+            assert!(
+                validate_fetch_egress_target(host, 80, false).is_err(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_egress_rejects_cgnat_in_direct_and_embedded_forms() {
+        for host in ["100.64.0.1", "100.127.255.254", "::ffff:100.64.0.1"] {
+            assert!(
+                validate_fetch_egress_target(host, 80, false).is_err(),
+                "{host}"
+            );
+        }
+        for host in ["100.63.255.255", "100.128.0.1", "::ffff:93.184.216.34"] {
+            assert!(
+                validate_fetch_egress_target(host, 80, false).is_ok(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_egress_loopback_grant_allows_only_loopback_targets() {
+        for host in ["localhost", "127.0.0.1", "::1", "[::1]"] {
             assert!(validate_fetch_egress_target(host, 80, true).is_ok());
+        }
+        for host in ["10.1.2.3", "169.254.169.254", "::ffff:169.254.169.254"] {
+            assert!(
+                validate_fetch_egress_target(host, 80, true).is_err(),
+                "{host}"
+            );
         }
     }
 

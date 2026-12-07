@@ -1,5 +1,6 @@
 
 use crate::token::{NumberKind, Punct, Span, TemplatePart, Token, TokenKind};
+use std::collections::HashSet;
 
 const RAW_SURROGATE_MARKER_BASE: u32 = 0xF0000;
 
@@ -56,6 +57,42 @@ pub struct Lexer<'src> {
     pub(crate) last_string_had_legacy_escape: bool,
 
     pub(crate) script_goal: bool,
+
+    spelling_profile: Option<SpellingProfile>,
+}
+
+impl Lexer<'_> {
+    pub(crate) fn emit_spelling_profile(&self) {
+        let Some(profile) = &self.spelling_profile else {
+            return;
+        };
+        eprintln!(
+            "[parser-spelling-profile] source_bytes={} identifiers={} identifier_bytes={} unique_spellings={} unique_bytes={}",
+            profile.source_bytes,
+            profile.identifier_count,
+            profile.identifier_bytes,
+            profile.unique_spellings.len(),
+            profile.unique_bytes,
+        );
+    }
+}
+
+struct SpellingProfile {
+    source_bytes: usize,
+    identifier_count: u64,
+    identifier_bytes: u64,
+    unique_spellings: HashSet<String>,
+    unique_bytes: usize,
+}
+
+impl SpellingProfile {
+    fn record(&mut self, name: &str) {
+        self.identifier_count += 1;
+        self.identifier_bytes += name.len() as u64;
+        if self.unique_spellings.insert(name.to_owned()) {
+            self.unique_bytes += name.len();
+        }
+    }
 }
 
 impl<'src> Lexer<'src> {
@@ -68,6 +105,15 @@ impl<'src> Lexer<'src> {
             strict_mode: false,
             last_string_had_legacy_escape: false,
             script_goal: true,
+            spelling_profile: std::env::var_os("CRUFT_PARSER_SPELLING_PROFILE")
+                .is_some()
+                .then(|| SpellingProfile {
+                    source_bytes: src.len(),
+                    identifier_count: 0,
+                    identifier_bytes: 0,
+                    unique_spellings: HashSet::new(),
+                    unique_bytes: 0,
+                }),
         }
     }
 
@@ -192,12 +238,12 @@ impl<'src> Lexer<'src> {
                 )
             })?;
             return Ok(Token {
-                kind: TokenKind::PrivateIdent(name),
+                kind: TokenKind::PrivateIdent(self.record_identifier(name)),
                 span: Span::new(start, self.pos),
                 preceded_by_line_terminator: preceded_by_lt,
             });
         }
-        if is_identifier_start_byte(c) || c == b'\\' {
+        if self.peek_is_ident_start_strict() || c == b'\\' {
             let _profile = crate::parser::parse_profile::Guard::new(
                 crate::parser::parse_profile::Kind::LexerIdent,
             );
@@ -205,7 +251,7 @@ impl<'src> Lexer<'src> {
                 self.err(LexErrorKind::InvalidIdentifier, start, "invalid identifier")
             })?;
             return Ok(Token {
-                kind: TokenKind::Ident(name),
+                kind: TokenKind::Ident(self.record_identifier(name)),
                 span: Span::new(start, self.pos),
                 preceded_by_line_terminator: preceded_by_lt,
             });
@@ -246,6 +292,13 @@ impl<'src> Lexer<'src> {
             crate::parser::parse_profile::Kind::LexerPunct,
         );
         self.read_punctuator(start, preceded_by_lt)
+    }
+
+    fn record_identifier(&mut self, name: String) -> String {
+        if let Some(profile) = &mut self.spelling_profile {
+            profile.record(&name);
+        }
+        name
     }
 
     fn skip_trivia(&mut self) -> Result<(), LexError> {
@@ -369,6 +422,30 @@ impl<'src> Lexer<'src> {
     }
 
     fn read_identifier_name(&mut self) -> Option<String> {
+
+        let start = self.pos;
+        if self
+            .peek_byte()
+            .is_some_and(|byte| byte.is_ascii() && is_identifier_start_byte(byte))
+        {
+            self.pos += 1;
+            while self
+                .peek_byte()
+                .is_some_and(|byte| byte.is_ascii() && is_identifier_part_byte(byte))
+            {
+                self.pos += 1;
+            }
+
+            if !matches!(self.peek_byte(), Some(b'\\') | Some(0x80..=0xFF)) {
+                return Some(
+                    std::str::from_utf8(&self.src[start..self.pos])
+                        .expect("ASCII identifier bytes are valid UTF-8")
+                        .to_owned(),
+                );
+            }
+            self.pos = start;
+        }
+
         let mut out = String::new();
 
         let cp = self.consume_identifier_codepoint(true)?;
@@ -791,6 +868,27 @@ impl<'src> Lexer<'src> {
     ) -> Result<Token, LexError> {
         self.pos += 1;
         self.last_string_had_legacy_escape = false;
+
+        let content_start = self.pos;
+        let mut cursor = self.pos;
+        while let Some(&byte) = self.src.get(cursor) {
+            if byte == quote {
+                let text = std::str::from_utf8(&self.src[content_start..cursor])
+                    .expect("ASCII string literal bytes are valid UTF-8")
+                    .to_owned();
+                self.pos = cursor + 1;
+                return Ok(Token {
+                    kind: TokenKind::String(text),
+                    span: Span::new(start, self.pos),
+                    preceded_by_line_terminator: preceded_by_lt,
+                });
+            }
+            if byte == b'\\' || byte >= 0x80 || is_line_terminator_byte(byte) {
+                break;
+            }
+            cursor += 1;
+        }
+
         let mut out: Vec<u16> = Vec::new();
         {
             let _profile = crate::parser::parse_profile::Guard::new(
@@ -1641,7 +1739,7 @@ mod tests {
             TokenKind::Regex { body, flags } => {
                 assert_eq!(body, "x");
                 assert_eq!(flags, "é");
-                assert_eq!(token.span.end, "/x/é".len());
+                assert_eq!(token.span.end(), "/x/é".len());
             }
             other => panic!("expected Regex, got {other:?}"),
         }

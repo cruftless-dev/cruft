@@ -1,18 +1,115 @@
 
 use std::rc::Rc;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     OnceLock,
 };
 
 const RAW_SURROGATE_MARKER_BASE: u32 = 0xF0000;
 
 static REGEXP_FIND_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_EXACT_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_EXACT_MATCHES: AtomicU64 = AtomicU64::new(0);
 static REGEXP_FIND_POSITIONS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_START_PRED_REJECTS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_FULL_MATCH_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static REGEXP_FIND_MATCHES: AtomicU64 = AtomicU64::new(0);
 static REGEXP_SIMPLE_DIGIT_MATCHES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_SIMPLE_ASCII_TOKEN_ALT_MATCHES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_SIMPLE_ASCII_TOKEN_ALT_BYTE_MATCHES: AtomicU64 = AtomicU64::new(0);
+
+static REGEXP_SIMPLE_ASCII_TOKEN_ALT_SPAN_MATCHES: AtomicU64 = AtomicU64::new(0);
+
+static REGEXP_SIMPLE_ASCII_ANCHORED_CANDIDATE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_SIMPLE_ASCII_ANCHORED_MATCHES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_SIMPLE_ASCII_ANCHORED_MISSES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_ANCHORED_DELIMITED_LITERAL_REJECTS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_ANCHORED_ASCII_ALPHABET_REJECTS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_ANCHORED_ASCII_TERMINAL_REJECTS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_REPLACE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_POSITIONS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_MATCH_POSITIONS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_REPLACE_POSITIONS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_OFFSET_REJECTS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_BRANCH_CHECKS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_MATCHES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_REQUIRED_LITERAL_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_REQUIRED_LITERAL_MISSES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_REQUIRED_LITERAL_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_LITERAL_WINDOW_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_LITERAL_WINDOW_CANDIDATES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_LITERAL_WINDOW_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_BITSET_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_BITSET_NS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_ALTERNATIVES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_CONTAINS_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_HAYSTACK_BYTES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_SAME_HAYSTACK_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_DISTINCT_HAYSTACK_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_LAST_HAYSTACK_PTR: AtomicUsize = AtomicUsize::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_LAST_HAYSTACK_LEN: AtomicUsize = AtomicUsize::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_SAME_JSSTRING_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_DISTINCT_JSSTRING_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_LAST_JSSTRING_PTR: AtomicUsize = AtomicUsize::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_LAST_JSSTRING_LEN: AtomicUsize = AtomicUsize::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_COMMON_PREFIX_BYTES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_COMMON_SUFFIX_BYTES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_NO_COMMON_EDGE_CALLS: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_PATTERN_ALPHABET_BYTES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_MATCHES: AtomicU64 = AtomicU64::new(0);
+static REGEXP_FIXED_ASCII_EXACT_ALT_NS: AtomicU64 = AtomicU64::new(0);
+
+fn regexp_fixed_ascii_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CRUFT_REGEXP_FIXED_ASCII_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn maybe_report_regexp_fixed_ascii_counters() {
+    if !regexp_fixed_ascii_counters_enabled() {
+        return;
+    }
+    eprintln!(
+        "[regexp-fixed-ascii-counters] calls={} replace_calls={} positions={} match_positions={} replace_positions={} offset_rejects={} branch_checks={} matches={} required_literal_calls={} required_literal_misses={} required_literal_ms={:.3} exact_alt_calls={} exact_alt_alternatives={} exact_alt_contains_calls={} exact_alt_haystack_bytes={} exact_alt_same_haystack_calls={} exact_alt_distinct_haystack_calls={} exact_alt_same_jsstring_calls={} exact_alt_distinct_jsstring_calls={} exact_alt_common_prefix_bytes={} exact_alt_common_suffix_bytes={} exact_alt_no_common_edge_calls={} exact_alt_pattern_alphabet_bytes={} exact_alt_matches={} exact_alt_ms={:.3} literal_window_calls={} literal_window_candidates={} literal_window_ms={:.3} bitset_calls={} bitset_ms={:.3} elapsed_ms={:.3}",
+        REGEXP_FIXED_ASCII_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_REPLACE_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_POSITIONS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_MATCH_POSITIONS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_REPLACE_POSITIONS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_OFFSET_REJECTS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_BRANCH_CHECKS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_MATCHES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_REQUIRED_LITERAL_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_REQUIRED_LITERAL_MISSES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_REQUIRED_LITERAL_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FIXED_ASCII_EXACT_ALT_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_ALTERNATIVES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_CONTAINS_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_HAYSTACK_BYTES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_SAME_HAYSTACK_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_DISTINCT_HAYSTACK_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_SAME_JSSTRING_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_DISTINCT_JSSTRING_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_COMMON_PREFIX_BYTES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_COMMON_SUFFIX_BYTES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_NO_COMMON_EDGE_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_PATTERN_ALPHABET_BYTES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_MATCHES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_EXACT_ALT_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FIXED_ASCII_LITERAL_WINDOW_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_LITERAL_WINDOW_CANDIDATES.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_LITERAL_WINDOW_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FIXED_ASCII_BITSET_CALLS.load(Ordering::Relaxed),
+        REGEXP_FIXED_ASCII_BITSET_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+        REGEXP_FIXED_ASCII_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
+    );
+}
 
 fn regexp_counters_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -52,13 +149,24 @@ fn maybe_report_regexp_counters(calls: u64) {
         return;
     }
     eprintln!(
-        "[regexp-counters] find_calls={} positions={} start_pred_rejects={} full_match_attempts={} matches={} simple_digit_matches={}",
+        "[regexp-counters] find_calls={} exact_calls={} exact_matches={} positions={} start_pred_rejects={} full_match_attempts={} matches={} simple_digit_matches={} simple_ascii_token_alt_matches={} simple_ascii_token_alt_byte_matches={} simple_ascii_token_alt_span_matches={} simple_ascii_anchored_candidates={} simple_ascii_anchored_matches={} simple_ascii_anchored_misses={} anchored_delimited_literal_rejects={} anchored_ascii_alphabet_rejects={} anchored_ascii_terminal_rejects={}",
         calls,
+        REGEXP_EXACT_CALLS.load(Ordering::Relaxed),
+        REGEXP_EXACT_MATCHES.load(Ordering::Relaxed),
         REGEXP_FIND_POSITIONS.load(Ordering::Relaxed),
         REGEXP_START_PRED_REJECTS.load(Ordering::Relaxed),
         REGEXP_FULL_MATCH_ATTEMPTS.load(Ordering::Relaxed),
         REGEXP_FIND_MATCHES.load(Ordering::Relaxed),
-        REGEXP_SIMPLE_DIGIT_MATCHES.load(Ordering::Relaxed)
+        REGEXP_SIMPLE_DIGIT_MATCHES.load(Ordering::Relaxed),
+        REGEXP_SIMPLE_ASCII_TOKEN_ALT_MATCHES.load(Ordering::Relaxed),
+        REGEXP_SIMPLE_ASCII_TOKEN_ALT_BYTE_MATCHES.load(Ordering::Relaxed),
+        REGEXP_SIMPLE_ASCII_TOKEN_ALT_SPAN_MATCHES.load(Ordering::Relaxed),
+        REGEXP_SIMPLE_ASCII_ANCHORED_CANDIDATE_CALLS.load(Ordering::Relaxed),
+        REGEXP_SIMPLE_ASCII_ANCHORED_MATCHES.load(Ordering::Relaxed),
+        REGEXP_SIMPLE_ASCII_ANCHORED_MISSES.load(Ordering::Relaxed),
+        REGEXP_ANCHORED_DELIMITED_LITERAL_REJECTS.load(Ordering::Relaxed),
+        REGEXP_ANCHORED_ASCII_ALPHABET_REJECTS.load(Ordering::Relaxed),
+        REGEXP_ANCHORED_ASCII_TERMINAL_REJECTS.load(Ordering::Relaxed),
     );
 }
 
@@ -175,6 +283,80 @@ impl StartPredicate {
                 .match_at(units, pos, flags.ignore_case, flags.unicode)
                 .is_some(),
         }
+    }
+}
+
+fn ascii_start_unit_table(pred: &StartPredicate, flags: &Flags) -> Option<[bool; 128]> {
+    if flags.unicode || flags.ignore_case {
+        return None;
+    }
+    let mut table = [false; 128];
+    match pred {
+        StartPredicate::Char(c) => {
+            if c.is_ascii() {
+                table[*c as usize] = true;
+                Some(table)
+            } else {
+                None
+            }
+        }
+        StartPredicate::Unit(unit) => {
+            if *unit < 128 {
+                table[*unit as usize] = true;
+                Some(table)
+            } else {
+                None
+            }
+        }
+        StartPredicate::Class(cc) => {
+            if cc.negated
+                || !cc
+                    .fast_ranges
+                    .as_deref()
+                    .is_some_and(|ranges| ranges.iter().all(|&(_, hi)| hi < 128))
+            {
+                return None;
+            }
+            for unit in 0u16..128 {
+                if char::from_u32(unit as u32)
+                    .is_some_and(|ch| cc.contains(ch, flags.ignore_case, flags.unicode))
+                {
+                    table[unit as usize] = true;
+                }
+            }
+            Some(table)
+        }
+    }
+}
+
+fn start_predicate_to_class_expr(pred: StartPredicate) -> Option<ClassExpr> {
+    match pred {
+        StartPredicate::Char(c) => Some(ClassExpr::Char(c)),
+        StartPredicate::Unit(u) => char::from_u32(u as u32)
+            .map(ClassExpr::Char)
+            .or_else(|| Some(ClassExpr::Surrogate(u))),
+        StartPredicate::Class(cc) if !cc.negated => Some(cc.expr),
+
+        StartPredicate::Class(_) => None,
+    }
+}
+
+fn merge_alt_start_predicates(items: &[Node]) -> Option<StartPredicate> {
+    let mut exprs = Vec::with_capacity(items.len());
+    for item in items {
+        let pred = first_consuming_predicate(item)?;
+        exprs.push(start_predicate_to_class_expr(pred)?);
+    }
+    match exprs.len() {
+        0 => None,
+        1 => Some(StartPredicate::Class(CharClass::new(
+            false,
+            exprs.pop().unwrap(),
+        ))),
+        _ => Some(StartPredicate::Class(CharClass::new(
+            false,
+            ClassExpr::Union(exprs),
+        ))),
     }
 }
 
@@ -592,6 +774,39 @@ impl CharClass {
         }
     }
 
+    fn match_lengths_are_single_code_unit(&self) -> bool {
+        fn char_is_single_code_unit(c: char) -> bool {
+            let mut buf = [0u16; 2];
+            c.encode_utf16(&mut buf).len() == 1
+        }
+
+        fn expr_is_single_unit(expr: &ClassExpr) -> bool {
+            match expr {
+                ClassExpr::Empty | ClassExpr::Surrogate(_) | ClassExpr::SurrogateRange(_, _) => {
+                    true
+                }
+                ClassExpr::Char(c) => char_is_single_code_unit(*c),
+                ClassExpr::Range(lo, hi) => {
+                    char_is_single_code_unit(*lo) && char_is_single_code_unit(*hi)
+                }
+                ClassExpr::Special(_) | ClassExpr::UnicodeRanges(_, _) => false,
+                ClassExpr::Union(items) | ClassExpr::Intersection(items) => {
+                    items.iter().all(expr_is_single_unit)
+                }
+                ClassExpr::Difference(a, b) => expr_is_single_unit(a) && expr_is_single_unit(b),
+                ClassExpr::Not(inner) => expr_is_single_unit(inner),
+                ClassExpr::Strings(items) => items.iter().all(|item| {
+                    item.chars()
+                        .map(|c| if char_is_single_code_unit(c) { 1 } else { 2 })
+                        .sum::<usize>()
+                        == 1
+                }),
+            }
+        }
+
+        expr_is_single_unit(&self.expr)
+    }
+
     fn match_at(
         &self,
         units: &[u16],
@@ -712,8 +927,20 @@ pub struct HandRolledRegex {
     pub source: Rc<String>,
     pub flags: Flags,
     pub ast: Node,
+
+    pub requires_faithful_code_units: bool,
     start_predicate: Option<StartPredicate>,
+    ascii_start_units: Option<Box<[bool; 128]>>,
     simple_digit: Option<SimpleDigitRegex>,
+    simple_ascii_token_alt: Option<SimpleAsciiTokenAlternation>,
+    simple_ascii_anchored_class_star: Option<SimpleAsciiAnchoredClassStar>,
+    simple_ascii_anchored_required_classes: Option<SimpleAsciiAnchoredRequiredClasses>,
+    simple_ascii_anchored_delimited_literal: Option<SimpleAsciiAnchoredDelimitedLiteral>,
+    simple_ascii_anchored_alphabet_reject: Option<SimpleAsciiAnchoredAlphabetReject>,
+    simple_ascii_anchored_terminal_reject: Option<SimpleAsciiAnchoredTerminalReject>,
+    simple_ascii_multiline_lazy_line: Option<SimpleAsciiMultilineLazyLine>,
+    simple_fixed_alt: Option<SimpleFixedAlternation>,
+    simple_fixed_ascii_tables: Option<SimpleFixedAsciiTables>,
     pub group_count: usize,
 
     pub named_groups: std::collections::HashMap<String, usize>,
@@ -729,10 +956,250 @@ pub struct HandMatch {
     pub captures: Vec<Option<(usize, usize)>>,
 }
 
+pub fn has_simple_ascii_token_alternation(re: &HandRolledRegex) -> bool {
+    re.simple_ascii_token_alt.is_some()
+}
+
+pub fn find_simple_ascii_token_alternation_bytes_at(
+    re: &HandRolledRegex,
+    input: &str,
+    start: usize,
+) -> Option<HandMatch> {
+    find_simple_ascii_token_alternation_span_at(re, input, start).map(|(start, end)| HandMatch {
+        start,
+        end,
+        captures: vec![Some((start, end))],
+    })
+}
+
+pub fn find_simple_ascii_token_alternation_span_at(
+    re: &HandRolledRegex,
+    input: &str,
+    start: usize,
+) -> Option<(usize, usize)> {
+    let simple = re.simple_ascii_token_alt.as_ref()?;
+    debug_assert!(input.is_ascii());
+    let bytes = input.as_bytes();
+    if start > bytes.len() {
+        return None;
+    }
+    let count_regexp = regexp_counters_enabled();
+    let call = if count_regexp {
+        REGEXP_FIND_CALLS.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        0
+    };
+    let matched = (start..bytes.len()).find_map(|try_at| {
+        simple_ascii_token_branch_end_at(simple, bytes, try_at).map(|end| (try_at, end))
+    });
+    if let Some((match_start, match_end)) = matched {
+        if count_regexp {
+            REGEXP_SIMPLE_ASCII_TOKEN_ALT_MATCHES.fetch_add(1, Ordering::Relaxed);
+            REGEXP_SIMPLE_ASCII_TOKEN_ALT_BYTE_MATCHES.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FIND_MATCHES.fetch_add(1, Ordering::Relaxed);
+            maybe_report_regexp_counters(call);
+        }
+        if count_regexp {
+            REGEXP_SIMPLE_ASCII_TOKEN_ALT_SPAN_MATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        return Some((match_start, match_end));
+    }
+    if count_regexp {
+        maybe_report_regexp_counters(call);
+    }
+    None
+}
+
+pub fn find_simple_ascii_token_alternation_bytes_exact_at(
+    re: &HandRolledRegex,
+    input: &str,
+    start: usize,
+) -> Option<HandMatch> {
+    find_simple_ascii_token_alternation_span_exact_at(re, input, start).map(|(start, end)| {
+        HandMatch {
+            start,
+            end,
+            captures: vec![Some((start, end))],
+        }
+    })
+}
+
+pub fn find_all_simple_ascii_multiline_lazy_line(
+    re: &HandRolledRegex,
+    input: &str,
+) -> Option<Vec<(usize, usize)>> {
+    let simple = re.simple_ascii_multiline_lazy_line.as_ref()?;
+    if !input.is_ascii() {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let mut candidate = cursor;
+        loop {
+            let found = bytes[candidate..]
+                .windows(simple.prefix.len())
+                .position(|window| window == simple.prefix.as_ref())
+                .map(|offset| candidate + offset);
+            let Some(start) = found else {
+                return Some(out);
+            };
+            if start == 0 || matches!(bytes[start - 1], b'\n' | b'\r') {
+                let tail = &bytes[start + simple.prefix.len()..];
+                let line_end = tail
+                    .iter()
+                    .position(|byte| matches!(*byte, b'\n' | b'\r'))
+                    .map(|offset| start + simple.prefix.len() + offset)
+                    .unwrap_or(bytes.len());
+                out.push((start, line_end));
+                cursor = line_end;
+                break;
+            }
+            candidate = start + 1;
+            if candidate + simple.prefix.len() > bytes.len() {
+                return Some(out);
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn find_simple_ascii_token_alternation_span_exact_at(
+    re: &HandRolledRegex,
+    input: &str,
+    start: usize,
+) -> Option<(usize, usize)> {
+    let simple = re.simple_ascii_token_alt.as_ref()?;
+    debug_assert!(input.is_ascii());
+    let bytes = input.as_bytes();
+    let count_regexp = regexp_counters_enabled();
+    let call = if count_regexp {
+        REGEXP_EXACT_CALLS.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        0
+    };
+    let end = (start < bytes.len())
+        .then(|| simple_ascii_token_branch_end_at(simple, bytes, start))
+        .flatten();
+    if let Some(match_end) = end {
+        if count_regexp {
+            REGEXP_EXACT_MATCHES.fetch_add(1, Ordering::Relaxed);
+            REGEXP_SIMPLE_ASCII_TOKEN_ALT_MATCHES.fetch_add(1, Ordering::Relaxed);
+            REGEXP_SIMPLE_ASCII_TOKEN_ALT_BYTE_MATCHES.fetch_add(1, Ordering::Relaxed);
+            maybe_report_regexp_counters(call);
+        }
+        if count_regexp {
+            REGEXP_SIMPLE_ASCII_TOKEN_ALT_SPAN_MATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        return Some((start, match_end));
+    }
+    if count_regexp {
+        maybe_report_regexp_counters(call);
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 struct SimpleDigitRegex {
     atoms: Vec<SimpleDigitAtom>,
     group_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleAsciiTokenAlternation {
+    branches: Vec<SimpleAsciiTokenBranch>,
+}
+
+#[derive(Debug, Clone)]
+enum SimpleAsciiTokenBranch {
+    One(Box<[bool; 128]>),
+    Run {
+        first: Box<[bool; 128]>,
+        rest: Box<[bool; 128]>,
+    },
+    Fixed(Box<[u8]>),
+}
+
+#[derive(Debug, Clone)]
+struct SimpleAsciiAnchoredClassStar {
+    first: Box<[bool; 128]>,
+    rest: Box<[bool; 128]>,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleAsciiAnchoredRequiredClasses {
+    required: Vec<Box<[bool; 128]>>,
+    body: Box<[bool; 128]>,
+    min: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleAsciiAnchoredDelimitedLiteral {
+    delimiter: u16,
+    repetitions: usize,
+    terminal: u16,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleAsciiAnchoredAlphabetReject {
+    allowed: Box<[bool; 128]>,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleAsciiAnchoredTerminalReject {
+    terminal: u16,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleFixedAlternation {
+    branches: Vec<Vec<SimpleFixedAtom>>,
+    group_count: usize,
+
+    common_unit_prefix_len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleFixedAsciiTables {
+    branch_tables: Vec<Vec<[bool; 256]>>,
+    offset_tables: Option<Vec<[bool; 256]>>,
+    required_ascii_literals: Option<Vec<String>>,
+    required_ascii_literal_windows: Option<Vec<SimpleFixedLiteralWindow>>,
+    exact_ascii_alternatives: Option<Vec<String>>,
+    pair_filter: Option<SimpleFixedPairFilter>,
+    bitset_masks: Option<SimpleFixedBitsetMasks>,
+    fixed_width: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleFixedLiteralWindow {
+    branch_index: usize,
+    offset: usize,
+    literal: String,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleFixedPairFilter {
+    offset: usize,
+    pairs: Box<[bool; 65536]>,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleFixedBitsetMasks {
+    char_masks: Box<[u128; 256]>,
+    start_mask: u128,
+    end_mask: u128,
+}
+
+pub enum AsciiReplaceResult {
+    Unchanged,
+    Replaced(String),
+}
+
+#[derive(Debug, Clone)]
+enum SimpleFixedAtom {
+    Unit(u16),
+    Class(CharClass),
 }
 
 #[derive(Debug, Clone)]
@@ -842,6 +1309,7 @@ fn first_consuming_predicate(node: &Node) -> Option<StartPredicate> {
         Node::Char(c) => Some(StartPredicate::Char(*c)),
         Node::Unit(u) => Some(StartPredicate::Unit(*u)),
         Node::Class(cc) => Some(StartPredicate::Class(cc.clone())),
+        Node::Alt(items) => merge_alt_start_predicates(items),
         Node::Group { inner, .. } | Node::NonCapture(inner) => first_consuming_predicate(inner),
 
         Node::Modifier { inner, on, off } if !on.0 && !off.0 => first_consuming_predicate(inner),
@@ -973,6 +1441,333 @@ fn simple_ascii_class_units(class: &CharClass) -> Option<Vec<u16>> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SimpleAsciiMultilineLazyLine {
+    prefix: Box<[u8]>,
+}
+
+fn ascii_literal_nodes(nodes: &[Node]) -> Option<Box<[u8]>> {
+    let mut bytes = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            Node::Char(ch) if ch.is_ascii() => bytes.push(*ch as u8),
+            Node::Unit(unit) if *unit < 128 => bytes.push(*unit as u8),
+            _ => return None,
+        }
+    }
+    (!bytes.is_empty()).then(|| bytes.into_boxed_slice())
+}
+
+fn is_ascii_multiline_start_literal(node: &Node) -> bool {
+    let Node::Concat(nodes) = node else {
+        return false;
+    };
+    matches!(nodes.first(), Some(Node::Anchor(AnchorKind::Start)))
+        && ascii_literal_nodes(&nodes[1..]).is_some()
+}
+
+fn try_compile_simple_ascii_multiline_lazy_line(
+    ast: &Node,
+    flags: &Flags,
+    group_count: usize,
+) -> Option<SimpleAsciiMultilineLazyLine> {
+    if group_count != 0 || flags.ignore_case || !flags.multiline || !flags.dot_all || flags.unicode
+    {
+        return None;
+    }
+    let Node::Concat(items) = ast else {
+        return None;
+    };
+    let repeat_at = items
+        .iter()
+        .position(|item| matches!(item, Node::Repeat { .. }))?;
+    if repeat_at < 2 || repeat_at + 2 != items.len() {
+        return None;
+    }
+    if !matches!(items[0], Node::Anchor(AnchorKind::Start)) {
+        return None;
+    }
+    let Node::Repeat {
+        inner,
+        min,
+        max,
+        greedy,
+    } = &items[repeat_at]
+    else {
+        return None;
+    };
+    if !matches!(inner.as_ref(), Node::AnyChar) || *min != 0 || max.is_some() || *greedy {
+        return None;
+    }
+    let Node::Look {
+        ahead: true,
+        positive: true,
+        inner,
+    } = &items[repeat_at + 1]
+    else {
+        return None;
+    };
+    let Node::Alt(branches) = inner.as_ref() else {
+        return None;
+    };
+    if branches.len() != 2
+        || !matches!(branches[1], Node::Anchor(AnchorKind::End))
+        || !is_ascii_multiline_start_literal(&branches[0])
+    {
+        return None;
+    }
+    Some(SimpleAsciiMultilineLazyLine {
+        prefix: ascii_literal_nodes(&items[1..repeat_at])?,
+    })
+}
+
+fn try_compile_simple_ascii_anchored_class_star(
+    ast: &Node,
+    flags: &Flags,
+    group_count: usize,
+) -> Option<SimpleAsciiAnchoredClassStar> {
+    if group_count != 0 || flags.ignore_case || flags.multiline || flags.dot_all || flags.unicode {
+        return None;
+    }
+    let Node::Concat(items) = ast else {
+        return None;
+    };
+    let [Node::Anchor(AnchorKind::Start), Node::Class(first), Node::Repeat {
+        inner,
+        min,
+        max,
+        greedy,
+    }, Node::Anchor(AnchorKind::End)] = items.as_slice()
+    else {
+        return None;
+    };
+    if *min != 0 || max.is_some() || !*greedy {
+        return None;
+    }
+    let Node::Class(rest) = inner.as_ref() else {
+        return None;
+    };
+    let to_table = |class: &CharClass| {
+        let mut table = Box::new([false; 128]);
+        for unit in simple_ascii_class_units(class)? {
+            table[unit as usize] = true;
+        }
+        Some(table)
+    };
+    Some(SimpleAsciiAnchoredClassStar {
+        first: to_table(first)?,
+        rest: to_table(rest)?,
+    })
+}
+
+fn try_compile_simple_ascii_anchored_required_classes(
+    ast: &Node,
+    flags: &Flags,
+    group_count: usize,
+) -> Option<SimpleAsciiAnchoredRequiredClasses> {
+    if group_count != 0 || flags.ignore_case || flags.multiline || flags.dot_all || flags.unicode {
+        return None;
+    }
+    let Node::Concat(items) = ast else {
+        return None;
+    };
+    if !matches!(items.first(), Some(Node::Anchor(AnchorKind::Start)))
+        || !matches!(items.last(), Some(Node::Anchor(AnchorKind::End)))
+        || items.len() < 5
+    {
+        return None;
+    }
+    let Node::Repeat {
+        inner,
+        min,
+        max,
+        greedy,
+    } = &items[items.len() - 2]
+    else {
+        return None;
+    };
+    if *min == 0 || max.is_some() || !*greedy {
+        return None;
+    }
+    let Node::Class(body_class) = inner.as_ref() else {
+        return None;
+    };
+    let table = |class: &CharClass| {
+        let mut table = Box::new([false; 128]);
+        for unit in simple_ascii_class_units(class)? {
+            table[unit as usize] = true;
+        }
+        Some(table)
+    };
+    let body = table(body_class)?;
+    if body[b'\n' as usize] || body[b'\r' as usize] {
+        return None;
+    }
+    let mut required = Vec::new();
+    for item in &items[1..items.len() - 2] {
+        let Node::Look {
+            ahead: true,
+            positive: true,
+            inner,
+        } = item
+        else {
+            return None;
+        };
+        let Node::Concat(look_items) = inner.as_ref() else {
+            return None;
+        };
+        let [Node::Repeat {
+            inner: any,
+            min: zero,
+            max,
+            greedy,
+        }, Node::Class(class)] = look_items.as_slice()
+        else {
+            return None;
+        };
+        if !matches!(any.as_ref(), Node::AnyChar) || *zero != 0 || max.is_some() || !*greedy {
+            return None;
+        }
+        required.push(table(class)?);
+    }
+    (!required.is_empty()).then_some(SimpleAsciiAnchoredRequiredClasses {
+        required,
+        body,
+        min: *min,
+    })
+}
+
+fn unwrap_transparent_group(node: &Node) -> &Node {
+    match node {
+        Node::Group { inner, .. } | Node::NonCapture(inner) => unwrap_transparent_group(inner),
+        _ => node,
+    }
+}
+
+fn is_any_star(node: &Node) -> bool {
+    matches!(node, Node::Repeat { inner, min: 0, max: None, .. } if matches!(inner.as_ref(), Node::AnyChar))
+}
+
+fn try_compile_simple_ascii_anchored_delimited_literal(
+    ast: &Node,
+    flags: &Flags,
+) -> Option<SimpleAsciiAnchoredDelimitedLiteral> {
+    if flags.ignore_case || flags.multiline || flags.dot_all || flags.unicode {
+        return None;
+    }
+    let Node::Concat(items) = ast else {
+        return None;
+    };
+    let [Node::Anchor(AnchorKind::Start), Node::Repeat {
+        inner,
+        min,
+        max: Some(max),
+        ..
+    }, Node::Char(terminal)] = items.as_slice()
+    else {
+        return None;
+    };
+    if min != max || *min == 0 || !terminal.is_ascii() {
+        return None;
+    }
+    let Node::Concat(repeated) = unwrap_transparent_group(inner.as_ref()) else {
+        return None;
+    };
+    let [any_star, Node::Char(delimiter)] = repeated.as_slice() else {
+        return None;
+    };
+    if !is_any_star(any_star) || !delimiter.is_ascii() {
+        return None;
+    }
+    Some(SimpleAsciiAnchoredDelimitedLiteral {
+        delimiter: *delimiter as u16,
+        repetitions: *min,
+        terminal: *terminal as u16,
+    })
+}
+
+fn collect_ascii_consumers(node: &Node, flags: &Flags, allowed: &mut [bool; 128]) -> bool {
+    match node {
+        Node::Char(ch) if ch.is_ascii() => {
+            allowed[*ch as usize] = true;
+            true
+        }
+        Node::Unit(unit) if *unit < 128 => {
+            allowed[*unit as usize] = true;
+            true
+        }
+
+        Node::Class(class) => {
+            for unit in 0u8..=127 {
+                if class.contains(unit as char, flags.ignore_case, flags.unicode) {
+                    allowed[unit as usize] = true;
+                }
+            }
+            true
+        }
+        Node::Concat(items) | Node::Alt(items) => items
+            .iter()
+            .all(|item| collect_ascii_consumers(item, flags, allowed)),
+        Node::Repeat { inner, .. } | Node::NonCapture(inner) | Node::Group { inner, .. } => {
+            collect_ascii_consumers(inner, flags, allowed)
+        }
+        _ => false,
+    }
+}
+
+fn try_compile_simple_ascii_anchored_alphabet_reject(
+    ast: &Node,
+    flags: &Flags,
+) -> Option<SimpleAsciiAnchoredAlphabetReject> {
+    if flags.ignore_case || flags.multiline || flags.dot_all || flags.unicode {
+        return None;
+    }
+    let Node::Concat(items) = ast else {
+        return None;
+    };
+    if items.len() < 3
+        || !matches!(items.first(), Some(Node::Anchor(AnchorKind::Start)))
+        || !matches!(items.last(), Some(Node::Anchor(AnchorKind::End)))
+    {
+        return None;
+    }
+    let mut allowed = [false; 128];
+
+    items[1..items.len() - 1]
+        .iter()
+        .all(|item| collect_ascii_consumers(item, flags, &mut allowed))
+        .then_some(SimpleAsciiAnchoredAlphabetReject {
+            allowed: Box::new(allowed),
+        })
+}
+
+fn try_compile_simple_ascii_anchored_terminal_reject(
+    ast: &Node,
+    flags: &Flags,
+) -> Option<SimpleAsciiAnchoredTerminalReject> {
+    if flags.ignore_case || flags.multiline || flags.dot_all || flags.unicode {
+        return None;
+    }
+    let Node::Concat(items) = ast else {
+        return None;
+    };
+    if items.len() < 4
+        || !matches!(items.first(), Some(Node::Anchor(AnchorKind::Start)))
+        || !matches!(items.last(), Some(Node::Anchor(AnchorKind::End)))
+        || !items[1..items.len() - 2].iter().all(is_any_star)
+    {
+        return None;
+    }
+    let Node::Char(terminal) = items[items.len() - 2] else {
+        return None;
+    };
+    terminal
+        .is_ascii()
+        .then_some(SimpleAsciiAnchoredTerminalReject {
+            terminal: terminal as u16,
+        })
+}
+
 fn collect_simple_ascii_class_units(expr: &ClassExpr, out: &mut Vec<u16>) -> Option<()> {
     match expr {
         ClassExpr::Char(c) => {
@@ -985,6 +1780,10 @@ fn collect_simple_ascii_class_units(expr: &ClassExpr, out: &mut Vec<u16>) -> Opt
                 None
             }
         }
+        ClassExpr::Range(lo, hi) if *lo <= *hi && (*hi as u32) < 0x80 => {
+            out.extend((*lo as u16)..=(*hi as u16));
+            Some(())
+        }
         ClassExpr::Union(items) => {
             for item in items {
                 collect_simple_ascii_class_units(item, out)?;
@@ -993,6 +1792,106 @@ fn collect_simple_ascii_class_units(expr: &ClassExpr, out: &mut Vec<u16>) -> Opt
         }
         _ => None,
     }
+}
+
+fn simple_ascii_class_table(class: &CharClass) -> Option<Box<[bool; 128]>> {
+    if class.negated {
+        return None;
+    }
+    let mut table = Box::new([false; 128]);
+    for unit in 0u8..=127 {
+        table[unit as usize] = class.contains(unit as char, false, false);
+    }
+    table.iter().any(|matched| *matched).then_some(table)
+}
+
+fn simple_ascii_fixed_token(node: &Node) -> Option<Box<[u8]>> {
+    let mut bytes = Vec::new();
+    let nodes = match node {
+        Node::Concat(nodes) => nodes.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    for node in nodes {
+        match node {
+            Node::Char(ch) if ch.is_ascii() => bytes.push(*ch as u8),
+            Node::Unit(unit) if *unit < 128 => bytes.push(*unit as u8),
+            _ => return None,
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes.into_boxed_slice())
+}
+
+fn simple_ascii_token_branch(node: &Node) -> Option<SimpleAsciiTokenBranch> {
+    if let Node::Class(class) = node {
+        return Some(SimpleAsciiTokenBranch::One(simple_ascii_class_table(
+            class,
+        )?));
+    }
+    if let Node::Repeat {
+        inner,
+        min: 1,
+        max: None,
+        greedy: true,
+    } = node
+    {
+        let Node::Class(class) = inner.as_ref() else {
+            return None;
+        };
+        let table = simple_ascii_class_table(class)?;
+        return Some(SimpleAsciiTokenBranch::Run {
+            first: table.clone(),
+            rest: table,
+        });
+    }
+    if let Node::Concat(items) = node {
+        if let [Node::Class(first), Node::Repeat {
+            inner,
+            min: 0,
+            max: None,
+            greedy: true,
+        }] = items.as_slice()
+        {
+            let Node::Class(rest) = inner.as_ref() else {
+                return None;
+            };
+            return Some(SimpleAsciiTokenBranch::Run {
+                first: simple_ascii_class_table(first)?,
+                rest: simple_ascii_class_table(rest)?,
+            });
+        }
+    }
+    Some(SimpleAsciiTokenBranch::Fixed(simple_ascii_fixed_token(
+        node,
+    )?))
+}
+
+fn try_compile_simple_ascii_token_alternation(
+    ast: &Node,
+    flags: &Flags,
+    group_count: usize,
+) -> Option<SimpleAsciiTokenAlternation> {
+    if group_count != 0 || flags.ignore_case || flags.multiline || flags.dot_all || flags.unicode {
+        return None;
+    }
+    let items = match ast {
+        Node::Alt(items) => items.as_slice(),
+
+        Node::Concat(items) if matches!(items.as_slice(), [Node::Alt(_)]) => {
+            let Node::Alt(items) = &items[0] else {
+                unreachable!();
+            };
+            items.as_slice()
+        }
+        _ => return None,
+    };
+    if items.len() < 2 {
+        return None;
+    }
+    let branches = items
+        .iter()
+        .map(simple_ascii_token_branch)
+        .collect::<Option<Vec<_>>>()?;
+    Some(SimpleAsciiTokenAlternation { branches })
 }
 
 pub fn compile(pattern: &str, flag_str: &str) -> Result<HandRolledRegex, String> {
@@ -1033,13 +1932,47 @@ pub fn compile(pattern: &str, flag_str: &str) -> Result<HandRolledRegex, String>
     let named_groups = p.named_groups.clone();
     let named_group_order = p.named_group_order.clone();
     let start_predicate = first_consuming_predicate(&ast);
+    let ascii_start_units = start_predicate
+        .as_ref()
+        .and_then(|pred| ascii_start_unit_table(pred, &flags))
+        .map(Box::new);
     let simple_digit = try_compile_simple_digit_regex(&ast, &flags, p.group_count);
+    let simple_ascii_token_alt =
+        try_compile_simple_ascii_token_alternation(&ast, &flags, p.group_count);
+    let simple_fixed_alt = try_compile_simple_fixed_alternation(&ast, p.group_count);
+    let simple_fixed_ascii_tables = simple_fixed_alt
+        .as_ref()
+        .and_then(|simple| compile_simple_fixed_ascii_tables(simple, &flags));
+    let simple_ascii_anchored_class_star =
+        try_compile_simple_ascii_anchored_class_star(&ast, &flags, p.group_count);
+    let simple_ascii_anchored_required_classes =
+        try_compile_simple_ascii_anchored_required_classes(&ast, &flags, p.group_count);
+    let simple_ascii_anchored_delimited_literal =
+        try_compile_simple_ascii_anchored_delimited_literal(&ast, &flags);
+    let simple_ascii_anchored_alphabet_reject =
+        try_compile_simple_ascii_anchored_alphabet_reject(&ast, &flags);
+    let simple_ascii_anchored_terminal_reject =
+        try_compile_simple_ascii_anchored_terminal_reject(&ast, &flags);
+    let simple_ascii_multiline_lazy_line =
+        try_compile_simple_ascii_multiline_lazy_line(&ast, &flags, p.group_count);
     let no_backref = !has_backreference(&ast);
+    let requires_faithful_code_units = has_class_surrogate(&ast) || has_unit_atom(&ast);
     Ok(HandRolledRegex {
         source: Rc::new(pattern.to_string()),
         flags,
+        requires_faithful_code_units,
         start_predicate,
+        ascii_start_units,
         simple_digit,
+        simple_ascii_token_alt,
+        simple_ascii_anchored_class_star,
+        simple_ascii_anchored_required_classes,
+        simple_ascii_anchored_delimited_literal,
+        simple_ascii_anchored_alphabet_reject,
+        simple_ascii_anchored_terminal_reject,
+        simple_ascii_multiline_lazy_line,
+        simple_fixed_alt,
+        simple_fixed_ascii_tables,
         ast,
         group_count: p.group_count,
         named_groups,
@@ -2203,11 +3136,106 @@ pub fn disarm_backtrack_interrupt() {
     RX_TRIPPED.with(|t| t.set(false));
 }
 
+pub fn backtrack_interrupt_armed() -> bool {
+    RX_INTERRUPT.with(|interrupt| interrupt.borrow().is_some())
+}
+
+pub fn backtrack_interrupt_tripped() -> bool {
+    RX_TRIPPED.with(|tripped| tripped.get())
+}
+
 fn repeat_cont_memo_key(rest: &[Node], pos: usize, end_limit: usize) -> (String, usize, usize) {
     (format!("{:?}", rest), pos, end_limit)
 }
 
 pub fn find_at(re: &HandRolledRegex, units: &[u16], start: usize) -> Option<HandMatch> {
+    find_at_until(re, units, start, units.len())
+}
+
+pub fn find_exact_at(re: &HandRolledRegex, units: &[u16], start: usize) -> Option<HandMatch> {
+
+    REPEAT_CONT_FAIL_MEMO.with(|m| {
+        *m.borrow_mut() = if re.no_backref {
+            Some(std::collections::HashSet::new())
+        } else {
+            None
+        };
+    });
+    RX_ARMED.with(|a| a.set(RX_INTERRUPT.with(|i| i.borrow().is_some())));
+    RX_STEPS.with(|c| c.set(0));
+    RX_TRIPPED.with(|t| t.set(false));
+
+    let count_regexp = regexp_counters_enabled();
+    let regexp_call_count = if count_regexp {
+        REGEXP_EXACT_CALLS.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        0
+    };
+    if start > units.len() {
+        if count_regexp {
+            maybe_report_regexp_counters(regexp_call_count);
+        }
+        return None;
+    }
+
+    if re.flags.unicode
+        && start > 0
+        && start < units.len()
+        && (0xD800..=0xDBFF).contains(&units[start - 1])
+        && (0xDC00..=0xDFFF).contains(&units[start])
+    {
+        if count_regexp {
+            maybe_report_regexp_counters(regexp_call_count);
+        }
+        return None;
+    }
+    if let Some(first_units) = re.ascii_start_units.as_ref() {
+        let Some(unit) = units.get(start).copied() else {
+            if count_regexp {
+                maybe_report_regexp_counters(regexp_call_count);
+            }
+            return None;
+        };
+        if unit >= 128 || !first_units[unit as usize] {
+            if count_regexp {
+                maybe_report_regexp_counters(regexp_call_count);
+            }
+            return None;
+        }
+    }
+    if let Some(pred) = &re.start_predicate {
+        if !pred.matches_at(units, start, &re.flags) {
+            if count_regexp {
+                maybe_report_regexp_counters(regexp_call_count);
+            }
+            return None;
+        }
+    }
+    let mut caps: Vec<Option<(usize, usize)>> = vec![None; re.group_count + 1];
+    let Some(end) = mat(&re.ast, units, start, &re.flags, &mut caps, units.len()) else {
+        if count_regexp {
+            maybe_report_regexp_counters(regexp_call_count);
+        }
+        return None;
+    };
+    caps[0] = Some((start, end));
+    if count_regexp {
+        REGEXP_EXACT_MATCHES.fetch_add(1, Ordering::Relaxed);
+        maybe_report_regexp_counters(regexp_call_count);
+    }
+    Some(HandMatch {
+        start,
+        end,
+        captures: caps,
+    })
+}
+
+pub fn find_at_until(
+    re: &HandRolledRegex,
+    units: &[u16],
+    start: usize,
+    end_limit: usize,
+) -> Option<HandMatch> {
 
     REPEAT_CONT_FAIL_MEMO.with(|m| {
         *m.borrow_mut() = if re.no_backref {
@@ -2220,20 +3248,140 @@ pub fn find_at(re: &HandRolledRegex, units: &[u16], start: usize) -> Option<Hand
     RX_ARMED.with(|a| a.set(RX_INTERRUPT.with(|i| i.borrow().is_some())));
     RX_STEPS.with(|c| c.set(0));
     RX_TRIPPED.with(|t| t.set(false));
+    let interrupt_armed = backtrack_interrupt_armed();
     let count_regexp = regexp_counters_enabled();
     let regexp_call_count = if count_regexp {
         REGEXP_FIND_CALLS.fetch_add(1, Ordering::Relaxed) + 1
     } else {
         0
     };
-    if let Some(m) = find_duplicate_singleton(re, units, start) {
+    if let Some(simple) = (!interrupt_armed)
+        .then_some(&re.simple_ascii_anchored_required_classes)
+        .and_then(|option| option.as_ref())
+    {
+        if start == 0
+            && end_limit == units.len()
+            && units.len() >= simple.min
+            && units
+                .iter()
+                .all(|unit| *unit < 128 && simple.body[*unit as usize])
+            && simple
+                .required
+                .iter()
+                .all(|required| units.iter().any(|unit| required[*unit as usize]))
+        {
+            if count_regexp {
+                REGEXP_FIND_MATCHES.fetch_add(1, Ordering::Relaxed);
+                maybe_report_regexp_counters(regexp_call_count);
+            }
+            return Some(HandMatch {
+                start: 0,
+                end: units.len(),
+                captures: vec![Some((0, units.len()))],
+            });
+        }
+        if start == 0 && end_limit == units.len() && units.iter().all(|unit| *unit < 128) {
+            if count_regexp {
+                maybe_report_regexp_counters(regexp_call_count);
+            }
+            return None;
+        }
+    }
+    if let Some(simple) = (!interrupt_armed)
+        .then_some(&re.simple_ascii_anchored_delimited_literal)
+        .and_then(|option| option.as_ref())
+    {
+        if start == 0 && end_limit == units.len() {
+            let mut delimiters = 0usize;
+            let possible = units.windows(2).any(|pair| {
+                if pair[0] == simple.delimiter {
+                    delimiters += 1;
+                    delimiters >= simple.repetitions && pair[1] == simple.terminal
+                } else {
+                    false
+                }
+            });
+            if !possible {
+                if count_regexp {
+                    REGEXP_ANCHORED_DELIMITED_LITERAL_REJECTS.fetch_add(1, Ordering::Relaxed);
+                    maybe_report_regexp_counters(regexp_call_count);
+                }
+                return None;
+            }
+        }
+    }
+    if let Some(simple) = (!interrupt_armed)
+        .then_some(&re.simple_ascii_anchored_alphabet_reject)
+        .and_then(|option| option.as_ref())
+    {
+        if start == 0
+            && end_limit == units.len()
+            && units
+                .iter()
+                .any(|unit| *unit < 128 && !simple.allowed[*unit as usize])
+        {
+            if count_regexp {
+                REGEXP_ANCHORED_ASCII_ALPHABET_REJECTS.fetch_add(1, Ordering::Relaxed);
+                maybe_report_regexp_counters(regexp_call_count);
+            }
+            return None;
+        }
+    }
+    if let Some(simple) = (!interrupt_armed)
+        .then_some(&re.simple_ascii_anchored_terminal_reject)
+        .and_then(|option| option.as_ref())
+    {
+        if start == 0 && end_limit == units.len() && units.last().copied() != Some(simple.terminal)
+        {
+            if count_regexp {
+                REGEXP_ANCHORED_ASCII_TERMINAL_REJECTS.fetch_add(1, Ordering::Relaxed);
+                maybe_report_regexp_counters(regexp_call_count);
+            }
+            return None;
+        }
+    }
+    if let Some(simple) = (!interrupt_armed)
+        .then_some(&re.simple_ascii_anchored_class_star)
+        .and_then(|option| option.as_ref())
+    {
+        if start == 0 && end_limit == units.len() && units.iter().all(|unit| *unit < 128) {
+            if count_regexp {
+                REGEXP_SIMPLE_ASCII_ANCHORED_CANDIDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            let matched = units
+                .first()
+                .is_some_and(|unit| simple.first[*unit as usize])
+                && units.iter().skip(1).all(|unit| simple.rest[*unit as usize]);
+            if matched {
+                if count_regexp {
+                    REGEXP_SIMPLE_ASCII_ANCHORED_MATCHES.fetch_add(1, Ordering::Relaxed);
+                    REGEXP_FIND_MATCHES.fetch_add(1, Ordering::Relaxed);
+                    maybe_report_regexp_counters(regexp_call_count);
+                }
+                return Some(HandMatch {
+                    start: 0,
+                    end: units.len(),
+                    captures: vec![Some((0, units.len()))],
+                });
+            }
+            if count_regexp {
+                REGEXP_SIMPLE_ASCII_ANCHORED_MISSES.fetch_add(1, Ordering::Relaxed);
+                maybe_report_regexp_counters(regexp_call_count);
+            }
+            return None;
+        }
+    }
+    if let Some(m) = (!interrupt_armed)
+        .then(|| find_duplicate_singleton(re, units, start))
+        .flatten()
+    {
         if count_regexp {
             REGEXP_FIND_MATCHES.fetch_add(1, Ordering::Relaxed);
             maybe_report_regexp_counters(regexp_call_count);
         }
         return Some(m);
     }
-    if regexp_simple_digit_fast_enabled() {
+    if !interrupt_armed && regexp_simple_digit_fast_enabled() {
         if let Some(m) = find_simple_digit(re, units, start) {
             if count_regexp {
                 REGEXP_SIMPLE_DIGIT_MATCHES.fetch_add(1, Ordering::Relaxed);
@@ -2243,6 +3391,27 @@ pub fn find_at(re: &HandRolledRegex, units: &[u16], start: usize) -> Option<Hand
             return Some(m);
         }
     }
+    if let Some(m) = (!interrupt_armed)
+        .then(|| find_simple_ascii_token_alternation(re, units, start))
+        .flatten()
+    {
+        if count_regexp {
+            REGEXP_SIMPLE_ASCII_TOKEN_ALT_MATCHES.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FIND_MATCHES.fetch_add(1, Ordering::Relaxed);
+            maybe_report_regexp_counters(regexp_call_count);
+        }
+        return Some(m);
+    }
+    if !interrupt_armed && re.simple_fixed_alt.is_some() {
+        let m = find_simple_fixed_alternation(re, units, start);
+        if count_regexp {
+            if m.is_some() {
+                REGEXP_FIND_MATCHES.fetch_add(1, Ordering::Relaxed);
+            }
+            maybe_report_regexp_counters(regexp_call_count);
+        }
+        return m;
+    }
     if start > units.len() {
         if count_regexp {
             maybe_report_regexp_counters(regexp_call_count);
@@ -2250,7 +3419,20 @@ pub fn find_at(re: &HandRolledRegex, units: &[u16], start: usize) -> Option<Hand
         return None;
     }
 
-    for try_at in start..=units.len() {
+    let end_limit = end_limit.min(units.len());
+    for try_at in start..=end_limit {
+        if interrupt_armed
+            && try_at & 0x1FFF == 0
+            && RX_INTERRUPT.with(|interrupt| {
+                interrupt
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            })
+        {
+            RX_TRIPPED.with(|tripped| tripped.set(true));
+            break;
+        }
         if count_regexp {
             REGEXP_FIND_POSITIONS.fetch_add(1, Ordering::Relaxed);
         }
@@ -2262,6 +3444,14 @@ pub fn find_at(re: &HandRolledRegex, units: &[u16], start: usize) -> Option<Hand
             && (0xDC00..=0xDFFF).contains(&units[try_at])
         {
             continue;
+        }
+        if let Some(first_units) = re.ascii_start_units.as_ref() {
+            let Some(unit) = units.get(try_at).copied() else {
+                continue;
+            };
+            if unit >= 128 || !first_units[unit as usize] {
+                continue;
+            }
         }
         if let Some(pred) = &re.start_predicate {
             if !pred.matches_at(units, try_at, &re.flags) {
@@ -2294,6 +3484,1605 @@ pub fn find_at(re: &HandRolledRegex, units: &[u16], start: usize) -> Option<Hand
     None
 }
 
+pub fn find_all_ascii_fixed_nocapture(
+    re: &HandRolledRegex,
+    input: &str,
+) -> Option<Vec<(usize, usize)>> {
+    if re.flags.unicode || re.flags.ignore_case || re.group_count != 0 || !input.is_ascii() {
+        return None;
+    }
+    let simple = re.simple_fixed_alt.as_ref()?;
+    if simple.branches.is_empty() {
+        return None;
+    }
+    let first_units = re.ascii_start_units.as_ref();
+    let cached_tables = re.simple_fixed_ascii_tables.as_ref();
+    let branch_tables;
+    let offset_tables;
+    let fixed_width;
+    let required_literals_owned;
+    let literal_windows_owned;
+    let pair_filter_owned;
+    let (
+        branch_tables,
+        offset_tables,
+        required_literals,
+        literal_windows,
+        pair_filter,
+        fixed_width,
+    ) = if let Some(cached_tables) = cached_tables {
+        (
+            cached_tables.branch_tables.as_slice(),
+            cached_tables.offset_tables.as_deref(),
+            cached_tables.required_ascii_literals.as_deref(),
+            cached_tables.required_ascii_literal_windows.as_deref(),
+            cached_tables.pair_filter.as_ref(),
+            cached_tables.fixed_width,
+        )
+    } else {
+        branch_tables = simple_fixed_ascii_branch_tables(simple, &re.flags)?;
+        fixed_width = simple.branches.first().map(|branch| branch.len())?;
+        offset_tables = simple
+            .branches
+            .iter()
+            .all(|branch| branch.len() == fixed_width)
+            .then(|| ascii_fixed_alt_offset_tables(&simple.branches, &branch_tables))
+            .flatten();
+        required_literals_owned = simple_fixed_required_ascii_literals(&simple.branches);
+        literal_windows_owned = simple_fixed_required_ascii_literal_windows(&simple.branches, 4);
+        pair_filter_owned = simple_fixed_pair_filter(&simple.branches, &branch_tables, fixed_width);
+        (
+            branch_tables.as_slice(),
+            offset_tables.as_deref(),
+            required_literals_owned.as_deref(),
+            literal_windows_owned.as_deref(),
+            pair_filter_owned.as_ref(),
+            fixed_width,
+        )
+    };
+    let bytes = input.as_bytes();
+    let count_fixed = regexp_fixed_ascii_counters_enabled();
+    if count_fixed {
+        REGEXP_FIXED_ASCII_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let fixed_t0 = count_fixed.then(std::time::Instant::now);
+    if let Some(required_literals) = required_literals {
+        if count_fixed {
+            REGEXP_FIXED_ASCII_REQUIRED_LITERAL_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let required_literal_t0 = count_fixed.then(std::time::Instant::now);
+        if !required_literals
+            .iter()
+            .any(|literal| input.contains(literal.as_str()))
+        {
+            if let Some(t0) = required_literal_t0 {
+                REGEXP_FIXED_ASCII_REQUIRED_LITERAL_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if count_fixed {
+                REGEXP_FIXED_ASCII_REQUIRED_LITERAL_MISSES.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+            }
+            return Some(Vec::new());
+        }
+        if let Some(t0) = required_literal_t0 {
+            REGEXP_FIXED_ASCII_REQUIRED_LITERAL_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    if let Some(matches) = find_all_ascii_fixed_pair_filter_nocapture(
+        simple,
+        branch_tables,
+        pair_filter,
+        bytes,
+        &re.flags,
+        count_fixed,
+    ) {
+        if count_fixed {
+            REGEXP_FIXED_ASCII_MATCHES.fetch_add(matches.len() as u64, Ordering::Relaxed);
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+            }
+        }
+        return Some(matches);
+    }
+    if let Some(matches) = find_all_ascii_fixed_bitset_nocapture(
+        simple,
+        branch_tables,
+        cached_tables.and_then(|tables| tables.bitset_masks.as_ref()),
+        bytes,
+        count_fixed,
+        false,
+    ) {
+        if count_fixed {
+            REGEXP_FIXED_ASCII_MATCHES.fetch_add(matches.len() as u64, Ordering::Relaxed);
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+            }
+        }
+        return Some(matches);
+    }
+    if let Some(matches) = find_all_ascii_fixed_literal_window_nocapture(
+        simple,
+        branch_tables,
+        literal_windows,
+        bytes,
+        count_fixed,
+    ) {
+        if count_fixed {
+            REGEXP_FIXED_ASCII_MATCHES.fetch_add(matches.len() as u64, Ordering::Relaxed);
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+            }
+        }
+        return Some(matches);
+    }
+    let mut fixed_reported = false;
+    let mut matches = Vec::new();
+    let mut pos = 0usize;
+    while pos <= bytes.len() {
+        let mut matched = None;
+        while pos <= bytes.len() {
+            if let Some(first_units) = first_units {
+                let Some(next) = next_ascii_start_unit(bytes, pos, first_units) else {
+                    break;
+                };
+                pos = next;
+            }
+            if count_fixed {
+                REGEXP_FIXED_ASCII_POSITIONS.fetch_add(1, Ordering::Relaxed);
+                REGEXP_FIXED_ASCII_MATCH_POSITIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(offset_tables) = offset_tables {
+                if pos + fixed_width > bytes.len() {
+                    break;
+                }
+                if !offset_tables
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, table)| table[bytes[pos + offset] as usize])
+                {
+                    if count_fixed {
+                        REGEXP_FIXED_ASCII_OFFSET_REJECTS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    pos += 1;
+                    continue;
+                }
+            }
+            for (branch, tables) in simple.branches.iter().zip(branch_tables.iter()) {
+                if count_fixed {
+                    REGEXP_FIXED_ASCII_BRANCH_CHECKS.fetch_add(1, Ordering::Relaxed);
+                }
+                if simple_fixed_branch_matches_ascii(branch, tables, bytes, pos, &re.flags) {
+                    matched = Some((pos, pos + branch.len()));
+                    break;
+                }
+            }
+            if matched.is_some() {
+                break;
+            }
+            pos += 1;
+        }
+        let Some((start, end)) = matched else {
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+                fixed_reported = true;
+            }
+            break;
+        };
+        if count_fixed {
+            REGEXP_FIXED_ASCII_MATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        matches.push((start, end));
+        pos = if end == start { end + 1 } else { end };
+    }
+    if !fixed_reported {
+        if let Some(t0) = fixed_t0 {
+            REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            maybe_report_regexp_fixed_ascii_counters();
+        }
+    }
+    Some(matches)
+}
+
+pub fn ascii_fixed_nocapture_is_null(
+    re: &HandRolledRegex,
+    input: &str,
+    input_identity: Option<(usize, usize)>,
+) -> Option<bool> {
+    if re.flags.unicode || re.flags.ignore_case || re.group_count != 0 || !input.is_ascii() {
+        return None;
+    }
+    let simple = re.simple_fixed_alt.as_ref()?;
+    if simple.branches.is_empty() {
+        return None;
+    }
+    let cached_tables = re.simple_fixed_ascii_tables.as_ref();
+    let branch_tables;
+    let fixed_width;
+    let required_literals_owned;
+    let exact_alternatives_owned;
+    let pair_filter_owned;
+    let (branch_tables, required_literals, exact_alternatives, pair_filter, fixed_width) =
+        if let Some(cached_tables) = cached_tables {
+            (
+                cached_tables.branch_tables.as_slice(),
+                cached_tables.required_ascii_literals.as_deref(),
+                cached_tables.exact_ascii_alternatives.as_deref(),
+                cached_tables.pair_filter.as_ref(),
+                cached_tables.fixed_width,
+            )
+        } else {
+            branch_tables = simple_fixed_ascii_branch_tables(simple, &re.flags)?;
+            fixed_width = simple.branches.first().map(|branch| branch.len())?;
+            required_literals_owned = simple_fixed_required_ascii_literals(&simple.branches);
+            exact_alternatives_owned =
+                simple_fixed_exact_ascii_alternatives(&simple.branches, &branch_tables, 32);
+            pair_filter_owned =
+                simple_fixed_pair_filter(&simple.branches, &branch_tables, fixed_width);
+            (
+                branch_tables.as_slice(),
+                required_literals_owned.as_deref(),
+                exact_alternatives_owned.as_deref(),
+                pair_filter_owned.as_ref(),
+                fixed_width,
+            )
+        };
+    if let Some(required_literals) = required_literals {
+        if !required_literals
+            .iter()
+            .any(|literal| input.contains(literal.as_str()))
+        {
+            return Some(true);
+        }
+    }
+    if let Some(exact_alternatives) = exact_alternatives {
+        let count_fixed = regexp_fixed_ascii_counters_enabled();
+        if count_fixed {
+            REGEXP_FIXED_ASCII_EXACT_ALT_CALLS.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FIXED_ASCII_EXACT_ALT_ALTERNATIVES
+                .fetch_add(exact_alternatives.len() as u64, Ordering::Relaxed);
+        }
+        let exact_t0 = count_fixed.then(std::time::Instant::now);
+        let mut contains_calls = 0u64;
+        let mut haystack_bytes = 0u64;
+        let matched = exact_alternatives.iter().any(|alternative| {
+            contains_calls += 1;
+            haystack_bytes += input.len() as u64;
+            input.contains(alternative.as_str())
+        });
+        if count_fixed {
+            let ptr = input.as_ptr() as usize;
+            let len = input.len();
+            let prev_ptr =
+                REGEXP_FIXED_ASCII_EXACT_ALT_LAST_HAYSTACK_PTR.swap(ptr, Ordering::Relaxed);
+            let prev_len =
+                REGEXP_FIXED_ASCII_EXACT_ALT_LAST_HAYSTACK_LEN.swap(len, Ordering::Relaxed);
+            if prev_ptr == ptr && prev_len == len {
+                REGEXP_FIXED_ASCII_EXACT_ALT_SAME_HAYSTACK_CALLS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                REGEXP_FIXED_ASCII_EXACT_ALT_DISTINCT_HAYSTACK_CALLS
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some((js_ptr, js_len)) = input_identity {
+                let prev_js_ptr =
+                    REGEXP_FIXED_ASCII_EXACT_ALT_LAST_JSSTRING_PTR.swap(js_ptr, Ordering::Relaxed);
+                let prev_js_len =
+                    REGEXP_FIXED_ASCII_EXACT_ALT_LAST_JSSTRING_LEN.swap(js_len, Ordering::Relaxed);
+                if prev_js_ptr == js_ptr && prev_js_len == js_len {
+                    REGEXP_FIXED_ASCII_EXACT_ALT_SAME_JSSTRING_CALLS
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    REGEXP_FIXED_ASCII_EXACT_ALT_DISTINCT_JSSTRING_CALLS
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let (common_prefix_len, common_suffix_len, alphabet_len) =
+                exact_alternative_shape_summary(exact_alternatives);
+            REGEXP_FIXED_ASCII_EXACT_ALT_COMMON_PREFIX_BYTES
+                .fetch_add(common_prefix_len as u64, Ordering::Relaxed);
+            REGEXP_FIXED_ASCII_EXACT_ALT_COMMON_SUFFIX_BYTES
+                .fetch_add(common_suffix_len as u64, Ordering::Relaxed);
+            REGEXP_FIXED_ASCII_EXACT_ALT_PATTERN_ALPHABET_BYTES
+                .fetch_add(alphabet_len as u64, Ordering::Relaxed);
+            if common_prefix_len == 0 && common_suffix_len == 0 {
+                REGEXP_FIXED_ASCII_EXACT_ALT_NO_COMMON_EDGE_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            REGEXP_FIXED_ASCII_EXACT_ALT_CONTAINS_CALLS
+                .fetch_add(contains_calls, Ordering::Relaxed);
+            REGEXP_FIXED_ASCII_EXACT_ALT_HAYSTACK_BYTES
+                .fetch_add(haystack_bytes, Ordering::Relaxed);
+            if matched {
+                REGEXP_FIXED_ASCII_EXACT_ALT_MATCHES.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(t0) = exact_t0 {
+                REGEXP_FIXED_ASCII_EXACT_ALT_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+        return Some(!matched);
+    }
+    let pair_filter = pair_filter?;
+    if fixed_width < 2
+        || pair_filter.offset + 1 >= fixed_width
+        || !simple
+            .branches
+            .iter()
+            .all(|branch| branch.len() == fixed_width)
+        || branch_tables.len() != simple.branches.len()
+    {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let limit = bytes.len().checked_sub(fixed_width)?;
+    for start in 0..=limit {
+        let pair_index = ((bytes[start + pair_filter.offset] as usize) << 8)
+            | bytes[start + pair_filter.offset + 1] as usize;
+        if !pair_filter.pairs[pair_index] {
+            continue;
+        }
+        for (branch, tables) in simple.branches.iter().zip(branch_tables.iter()) {
+            if simple_fixed_branch_matches_ascii(branch, tables, bytes, start, &re.flags) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+fn exact_alternative_shape_summary(alternatives: &[String]) -> (usize, usize, usize) {
+    let Some(first) = alternatives.first() else {
+        return (0, 0, 0);
+    };
+    let first_bytes = first.as_bytes();
+    let mut common_prefix_len = first_bytes.len();
+    let mut common_suffix_len = first_bytes.len();
+    let mut alphabet = [false; 128];
+    for alternative in alternatives {
+        let bytes = alternative.as_bytes();
+        for byte in bytes {
+            if *byte < 128 {
+                alphabet[*byte as usize] = true;
+            }
+        }
+        let prefix = first_bytes
+            .iter()
+            .zip(bytes.iter())
+            .take_while(|(left, right)| left == right)
+            .count();
+        common_prefix_len = common_prefix_len.min(prefix);
+        let suffix = first_bytes
+            .iter()
+            .rev()
+            .zip(bytes.iter().rev())
+            .take_while(|(left, right)| left == right)
+            .count();
+        common_suffix_len = common_suffix_len.min(suffix);
+    }
+    let alphabet_len = alphabet.iter().filter(|present| **present).count();
+    (common_prefix_len, common_suffix_len, alphabet_len)
+}
+
+pub fn replace_all_ascii_fixed_nocapture_lit(
+    re: &HandRolledRegex,
+    input: &str,
+    repl: &str,
+) -> Option<AsciiReplaceResult> {
+    if re.flags.unicode || re.flags.ignore_case || re.group_count != 0 || !input.is_ascii() {
+        return None;
+    }
+    let simple = re.simple_fixed_alt.as_ref()?;
+    if simple.branches.is_empty() {
+        return None;
+    }
+    let first_units = re.ascii_start_units.as_ref();
+    let cached_tables = re.simple_fixed_ascii_tables.as_ref();
+    let branch_tables;
+    let offset_tables;
+    let fixed_width;
+    let required_literals_owned;
+    let literal_windows_owned;
+    let pair_filter_owned;
+    let (
+        branch_tables,
+        offset_tables,
+        required_literals,
+        literal_windows,
+        pair_filter,
+        fixed_width,
+    ) = if let Some(cached_tables) = cached_tables {
+        (
+            cached_tables.branch_tables.as_slice(),
+            cached_tables.offset_tables.as_deref(),
+            cached_tables.required_ascii_literals.as_deref(),
+            cached_tables.required_ascii_literal_windows.as_deref(),
+            cached_tables.pair_filter.as_ref(),
+            cached_tables.fixed_width,
+        )
+    } else {
+        branch_tables = simple_fixed_ascii_branch_tables(simple, &re.flags)?;
+        fixed_width = simple.branches.first().map(|branch| branch.len())?;
+        offset_tables = simple
+            .branches
+            .iter()
+            .all(|branch| branch.len() == fixed_width)
+            .then(|| ascii_fixed_alt_offset_tables(&simple.branches, &branch_tables))
+            .flatten();
+        required_literals_owned = simple_fixed_required_ascii_literals(&simple.branches);
+        literal_windows_owned = simple_fixed_required_ascii_literal_windows(&simple.branches, 4);
+        pair_filter_owned = simple_fixed_pair_filter(&simple.branches, &branch_tables, fixed_width);
+        (
+            branch_tables.as_slice(),
+            offset_tables.as_deref(),
+            required_literals_owned.as_deref(),
+            literal_windows_owned.as_deref(),
+            pair_filter_owned.as_ref(),
+            fixed_width,
+        )
+    };
+    let bytes = input.as_bytes();
+    let count_fixed = regexp_fixed_ascii_counters_enabled();
+    if count_fixed {
+        REGEXP_FIXED_ASCII_CALLS.fetch_add(1, Ordering::Relaxed);
+        REGEXP_FIXED_ASCII_REPLACE_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let fixed_t0 = count_fixed.then(std::time::Instant::now);
+    if let Some(required_literals) = required_literals {
+        if count_fixed {
+            REGEXP_FIXED_ASCII_REQUIRED_LITERAL_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let required_literal_t0 = count_fixed.then(std::time::Instant::now);
+        if !required_literals
+            .iter()
+            .any(|literal| input.contains(literal.as_str()))
+        {
+            if let Some(t0) = required_literal_t0 {
+                REGEXP_FIXED_ASCII_REQUIRED_LITERAL_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if count_fixed {
+                REGEXP_FIXED_ASCII_REQUIRED_LITERAL_MISSES.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+            }
+            return Some(AsciiReplaceResult::Unchanged);
+        }
+        if let Some(t0) = required_literal_t0 {
+            REGEXP_FIXED_ASCII_REQUIRED_LITERAL_NS
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    if let Some(matches) = find_all_ascii_fixed_pair_filter_nocapture(
+        simple,
+        branch_tables,
+        pair_filter,
+        bytes,
+        &re.flags,
+        count_fixed,
+    ) {
+        if matches.is_empty() {
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+            }
+            return Some(AsciiReplaceResult::Unchanged);
+        }
+        if count_fixed {
+            REGEXP_FIXED_ASCII_MATCHES.fetch_add(matches.len() as u64, Ordering::Relaxed);
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        for (start, end) in matches {
+            out.push_str(&input[cursor..start]);
+            out.push_str(repl);
+            cursor = end;
+        }
+        out.push_str(&input[cursor..]);
+        if let Some(t0) = fixed_t0 {
+            REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            maybe_report_regexp_fixed_ascii_counters();
+        }
+        return Some(AsciiReplaceResult::Replaced(out));
+    }
+    if let Some(matches) = find_all_ascii_fixed_literal_window_nocapture(
+        simple,
+        branch_tables,
+        literal_windows,
+        bytes,
+        count_fixed,
+    ) {
+        if matches.is_empty() {
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+            }
+            return Some(AsciiReplaceResult::Unchanged);
+        }
+        if count_fixed {
+            REGEXP_FIXED_ASCII_MATCHES.fetch_add(matches.len() as u64, Ordering::Relaxed);
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        for (start, end) in matches {
+            out.push_str(&input[cursor..start]);
+            out.push_str(repl);
+            cursor = end;
+        }
+        out.push_str(&input[cursor..]);
+        if let Some(t0) = fixed_t0 {
+            REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            maybe_report_regexp_fixed_ascii_counters();
+        }
+        return Some(AsciiReplaceResult::Replaced(out));
+    }
+    if let Some(matches) = find_all_ascii_fixed_bitset_nocapture(
+        simple,
+        branch_tables,
+        cached_tables.and_then(|tables| tables.bitset_masks.as_ref()),
+        bytes,
+        count_fixed,
+        true,
+    ) {
+        if matches.is_empty() {
+            if let Some(t0) = fixed_t0 {
+                REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                maybe_report_regexp_fixed_ascii_counters();
+            }
+            return Some(AsciiReplaceResult::Unchanged);
+        }
+        if count_fixed {
+            REGEXP_FIXED_ASCII_MATCHES.fetch_add(matches.len() as u64, Ordering::Relaxed);
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        for (start, end) in matches {
+            out.push_str(&input[cursor..start]);
+            out.push_str(repl);
+            cursor = end;
+        }
+        out.push_str(&input[cursor..]);
+        if let Some(t0) = fixed_t0 {
+            REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            maybe_report_regexp_fixed_ascii_counters();
+        }
+        return Some(AsciiReplaceResult::Replaced(out));
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    let mut cursor = 0usize;
+    let mut matched_any = false;
+    while pos <= bytes.len() {
+        if let Some(first_units) = first_units {
+            let Some(next) = next_ascii_start_unit(bytes, pos, first_units) else {
+                break;
+            };
+            pos = next;
+        }
+        if count_fixed {
+            REGEXP_FIXED_ASCII_POSITIONS.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FIXED_ASCII_REPLACE_POSITIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(offset_tables) = offset_tables {
+            if pos + fixed_width > bytes.len() {
+                break;
+            }
+            if !offset_tables
+                .iter()
+                .enumerate()
+                .all(|(offset, table)| table[bytes[pos + offset] as usize])
+            {
+                if count_fixed {
+                    REGEXP_FIXED_ASCII_OFFSET_REJECTS.fetch_add(1, Ordering::Relaxed);
+                }
+                pos += 1;
+                continue;
+            }
+        }
+        let mut matched_end = None;
+        for (branch, tables) in simple.branches.iter().zip(branch_tables.iter()) {
+            if count_fixed {
+                REGEXP_FIXED_ASCII_BRANCH_CHECKS.fetch_add(1, Ordering::Relaxed);
+            }
+            if simple_fixed_branch_matches_ascii(branch, tables, bytes, pos, &re.flags) {
+                matched_end = Some(pos + branch.len());
+                break;
+            }
+        }
+        let Some(end) = matched_end else {
+            pos += 1;
+            continue;
+        };
+        if count_fixed {
+            REGEXP_FIXED_ASCII_MATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        out.push_str(&input[cursor..pos]);
+        out.push_str(repl);
+        matched_any = true;
+        cursor = end;
+        pos = if end == pos { end + 1 } else { end };
+    }
+    if !matched_any {
+        if let Some(t0) = fixed_t0 {
+            REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            maybe_report_regexp_fixed_ascii_counters();
+        }
+        return Some(AsciiReplaceResult::Unchanged);
+    }
+    out.push_str(&input[cursor..]);
+    if let Some(t0) = fixed_t0 {
+        REGEXP_FIXED_ASCII_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        maybe_report_regexp_fixed_ascii_counters();
+    }
+    Some(AsciiReplaceResult::Replaced(out))
+}
+
+fn ascii_fixed_alt_offset_tables(
+    branches: &[Vec<SimpleFixedAtom>],
+    branch_tables: &[Vec<[bool; 256]>],
+) -> Option<Vec<[bool; 256]>> {
+    let width = branches.first()?.len();
+    if width == 0 || !branches.iter().all(|branch| branch.len() == width) {
+        return None;
+    }
+    let mut tables = vec![[false; 256]; width];
+    for (branch, per_branch_tables) in branches.iter().zip(branch_tables.iter()) {
+        if per_branch_tables.len() != width {
+            return None;
+        }
+        for (offset, atom) in branch.iter().enumerate() {
+            match atom {
+                SimpleFixedAtom::Unit(unit) if *unit < 256 => {
+                    tables[offset][*unit as usize] = true;
+                }
+                SimpleFixedAtom::Unit(_) => return None,
+                SimpleFixedAtom::Class(_) => {
+                    for byte in 0u8..=127 {
+                        tables[offset][byte as usize] |= per_branch_tables[offset][byte as usize];
+                    }
+                }
+            }
+        }
+    }
+    Some(tables)
+}
+
+fn simple_fixed_required_ascii_literals(branches: &[Vec<SimpleFixedAtom>]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let mut best_start = 0usize;
+        let mut best_len = 0usize;
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for (index, atom) in branch.iter().enumerate() {
+            match atom {
+                SimpleFixedAtom::Unit(unit) if *unit < 128 => {
+                    if run_len == 0 {
+                        run_start = index;
+                    }
+                    run_len += 1;
+                    if run_len > best_len {
+                        best_start = run_start;
+                        best_len = run_len;
+                    }
+                }
+                _ => {
+                    run_len = 0;
+                }
+            }
+        }
+        if best_len < 2 {
+            return None;
+        }
+        let mut literal = String::with_capacity(best_len);
+        for atom in &branch[best_start..best_start + best_len] {
+            let SimpleFixedAtom::Unit(unit) = atom else {
+                return None;
+            };
+            literal.push(char::from_u32(*unit as u32)?);
+        }
+        out.push(literal);
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+fn simple_fixed_exact_ascii_alternatives(
+    branches: &[Vec<SimpleFixedAtom>],
+    branch_tables: &[Vec<[bool; 256]>],
+    max_alternatives: usize,
+) -> Option<Vec<String>> {
+    if branches.len() != branch_tables.len() || max_alternatives == 0 {
+        return None;
+    }
+    let mut alternatives: Vec<Vec<u8>> = Vec::new();
+    for (branch, tables) in branches.iter().zip(branch_tables.iter()) {
+        if branch.len() != tables.len() {
+            return None;
+        }
+        let mut branch_alternatives: Vec<Vec<u8>> = vec![Vec::with_capacity(branch.len())];
+        for (atom, table) in branch.iter().zip(tables.iter()) {
+            let bytes: Vec<u8> = match atom {
+                SimpleFixedAtom::Unit(unit) if *unit < 128 => vec![*unit as u8],
+                SimpleFixedAtom::Unit(_) => return None,
+                SimpleFixedAtom::Class(_) => {
+                    (0u8..=127).filter(|byte| table[*byte as usize]).collect()
+                }
+            };
+            if bytes.is_empty() {
+                return None;
+            }
+            let next_len = branch_alternatives.len().checked_mul(bytes.len())?;
+            if alternatives.len().saturating_add(next_len) > max_alternatives {
+                return None;
+            }
+            let mut next = Vec::with_capacity(next_len);
+            for prefix in &branch_alternatives {
+                for byte in &bytes {
+                    let mut expanded = prefix.clone();
+                    expanded.push(*byte);
+                    next.push(expanded);
+                }
+            }
+            branch_alternatives = next;
+        }
+        alternatives.extend(branch_alternatives);
+    }
+    alternatives.sort();
+    alternatives.dedup();
+    if alternatives.is_empty() || alternatives.len() > max_alternatives {
+        return None;
+    }
+    alternatives
+        .into_iter()
+        .map(String::from_utf8)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+}
+
+fn simple_fixed_required_ascii_literal_windows(
+    branches: &[Vec<SimpleFixedAtom>],
+    min_len: usize,
+) -> Option<Vec<SimpleFixedLiteralWindow>> {
+    let mut out = Vec::with_capacity(branches.len());
+    for (branch_index, branch) in branches.iter().enumerate() {
+        let mut best_start = 0usize;
+        let mut best_len = 0usize;
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for (index, atom) in branch.iter().enumerate() {
+            match atom {
+                SimpleFixedAtom::Unit(unit) if *unit < 128 => {
+                    if run_len == 0 {
+                        run_start = index;
+                    }
+                    run_len += 1;
+                    if run_len > best_len {
+                        best_start = run_start;
+                        best_len = run_len;
+                    }
+                }
+                _ => {
+                    run_len = 0;
+                }
+            }
+        }
+        if best_len < min_len {
+            return None;
+        }
+        let mut literal = String::with_capacity(best_len);
+        for atom in &branch[best_start..best_start + best_len] {
+            let SimpleFixedAtom::Unit(unit) = atom else {
+                return None;
+            };
+            literal.push(char::from_u32(*unit as u32)?);
+        }
+        out.push(SimpleFixedLiteralWindow {
+            branch_index,
+            offset: best_start,
+            literal,
+        });
+    }
+    Some(out)
+}
+
+fn find_all_ascii_fixed_literal_window_nocapture(
+    simple: &SimpleFixedAlternation,
+    branch_tables: &[Vec<[bool; 256]>],
+    literal_windows: Option<&[SimpleFixedLiteralWindow]>,
+    bytes: &[u8],
+    count_fixed: bool,
+) -> Option<Vec<(usize, usize)>> {
+    let literal_windows = literal_windows?;
+    let window_t0 = count_fixed.then(std::time::Instant::now);
+    if count_fixed {
+        REGEXP_FIXED_ASCII_LITERAL_WINDOW_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let width = simple.branches.first()?.len();
+    if width == 0
+        || literal_windows.len() != simple.branches.len()
+        || branch_tables.len() != simple.branches.len()
+        || !simple.branches.iter().all(|branch| branch.len() == width)
+    {
+        return None;
+    }
+
+    let input = std::str::from_utf8(bytes).ok()?;
+    let mut candidates = Vec::new();
+    for window in literal_windows {
+        if window.branch_index >= simple.branches.len() || window.literal.is_empty() {
+            return None;
+        }
+        for (literal_start, _) in input.match_indices(window.literal.as_str()) {
+            if literal_start < window.offset {
+                continue;
+            }
+            let start = literal_start - window.offset;
+            if start + width <= bytes.len() {
+                candidates.push((start, window.branch_index));
+            }
+        }
+    }
+    if count_fixed {
+        REGEXP_FIXED_ASCII_LITERAL_WINDOW_CANDIDATES
+            .fetch_add(candidates.len() as u64, Ordering::Relaxed);
+    }
+    candidates.sort_unstable();
+
+    let mut matches = Vec::new();
+    let mut suppressed_until = 0usize;
+    let mut last_candidate = None;
+    for (start, branch_index) in candidates {
+        if start < suppressed_until || last_candidate == Some((start, branch_index)) {
+            continue;
+        }
+        last_candidate = Some((start, branch_index));
+        if count_fixed {
+            REGEXP_FIXED_ASCII_POSITIONS.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FIXED_ASCII_MATCH_POSITIONS.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FIXED_ASCII_BRANCH_CHECKS.fetch_add(1, Ordering::Relaxed);
+        }
+        if simple_fixed_branch_matches_ascii(
+            &simple.branches[branch_index],
+            &branch_tables[branch_index],
+            bytes,
+            start,
+            &Flags::default(),
+        ) {
+            let end = start + width;
+            matches.push((start, end));
+            suppressed_until = end;
+        }
+    }
+    if let Some(t0) = window_t0 {
+        REGEXP_FIXED_ASCII_LITERAL_WINDOW_NS
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    Some(matches)
+}
+
+fn find_all_ascii_fixed_pair_filter_nocapture(
+    simple: &SimpleFixedAlternation,
+    branch_tables: &[Vec<[bool; 256]>],
+    pair_filter: Option<&SimpleFixedPairFilter>,
+    bytes: &[u8],
+    flags: &Flags,
+    count_fixed: bool,
+) -> Option<Vec<(usize, usize)>> {
+    let pair_filter = pair_filter?;
+    let width = simple.branches.first()?.len();
+    if width < 2
+        || pair_filter.offset + 1 >= width
+        || !simple.branches.iter().all(|branch| branch.len() == width)
+        || branch_tables.len() != simple.branches.len()
+    {
+        return None;
+    }
+
+    let mut matches = Vec::new();
+    let mut suppressed_until = 0usize;
+    let limit = bytes.len().checked_sub(width)?;
+    for start in 0..=limit {
+        let pair_index = ((bytes[start + pair_filter.offset] as usize) << 8)
+            | bytes[start + pair_filter.offset + 1] as usize;
+        if !pair_filter.pairs[pair_index] {
+            continue;
+        }
+        if count_fixed {
+            REGEXP_FIXED_ASCII_POSITIONS.fetch_add(1, Ordering::Relaxed);
+            REGEXP_FIXED_ASCII_MATCH_POSITIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        if start < suppressed_until {
+            continue;
+        }
+        for (branch, tables) in simple.branches.iter().zip(branch_tables.iter()) {
+            if count_fixed {
+                REGEXP_FIXED_ASCII_BRANCH_CHECKS.fetch_add(1, Ordering::Relaxed);
+            }
+            if simple_fixed_branch_matches_ascii(branch, tables, bytes, start, flags) {
+                let end = start + width;
+                matches.push((start, end));
+                suppressed_until = end;
+                break;
+            }
+        }
+    }
+    Some(matches)
+}
+
+fn find_all_ascii_fixed_bitset_nocapture(
+    simple: &SimpleFixedAlternation,
+    branch_tables: &[Vec<[bool; 256]>],
+    cached_masks: Option<&SimpleFixedBitsetMasks>,
+    bytes: &[u8],
+    count_fixed: bool,
+    replace_call: bool,
+) -> Option<Vec<(usize, usize)>> {
+    let bitset_t0 = count_fixed.then(std::time::Instant::now);
+    if count_fixed {
+        REGEXP_FIXED_ASCII_BITSET_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    let width = simple.branches.first()?.len();
+    if width == 0 || !simple.branches.iter().all(|branch| branch.len() == width) {
+        return None;
+    }
+    let bit_count = simple.branches.len().checked_mul(width)?;
+    if bit_count == 0 || bit_count > 128 || branch_tables.len() != simple.branches.len() {
+        return None;
+    }
+
+    let owned_masks;
+    let (char_masks, start_mask, end_mask) = if let Some(masks) = cached_masks {
+        (masks.char_masks.as_ref(), masks.start_mask, masks.end_mask)
+    } else if let Some(masks) = compile_simple_fixed_bitset_masks(simple, branch_tables) {
+        owned_masks = masks;
+        (
+            owned_masks.char_masks.as_ref(),
+            owned_masks.start_mask,
+            owned_masks.end_mask,
+        )
+    } else {
+        return None;
+    };
+
+    let mut state = 0u128;
+    let mut matches = Vec::new();
+    let mut suppressed_until = 0usize;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if count_fixed {
+            REGEXP_FIXED_ASCII_POSITIONS.fetch_add(1, Ordering::Relaxed);
+            if replace_call {
+                REGEXP_FIXED_ASCII_REPLACE_POSITIONS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                REGEXP_FIXED_ASCII_MATCH_POSITIONS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        state = ((state << 1) | start_mask) & char_masks[byte as usize];
+        if index + 1 < width || state & end_mask == 0 {
+            continue;
+        }
+        let end = index + 1;
+        let start = end - width;
+        if start < suppressed_until {
+            continue;
+        }
+        matches.push((start, end));
+        suppressed_until = end;
+        state = 0;
+    }
+    if let Some(t0) = bitset_t0 {
+        REGEXP_FIXED_ASCII_BITSET_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    Some(matches)
+}
+
+fn compile_simple_fixed_bitset_masks(
+    simple: &SimpleFixedAlternation,
+    branch_tables: &[Vec<[bool; 256]>],
+) -> Option<SimpleFixedBitsetMasks> {
+    let width = simple.branches.first()?.len();
+    if width == 0 || !simple.branches.iter().all(|branch| branch.len() == width) {
+        return None;
+    }
+    let bit_count = simple.branches.len().checked_mul(width)?;
+    if bit_count == 0 || bit_count > 128 || branch_tables.len() != simple.branches.len() {
+        return None;
+    }
+
+    let mut char_masks = Box::new([0u128; 256]);
+    let mut start_mask = 0u128;
+    let mut end_mask = 0u128;
+    for (branch_index, (branch, tables)) in simple.branches.iter().zip(branch_tables).enumerate() {
+        if tables.len() != width {
+            return None;
+        }
+        for (offset, atom) in branch.iter().enumerate() {
+            let bit = 1u128 << (branch_index * width + offset);
+            if offset == 0 {
+                start_mask |= bit;
+            }
+            if offset + 1 == width {
+                end_mask |= bit;
+            }
+            match atom {
+                SimpleFixedAtom::Unit(unit) if *unit < 256 => {
+                    char_masks[*unit as usize] |= bit;
+                }
+                SimpleFixedAtom::Unit(_) => return None,
+                SimpleFixedAtom::Class(_) => {
+                    for byte in 0u8..=127 {
+                        if tables[offset][byte as usize] {
+                            char_masks[byte as usize] |= bit;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(SimpleFixedBitsetMasks {
+        char_masks,
+        start_mask,
+        end_mask,
+    })
+}
+
+fn simple_fixed_pair_filter(
+    branches: &[Vec<SimpleFixedAtom>],
+    branch_tables: &[Vec<[bool; 256]>],
+    width: usize,
+) -> Option<SimpleFixedPairFilter> {
+    if width < 2 || branches.len() != branch_tables.len() {
+        return None;
+    }
+    let mut best: Option<(usize, Box<[bool; 65536]>, usize)> = None;
+    for offset in 0..width - 1 {
+        let mut pairs = Box::new([false; 65536]);
+        let mut count = 0usize;
+        for (branch, tables) in branches.iter().zip(branch_tables.iter()) {
+            if branch.len() != width || tables.len() != width {
+                return None;
+            }
+            for left in 0u16..=255 {
+                if !simple_fixed_atom_matches_ascii_byte(
+                    &branch[offset],
+                    &tables[offset],
+                    left as u8,
+                ) {
+                    continue;
+                }
+                for right in 0u16..=255 {
+                    if !simple_fixed_atom_matches_ascii_byte(
+                        &branch[offset + 1],
+                        &tables[offset + 1],
+                        right as u8,
+                    ) {
+                        continue;
+                    }
+                    let index = ((left as usize) << 8) | right as usize;
+                    if !pairs[index] {
+                        pairs[index] = true;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if count == 0 || count > 16 {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(_, _, best_count)| count < *best_count)
+        {
+            best = Some((offset, pairs, count));
+        }
+    }
+    best.map(|(offset, pairs, _)| SimpleFixedPairFilter { offset, pairs })
+}
+
+fn simple_fixed_atom_matches_ascii_byte(
+    atom: &SimpleFixedAtom,
+    table: &[bool; 256],
+    byte: u8,
+) -> bool {
+    match atom {
+        SimpleFixedAtom::Unit(unit) => *unit == byte as u16,
+        SimpleFixedAtom::Class(_) => table[byte as usize],
+    }
+}
+
+fn simple_fixed_ascii_branch_tables(
+    simple: &SimpleFixedAlternation,
+    flags: &Flags,
+) -> Option<Vec<Vec<[bool; 256]>>> {
+    simple
+        .branches
+        .iter()
+        .map(|branch| {
+            branch
+                .iter()
+                .map(|atom| match atom {
+                    SimpleFixedAtom::Class(cc) => ascii_class_byte_table(cc, flags),
+                    SimpleFixedAtom::Unit(_) => Some([false; 256]),
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()
+}
+
+fn compile_simple_fixed_ascii_tables(
+    simple: &SimpleFixedAlternation,
+    flags: &Flags,
+) -> Option<SimpleFixedAsciiTables> {
+    if flags.unicode || flags.ignore_case || simple.group_count != 0 {
+        return None;
+    }
+    let fixed_width = simple.branches.first().map(Vec::len)?;
+    if fixed_width == 0
+        || !simple
+            .branches
+            .iter()
+            .all(|branch| branch.len() == fixed_width)
+    {
+        return None;
+    }
+    let branch_tables = simple_fixed_ascii_branch_tables(simple, flags)?;
+    let offset_tables = ascii_fixed_alt_offset_tables(&simple.branches, &branch_tables);
+    let required_ascii_literals = simple_fixed_required_ascii_literals(&simple.branches);
+    let required_ascii_literal_windows =
+        simple_fixed_required_ascii_literal_windows(&simple.branches, 4);
+    let exact_ascii_alternatives =
+        simple_fixed_exact_ascii_alternatives(&simple.branches, &branch_tables, 32);
+    let pair_filter = simple_fixed_pair_filter(&simple.branches, &branch_tables, fixed_width);
+    let bitset_masks = compile_simple_fixed_bitset_masks(simple, &branch_tables);
+    Some(SimpleFixedAsciiTables {
+        branch_tables,
+        offset_tables,
+        required_ascii_literals,
+        required_ascii_literal_windows,
+        exact_ascii_alternatives,
+        pair_filter,
+        bitset_masks,
+        fixed_width,
+    })
+}
+
+pub fn find_all_ascii_delimited_nocapture(
+    re: &HandRolledRegex,
+    input: &str,
+) -> Option<Vec<(usize, usize)>> {
+    if re.flags.unicode || re.flags.ignore_case || re.group_count != 0 || !input.is_ascii() {
+        return None;
+    }
+    let spec = ascii_delimited_run_from_node(&re.ast)?;
+    let body_table = ascii_class_byte_table(spec.body, &re.flags)?;
+    let bytes = input.as_bytes();
+    let mut matches = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(relative) = bytes[pos..].iter().position(|b| *b == spec.open) else {
+            break;
+        };
+        let start = pos + relative;
+        let mut cursor = start + 1;
+        let body_start = cursor;
+        while cursor < bytes.len()
+            && bytes[cursor] != spec.close
+            && body_table[bytes[cursor] as usize]
+        {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == spec.close && cursor - body_start >= spec.min {
+            let end = cursor + 1;
+            matches.push((start, end));
+            pos = end;
+        } else {
+            pos = start + 1;
+        }
+    }
+    Some(matches)
+}
+
+pub fn replace_all_ascii_delimited_nocapture_lit(
+    re: &HandRolledRegex,
+    input: &str,
+    repl: &str,
+) -> Option<AsciiReplaceResult> {
+    let matches = find_all_ascii_delimited_nocapture(re, input)?;
+    if matches.is_empty() {
+        return Some(AsciiReplaceResult::Unchanged);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for (start, end) in matches {
+        if start < cursor || end < start || end > input.len() {
+            return None;
+        }
+        out.push_str(&input[cursor..start]);
+        out.push_str(repl);
+        cursor = end;
+    }
+    out.push_str(&input[cursor..]);
+    Some(AsciiReplaceResult::Replaced(out))
+}
+
+pub fn replace_all_ascii_trimmed_delimiter_nocapture_lit(
+    re: &HandRolledRegex,
+    input: &str,
+    repl: &str,
+) -> Option<AsciiReplaceResult> {
+    if re.flags.unicode || re.flags.ignore_case || re.group_count != 0 || !input.is_ascii() {
+        return None;
+    }
+    let spec = ascii_trimmed_delimiter_run_from_node(&re.ast)?;
+    let trim = ascii_class_byte_table(spec.trim, &re.flags)?;
+    let delimiter = ascii_class_byte_table(spec.delimiter, &re.flags)?;
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut search_start = 0usize;
+    let mut matched_any = false;
+    while search_start < bytes.len() {
+        let mut found = None;
+        for start in search_start..bytes.len() {
+            let mut delimiter_at = start;
+            while delimiter_at < bytes.len() && trim[bytes[delimiter_at] as usize] {
+                delimiter_at += 1;
+            }
+            if delimiter_at >= bytes.len() || !delimiter[bytes[delimiter_at] as usize] {
+                continue;
+            }
+            let mut end = delimiter_at + 1;
+            while end < bytes.len() && trim[bytes[end] as usize] {
+                end += 1;
+            }
+            found = Some((start, end));
+            break;
+        }
+        let Some((start, end)) = found else {
+            break;
+        };
+        out.push_str(&input[cursor..start]);
+        out.push_str(repl);
+        cursor = end;
+        search_start = end;
+        matched_any = true;
+    }
+    if !matched_any {
+        return Some(AsciiReplaceResult::Unchanged);
+    }
+    out.push_str(&input[cursor..]);
+    Some(AsciiReplaceResult::Replaced(out))
+}
+
+pub fn find_all_ascii_trimmed_delimiter_nocapture(
+    re: &HandRolledRegex,
+    input: &str,
+) -> Option<Vec<(usize, usize)>> {
+    if re.flags.unicode || re.flags.ignore_case || re.group_count != 0 || !input.is_ascii() {
+        return None;
+    }
+    let spec = ascii_trimmed_delimiter_run_from_node(&re.ast)?;
+    let trim = ascii_class_byte_table(spec.trim, &re.flags)?;
+    let delimiter = ascii_class_byte_table(spec.delimiter, &re.flags)?;
+    let bytes = input.as_bytes();
+    let mut matches = Vec::new();
+    let mut search_start = 0usize;
+    while search_start < bytes.len() {
+        let mut found = None;
+        for start in search_start..bytes.len() {
+            let mut delimiter_at = start;
+            while delimiter_at < bytes.len() && trim[bytes[delimiter_at] as usize] {
+                delimiter_at += 1;
+            }
+            if delimiter_at >= bytes.len() || !delimiter[bytes[delimiter_at] as usize] {
+                continue;
+            }
+            let mut end = delimiter_at + 1;
+            while end < bytes.len() && trim[bytes[end] as usize] {
+                end += 1;
+            }
+            found = Some((start, end));
+            break;
+        }
+        let Some(matched) = found else {
+            break;
+        };
+        search_start = matched.1;
+        matches.push(matched);
+    }
+    Some(matches)
+}
+
+struct AsciiDelimitedRun<'a> {
+    open: u8,
+    close: u8,
+    body: &'a CharClass,
+    min: usize,
+}
+
+struct AsciiTrimmedDelimiterRun<'a> {
+    trim: &'a CharClass,
+    delimiter: &'a CharClass,
+}
+
+fn ascii_trimmed_delimiter_run_from_node(node: &Node) -> Option<AsciiTrimmedDelimiterRun<'_>> {
+    let Node::Concat(items) = node else {
+        return None;
+    };
+    let [Node::Repeat {
+        inner: leading,
+        min: 0,
+        max: None,
+        greedy: true,
+    }, Node::Class(delimiter), Node::Repeat {
+        inner: trailing,
+        min: 0,
+        max: None,
+        greedy: true,
+    }] = items.as_slice()
+    else {
+        return None;
+    };
+    let (Node::Class(leading), Node::Class(trailing)) = (leading.as_ref(), trailing.as_ref())
+    else {
+        return None;
+    };
+    same_char_class(leading, trailing).then_some(AsciiTrimmedDelimiterRun {
+        trim: leading,
+        delimiter,
+    })
+}
+
+fn ascii_delimited_run_from_node(node: &Node) -> Option<AsciiDelimitedRun<'_>> {
+    let items = match node {
+        Node::Concat(items) => items.as_slice(),
+        _ => return None,
+    };
+    let [open_node, middle @ .., close_node] = items else {
+        return None;
+    };
+    let open = ascii_literal_byte(open_node)?;
+    let close = ascii_literal_byte(close_node)?;
+    match middle {
+        [Node::Repeat {
+            inner,
+            min,
+            max: None,
+            greedy: true,
+        }] => {
+            let Node::Class(body) = inner.as_ref() else {
+                return None;
+            };
+            Some(AsciiDelimitedRun {
+                open,
+                close,
+                body,
+                min: *min,
+            })
+        }
+        [Node::Class(first), Node::Repeat {
+            inner,
+            min: 0,
+            max: None,
+            greedy: true,
+        }] => {
+            let Node::Class(rest) = inner.as_ref() else {
+                return None;
+            };
+            if !same_char_class(first, rest) {
+                return None;
+            }
+            Some(AsciiDelimitedRun {
+                open,
+                close,
+                body: first,
+                min: 1,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn ascii_literal_byte(node: &Node) -> Option<u8> {
+    match node {
+        Node::Char(c) if c.is_ascii() => Some(*c as u8),
+        Node::Unit(unit) if *unit < 128 => Some(*unit as u8),
+        _ => None,
+    }
+}
+
+fn same_char_class(left: &CharClass, right: &CharClass) -> bool {
+    left.negated == right.negated && format!("{:?}", left.expr) == format!("{:?}", right.expr)
+}
+
+fn ascii_class_byte_table(class: &CharClass, flags: &Flags) -> Option<[bool; 256]> {
+    if flags.unicode || flags.ignore_case {
+        return None;
+    }
+    let mut table = [false; 256];
+    for byte in 0u8..=127 {
+        table[byte as usize] = class.contains(char::from(byte), false, false);
+    }
+    Some(table)
+}
+
+fn next_ascii_start_unit(bytes: &[u8], start: usize, first_units: &[bool; 128]) -> Option<usize> {
+    bytes
+        .get(start..)?
+        .iter()
+        .position(|byte| first_units[*byte as usize])
+        .map(|offset| start + offset)
+}
+
+fn find_simple_fixed_alternation(
+    re: &HandRolledRegex,
+    units: &[u16],
+    start: usize,
+) -> Option<HandMatch> {
+    let simple = re.simple_fixed_alt.as_ref()?;
+    if start > units.len() {
+        return None;
+    }
+    let ascii_units = re.ascii_start_units.as_deref();
+    let mut try_at = start;
+    while try_at <= units.len() {
+        if re.flags.unicode
+            && try_at > 0
+            && try_at < units.len()
+            && (0xD800..=0xDBFF).contains(&units[try_at - 1])
+            && (0xDC00..=0xDFFF).contains(&units[try_at])
+        {
+            try_at += 1;
+            continue;
+        }
+        if let Some(first_units) = ascii_units {
+            let Some(unit) = units.get(try_at).copied() else {
+                break;
+            };
+            if unit >= 128 || !first_units[unit as usize] {
+                let next = units
+                    .get(try_at + 1..)?
+                    .iter()
+                    .position(|unit| *unit < 128 && first_units[*unit as usize])
+                    .map(|offset| try_at + 1 + offset)?;
+                try_at = next;
+                continue;
+            }
+        }
+        if let Some(pred) = &re.start_predicate {
+            if !pred.matches_at(units, try_at, &re.flags) {
+                try_at += 1;
+                continue;
+            }
+        }
+        let prefix_len = simple.common_unit_prefix_len;
+        if !simple_fixed_branch_prefix_matches(
+            &simple.branches[0],
+            units,
+            try_at,
+            prefix_len,
+            &re.flags,
+        ) {
+            try_at += 1;
+            continue;
+        }
+        for branch in &simple.branches {
+            if let Some(end) =
+                simple_fixed_branch_matches_from(branch, units, try_at, prefix_len, &re.flags)
+            {
+                let mut captures = vec![None; simple.group_count + 1];
+                captures[0] = Some((try_at, end));
+                return Some(HandMatch {
+                    start: try_at,
+                    end,
+                    captures,
+                });
+            }
+        }
+        try_at += 1;
+    }
+    None
+}
+
+fn simple_fixed_branch_matches_ascii(
+    branch: &[SimpleFixedAtom],
+    tables: &[[bool; 256]],
+    bytes: &[u8],
+    start: usize,
+    flags: &Flags,
+) -> bool {
+    if start + branch.len() > bytes.len() {
+        return false;
+    }
+    for (offset, atom) in branch.iter().enumerate() {
+        let byte = bytes[start + offset];
+        match atom {
+            SimpleFixedAtom::Unit(unit) => {
+                if *unit != u16::from(byte) {
+                    return false;
+                }
+            }
+            SimpleFixedAtom::Class(cc) => {
+                if let Some(table) = tables.get(offset) {
+                    if !table[byte as usize] {
+                        return false;
+                    }
+                } else if !cc.contains(char::from(byte), flags.ignore_case, flags.unicode) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn simple_fixed_branch_prefix_matches(
+    branch: &[SimpleFixedAtom],
+    units: &[u16],
+    start: usize,
+    prefix_len: usize,
+    flags: &Flags,
+) -> bool {
+    if prefix_len == 0 {
+        return true;
+    }
+    if start + prefix_len > units.len() || prefix_len > branch.len() {
+        return false;
+    }
+    branch[..prefix_len]
+        .iter()
+        .enumerate()
+        .all(|(offset, atom)| {
+            let SimpleFixedAtom::Unit(unit) = atom else {
+                return false;
+            };
+            units
+                .get(start + offset)
+                .is_some_and(|actual| unit_eq(*actual, *unit, flags.ignore_case, flags.unicode))
+                && !is_paired_surrogate_position(units, start + offset, flags.unicode)
+        })
+}
+
+fn simple_fixed_branch_matches_from(
+    branch: &[SimpleFixedAtom],
+    units: &[u16],
+    start: usize,
+    skip: usize,
+    flags: &Flags,
+) -> Option<usize> {
+    if start + branch.len() > units.len() {
+        return None;
+    }
+    let mut pos = start + skip;
+    for atom in branch.iter().skip(skip) {
+        match atom {
+            SimpleFixedAtom::Unit(unit) => {
+                if !units
+                    .get(pos)
+                    .is_some_and(|actual| unit_eq(*actual, *unit, flags.ignore_case, flags.unicode))
+                    || is_paired_surrogate_position(units, pos, flags.unicode)
+                {
+                    return None;
+                }
+                pos += 1;
+            }
+            SimpleFixedAtom::Class(cc) => {
+                pos = cc.match_at(units, pos, flags.ignore_case, flags.unicode)?;
+            }
+        }
+    }
+    Some(pos)
+}
+
 fn find_simple_digit(re: &HandRolledRegex, units: &[u16], start: usize) -> Option<HandMatch> {
     let simple = re.simple_digit.as_ref()?;
     if start > units.len() || units.iter().any(|&u| u >= 0x80) {
@@ -2306,6 +5095,87 @@ fn find_simple_digit(re: &HandRolledRegex, units: &[u16], start: usize) -> Optio
                 end,
                 captures,
             });
+        }
+    }
+    None
+}
+
+fn find_simple_ascii_token_alternation(
+    re: &HandRolledRegex,
+    units: &[u16],
+    start: usize,
+) -> Option<HandMatch> {
+    let simple = re.simple_ascii_token_alt.as_ref()?;
+    if start > units.len() || units.iter().any(|unit| *unit >= 128) {
+        return None;
+    }
+    for try_at in start..units.len() {
+        for branch in &simple.branches {
+            let end = match branch {
+                SimpleAsciiTokenBranch::One(table) => {
+                    table[units[try_at] as usize].then_some(try_at + 1)
+                }
+                SimpleAsciiTokenBranch::Fixed(token) => units
+                    .get(try_at..try_at + token.len())
+                    .filter(|actual| {
+                        actual
+                            .iter()
+                            .zip(token.iter())
+                            .all(|(unit, byte)| *unit == u16::from(*byte))
+                    })
+                    .map(|_| try_at + token.len()),
+                SimpleAsciiTokenBranch::Run { first, rest } => {
+                    if !first[units[try_at] as usize] {
+                        None
+                    } else {
+                        let mut end = try_at + 1;
+                        while units.get(end).is_some_and(|unit| rest[*unit as usize]) {
+                            end += 1;
+                        }
+                        Some(end)
+                    }
+                }
+            };
+            if let Some(end) = end {
+                return Some(HandMatch {
+                    start: try_at,
+                    end,
+                    captures: vec![Some((try_at, end))],
+                });
+            }
+        }
+    }
+    None
+}
+
+fn simple_ascii_token_branch_end_at(
+    simple: &SimpleAsciiTokenAlternation,
+    bytes: &[u8],
+    try_at: usize,
+) -> Option<usize> {
+    for branch in &simple.branches {
+        let end = match branch {
+            SimpleAsciiTokenBranch::One(table) => bytes
+                .get(try_at)
+                .and_then(|byte| table[*byte as usize].then_some(try_at + 1)),
+            SimpleAsciiTokenBranch::Fixed(token) => bytes
+                .get(try_at..try_at + token.len())
+                .filter(|actual| *actual == token.as_ref())
+                .map(|_| try_at + token.len()),
+            SimpleAsciiTokenBranch::Run { first, rest } => {
+                if !bytes.get(try_at).is_some_and(|byte| first[*byte as usize]) {
+                    None
+                } else {
+                    let mut end = try_at + 1;
+                    while bytes.get(end).is_some_and(|byte| rest[*byte as usize]) {
+                        end += 1;
+                    }
+                    Some(end)
+                }
+            }
+        };
+        if end.is_some() {
+            return end;
         }
     }
     None
@@ -2356,7 +5226,87 @@ fn match_simple_digit(
     Some((pos, captures))
 }
 
+fn try_compile_simple_fixed_alternation(
+    ast: &Node,
+    group_count: usize,
+) -> Option<SimpleFixedAlternation> {
+    if group_count != 0 {
+        return None;
+    }
+    let branches = match ast {
+        Node::Alt(items) => items
+            .iter()
+            .map(simple_fixed_branch_from_node)
+            .collect::<Option<Vec<_>>>()?,
+        other => vec![simple_fixed_branch_from_node(other)?],
+    };
+    if branches.is_empty() || branches.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let common_unit_prefix_len = common_simple_fixed_unit_prefix_len(&branches);
+    Some(SimpleFixedAlternation {
+        branches,
+        group_count,
+        common_unit_prefix_len,
+    })
+}
+
+fn common_simple_fixed_unit_prefix_len(branches: &[Vec<SimpleFixedAtom>]) -> usize {
+    let Some(first) = branches.first() else {
+        return 0;
+    };
+    first
+        .iter()
+        .enumerate()
+        .take_while(|(index, atom)| {
+            let SimpleFixedAtom::Unit(unit) = atom else {
+                return false;
+            };
+            branches.iter().skip(1).all(|branch| {
+                matches!(branch.get(*index), Some(SimpleFixedAtom::Unit(other)) if other == unit)
+            })
+        })
+        .count()
+}
+
+fn simple_fixed_branch_from_node(node: &Node) -> Option<Vec<SimpleFixedAtom>> {
+    match node {
+        Node::Char(c) => {
+            let mut buf = [0u16; 2];
+            let encoded = c.encode_utf16(&mut buf);
+            if encoded.len() == 1 {
+                Some(vec![SimpleFixedAtom::Unit(encoded[0])])
+            } else {
+                None
+            }
+        }
+        Node::Unit(u) => Some(vec![SimpleFixedAtom::Unit(*u)]),
+        Node::Class(cc) if cc.match_lengths_are_single_code_unit() => {
+            Some(vec![SimpleFixedAtom::Class(cc.clone())])
+        }
+        Node::Concat(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.extend(simple_fixed_branch_from_node(item)?);
+            }
+            Some(out)
+        }
+        Node::NonCapture(inner) => simple_fixed_branch_from_node(inner),
+        _ => None,
+    }
+}
+
 pub fn is_match(re: &HandRolledRegex, input: &str) -> bool {
+
+    if let Some(simple) = &re.simple_ascii_anchored_class_star {
+        if input.is_ascii() {
+            let bytes = input.as_bytes();
+            return bytes
+                .first()
+                .is_some_and(|byte| simple.first[*byte as usize])
+                && bytes.iter().skip(1).all(|byte| simple.rest[*byte as usize]);
+        }
+    }
     let units: Vec<u16> = input.encode_utf16().collect();
     find_at(re, &units, 0).is_some()
 }
@@ -3584,6 +6534,24 @@ fn match_repeat(
 
     let cap_limit = max.unwrap_or((units.len().saturating_sub(pos) + 1).max(min));
 
+    if greedy && rest.is_empty() && !contains_capture(inner) && must_consume(inner) {
+        let mut cur = pos;
+        let mut count = 0usize;
+        while count < cap_limit {
+            let Some(next) = mat(inner, units, cur, flags, caps, end_limit) else {
+                break;
+            };
+            debug_assert!(next > cur, "must_consume admitted a zero-width match");
+            count += 1;
+            cur = next;
+        }
+        if count >= min {
+            return Some(cur);
+        }
+        *caps = saved;
+        return None;
+    }
+
     if greedy
         && matches!(
             inner,
@@ -4194,6 +7162,47 @@ fn contains_capture(node: &Node) -> bool {
     }
 }
 
+fn must_consume(node: &Node) -> bool {
+    match node {
+        Node::Char(_) | Node::Unit(_) | Node::AnyChar => true,
+        Node::Class(class) => class.negated || !class_expr_can_match_empty(&class.expr),
+        Node::Concat(items) => items.iter().any(must_consume),
+        Node::Alt(items) => !items.is_empty() && items.iter().all(must_consume),
+        Node::Repeat { inner, min, .. } => *min > 0 && must_consume(inner),
+        Node::Group { inner, .. } | Node::NonCapture(inner) | Node::Modifier { inner, .. } => {
+            must_consume(inner)
+        }
+        Node::Never
+        | Node::Anchor(_)
+        | Node::Look { .. }
+        | Node::Backref(_)
+        | Node::BackrefAny(_)
+        | Node::BackrefName(_)
+        | Node::CapStart(_)
+        | Node::CapEnd(_) => false,
+    }
+}
+
+fn class_expr_can_match_empty(expr: &ClassExpr) -> bool {
+    match expr {
+        ClassExpr::Strings(items) => items.iter().any(String::is_empty),
+        ClassExpr::Union(items) => items.iter().any(class_expr_can_match_empty),
+        ClassExpr::Intersection(items) => {
+            !items.is_empty() && items.iter().all(class_expr_can_match_empty)
+        }
+
+        ClassExpr::Difference(left, _) => class_expr_can_match_empty(left),
+        ClassExpr::Empty
+        | ClassExpr::Char(_)
+        | ClassExpr::Range(_, _)
+        | ClassExpr::Surrogate(_)
+        | ClassExpr::SurrogateRange(_, _)
+        | ClassExpr::Special(_)
+        | ClassExpr::UnicodeRanges(_, _)
+        | ClassExpr::Not(_) => false,
+    }
+}
+
 fn collect_capture_indices(node: &Node, out: &mut Vec<usize>) {
     match node {
         Node::Group { index, inner } => {
@@ -4356,6 +7365,89 @@ mod tests {
     #[test]
     fn alt() {
         assert_eq!(m("cat|dog", "", "I see a dog!"), Some((8, 11)));
+    }
+
+    #[test]
+    fn fixed_alternation_shared_unit_prefix_preserves_branch_order() {
+        let long_first = compile("functionality|function|fun|funnel", "").unwrap();
+        assert_eq!(
+            long_first
+                .simple_fixed_alt
+                .as_ref()
+                .map(|simple| simple.common_unit_prefix_len),
+            Some(3)
+        );
+        assert_eq!(
+            m("functionality|function|fun|funnel", "", "functionality"),
+            Some((0, 13))
+        );
+        assert_eq!(
+            m("functionality|function|fun|funnel", "", "funnel"),
+            Some((0, 6))
+        );
+
+        assert_eq!(
+            m("function|functionality", "", "functionality"),
+            Some((0, 8))
+        );
+    }
+
+    #[test]
+    fn ascii_token_alternation_preserves_greedy_branch_order_and_offsets() {
+        let pat = r"(?:[A-Za-z_$][A-Za-z0-9_$]*|\d+|=>|===|[{}(),;+])";
+        let re = compile(pat, "g").unwrap();
+        assert!(re.simple_ascii_token_alt.is_some());
+        let units: Vec<u16> = "function add(a, b) { return a + b; } let total = add(40, 2);"
+            .encode_utf16()
+            .collect();
+        let mut start = 0;
+        let mut tokens = Vec::new();
+        while let Some(matched) = find_at(&re, &units, start) {
+            tokens.push((matched.start, matched.end));
+            start = matched.end;
+        }
+        assert_eq!(
+            tokens,
+            vec![
+                (0, 8),
+                (9, 12),
+                (12, 13),
+                (13, 14),
+                (14, 15),
+                (16, 17),
+                (17, 18),
+                (19, 20),
+                (21, 27),
+                (28, 29),
+                (30, 31),
+                (32, 33),
+                (33, 34),
+                (35, 36),
+                (37, 40),
+                (41, 46),
+                (49, 52),
+                (52, 53),
+                (53, 55),
+                (55, 56),
+                (57, 58),
+                (58, 59),
+                (59, 60),
+            ]
+        );
+        assert_eq!(m(pat, "g", "=== => 123"), Some((0, 3)));
+        assert_eq!(m(pat, "g", "é"), None);
+    }
+
+    #[test]
+    fn anchored_ascii_class_star_is_match_uses_exact_byte_domain() {
+        let re = compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$", "").unwrap();
+        assert!(re.simple_ascii_anchored_class_star.is_some());
+        for accepted in ["alpha", "Gamma_2", "$", "_x9"] {
+            assert!(is_match(&re, accepted), "expected {accepted:?} to match");
+        }
+        for rejected in ["", "9x", "not-a-word!", "éclair"] {
+            assert!(!is_match(&re, rejected), "expected {rejected:?} to reject");
+        }
     }
 
     #[test]
@@ -4544,6 +7636,32 @@ mod tests {
     }
 
     #[test]
+    fn alt_start_predicate_admits_regex_redux_prefixes() {
+        let re = compile(r"agggtaaa|tttaccct", "g").unwrap();
+        let a_units: Vec<u16> = b"cagggtaaa".iter().map(|b| *b as u16).collect();
+        let t_units: Vec<u16> = b"ctttaccct".iter().map(|b| *b as u16).collect();
+        let c_units: Vec<u16> = b"cccccccc".iter().map(|b| *b as u16).collect();
+        assert!(re
+            .start_predicate
+            .as_ref()
+            .is_some_and(|pred| pred.matches_at(&a_units, 1, &re.flags)));
+        assert!(re
+            .start_predicate
+            .as_ref()
+            .is_some_and(|pred| pred.matches_at(&t_units, 1, &re.flags)));
+        assert!(re
+            .start_predicate
+            .as_ref()
+            .is_some_and(|pred| !pred.matches_at(&c_units, 0, &re.flags)));
+
+        let units: Vec<u16> = b"ccagggtaaactttaccct".iter().map(|b| *b as u16).collect();
+        let first = find_at(&re, &units, 0).unwrap();
+        assert_eq!((first.start, first.end), (2, 10));
+        let second = find_at(&re, &units, first.end).unwrap();
+        assert_eq!((second.start, second.end), (11, 19));
+    }
+
+    #[test]
     fn pathe_pattern() {
 
         let pat = r"^[/\\](?![/\\])|^[/\\]{2}(?!\.)|^[A-Za-z]:[/\\]";
@@ -4581,6 +7699,61 @@ mod tests {
         assert_eq!(m("x*y", "", "y"), Some((0, 1)));
         assert_eq!(m(r"\p{L}+", "u", "abc9"), Some((0, 3)));
         assert_eq!(m("😀+x", "u", "😀😀x"), Some((0, 5)));
+    }
+
+    #[test]
+    fn anchored_delimited_literal_reject_gate_is_capture_safe() {
+        let re = compile(r"^(.*?,){11}P", "").unwrap();
+        assert!(re.simple_ascii_anchored_delimited_literal.is_some());
+        let miss = "x,".repeat(18) + "x";
+        let miss_units: Vec<u16> = miss.encode_utf16().collect();
+        assert!(find_at(&re, &miss_units, 0).is_none());
+
+        let hit = "a,b,c,d,e,f,g,h,i,j,tail,P";
+        let hit_units: Vec<u16> = hit.encode_utf16().collect();
+        let matched = find_at(&re, &hit_units, 0).unwrap();
+        assert_eq!(matched.captures[1].map(|(s, e)| &hit[s..e]), Some("tail,"));
+    }
+
+    #[test]
+    fn anchored_ascii_reject_gates_only_prove_negative_results() {
+        for pattern in [r"^(a+)+$", r"^(a|aa)+$", r"^(\w+\s?)*$", r"^(a+)+b$"] {
+            let re = compile(pattern, "").unwrap();
+            assert!(
+                re.simple_ascii_anchored_alphabet_reject.is_some(),
+                "{pattern}"
+            );
+            let units: Vec<u16> = "aaaa!".encode_utf16().collect();
+            assert!(find_at(&re, &units, 0).is_none(), "{pattern}");
+        }
+        let re = compile(r"^.*.*X$", "").unwrap();
+        assert!(re.simple_ascii_anchored_terminal_reject.is_some());
+        let miss: Vec<u16> = "aaaa".encode_utf16().collect();
+        assert!(find_at(&re, &miss, 0).is_none());
+        let hit: Vec<u16> = "aaaaX".encode_utf16().collect();
+        assert_eq!(
+            find_at(&re, &hit, 0).map(|m| (m.start, m.end)),
+            Some((0, 5))
+        );
+    }
+
+    #[test]
+    fn terminal_consuming_repeat_streams_lazy_comment_candidates() {
+        let re = compile(r"(?:\s|//.*|/\*[^]*?\*/)*", "g").unwrap();
+        let input = format!("/* short header */{}", "x".repeat(32 * 1024));
+        let units: Vec<u16> = input.encode_utf16().collect();
+        let matched = find_at(&re, &units, 0).unwrap();
+        assert_eq!(
+            (matched.start, matched.end),
+            (0, "/* short header */".len())
+        );
+
+        let nullable = compile(r"(?:a*?)*", "").unwrap();
+        let nullable_units: Vec<u16> = "aaa".encode_utf16().collect();
+        assert_eq!(
+            find_at(&nullable, &nullable_units, 0).map(|m| (m.start, m.end)),
+            Some((0, 3))
+        );
     }
 
     #[test]
@@ -4636,4 +7809,33 @@ mod tests {
             ]
         );
     }
+}
+#[test]
+fn multiline_lazy_line_spans_stop_at_first_line_end() {
+    let re = compile("^ERROR.*?(?=^INFO|$)", "gms").expect("compile");
+    assert_eq!(
+        find_all_simple_ascii_multiline_lazy_line(
+            &re,
+            "INFO start\nERROR failed: disk\ntrace line\nINFO end"
+        ),
+        Some(vec![(11, 29)])
+    );
+    assert_eq!(
+        find_all_simple_ascii_multiline_lazy_line(&re, "ERROR one\r\nERROR two"),
+        Some(vec![(0, 9), (11, 20)])
+    );
+}
+
+#[test]
+fn multiline_lazy_line_rejects_non_equivalent_flags() {
+    let plain = compile("^ERROR.*?(?=^INFO|$)", "gm").expect("compile");
+    let unicode = compile("^ERROR.*?(?=^INFO|$)", "gmsu").expect("compile");
+    assert_eq!(
+        find_all_simple_ascii_multiline_lazy_line(&plain, "ERROR x"),
+        None
+    );
+    assert_eq!(
+        find_all_simple_ascii_multiline_lazy_line(&unicode, "ERROR x"),
+        None
+    );
 }

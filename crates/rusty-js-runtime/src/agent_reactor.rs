@@ -9,6 +9,8 @@ pub enum ReactorPoll {
 
     NotReady,
 
+    Pending(Duration),
+
     Closed,
 }
 
@@ -34,6 +36,7 @@ pub struct TurnOutcome {
     pub host_progressed: bool,
 
     pub host_idle: bool,
+    pub idle_live_wait: Option<Duration>,
 
     pub any: bool,
 }
@@ -85,6 +88,14 @@ impl AgentReactor {
     }
 
     pub fn turn_detailed(&mut self, rt: &mut Runtime) -> Result<TurnOutcome, RuntimeError> {
+        self.turn_detailed_inner(rt, false)
+    }
+
+    fn turn_detailed_inner(
+        &mut self,
+        rt: &mut Runtime,
+        stop_after_js_progress: bool,
+    ) -> Result<TurnOutcome, RuntimeError> {
         let mut out = TurnOutcome::default();
         let mut i = 0;
         while i < self.sources.len() {
@@ -97,12 +108,23 @@ impl AgentReactor {
                         SourceRole::Host => out.host_progressed = true,
                         _ => {}
                     }
+                    if stop_after_js_progress && role == SourceRole::Js {
+                        break;
+                    }
                     i += 1;
                 }
                 ReactorPoll::NotReady => {
                     if role == SourceRole::Host {
                         out.host_idle = true;
                     }
+                    i += 1;
+                }
+                ReactorPoll::Pending(wait) => {
+                    out.idle_live_wait = Some(
+                        out.idle_live_wait
+                            .map(|current| current.min(wait))
+                            .unwrap_or(wait),
+                    );
                     i += 1;
                 }
                 ReactorPoll::Closed => {
@@ -118,18 +140,27 @@ impl AgentReactor {
         let outcome = self.turn_detailed(rt)?;
         if !outcome.any {
             rt.set_agent_blocked(true);
-            rt.wait_agent_wake_timeout(observed, park_timeout);
+            let parked_at = std::time::Instant::now();
+            rt.wait_agent_wake_timeout(observed, outcome.idle_live_wait.unwrap_or(park_timeout));
+            rt.record_reactor_idle_wait(parked_at.elapsed());
             rt.set_agent_blocked(false);
         }
-        Ok(outcome.any)
+        Ok(outcome.any || outcome.idle_live_wait.is_some())
     }
 
     pub fn run_main(&mut self, rt: &mut Runtime) -> Result<(), RuntimeError> {
+        self.run_main_with_activity(rt).map(|_| ())
+    }
+
+    pub fn run_main_with_activity(&mut self, rt: &mut Runtime) -> Result<bool, RuntimeError> {
+        let initial_macrotask_epoch = rt.job_queue.macrotask_dispatch_epoch();
+        let mut host_activity = false;
         let max_iterations = 10_000_000usize;
         let mut iter = 0;
         loop {
             if rt.agent_terminate_requested() {
-                return Ok(());
+                return Ok(host_activity
+                    || rt.job_queue.macrotask_dispatch_epoch() != initial_macrotask_epoch);
             }
             iter += 1;
             if iter > max_iterations {
@@ -137,13 +168,24 @@ impl AgentReactor {
                     "run_main: max-iteration safety bound exceeded".into(),
                 ));
             }
+            let observed = rt.agent_wake_generation();
             let outcome = self.turn_detailed(rt)?;
+            host_activity |= outcome.host_progressed || outcome.idle_live_wait.is_some();
             if rt.io_wait_tick || outcome.host_progressed {
                 rt.io_wait_tick = false;
                 iter = 0;
             }
             if !outcome.any {
-                return Ok(());
+                if let Some(wait) = outcome.idle_live_wait {
+                    rt.set_agent_blocked(true);
+                    let parked_at = std::time::Instant::now();
+                    rt.wait_agent_wake_timeout(observed, wait);
+                    rt.record_reactor_idle_wait(parked_at.elapsed());
+                    rt.set_agent_blocked(false);
+                    continue;
+                }
+                return Ok(host_activity
+                    || rt.job_queue.macrotask_dispatch_epoch() != initial_macrotask_epoch);
             }
         }
     }
@@ -161,10 +203,23 @@ pub fn host_completion_inbox_source() -> Box<dyn ReactorSource> {
 
 pub fn host_poll_io_source() -> Box<dyn ReactorSource> {
     Box::new(|rt: &mut Runtime| {
-        Ok(if rt.run_host_poll_hook()? {
-            ReactorPoll::Ready
-        } else {
-            ReactorPoll::NotReady
+        rt.begin_reactor_host_poll();
+        let result = (|| {
+            if rt.run_host_ready_hook()? || rt.run_host_poll_hook()? {
+                Ok(ReactorPoll::Ready)
+            } else {
+                Ok(ReactorPoll::NotReady)
+            }
+        })();
+        let idle_wait = rt.finish_reactor_host_poll();
+        result.map(|poll| {
+            if matches!(poll, ReactorPoll::NotReady) {
+                idle_wait
+                    .map(ReactorPoll::Pending)
+                    .unwrap_or(ReactorPoll::NotReady)
+            } else {
+                poll
+            }
         })
     })
 }
@@ -198,6 +253,48 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         static N: AtomicU64 = AtomicU64::new(0x9000_0000);
         crate::interp::AgentId::from_raw(N.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[test]
+    fn run_main_activity_excludes_microtask_only_checkpoint() {
+        let mut rt = Runtime::new_with_agent_id(fresh_id());
+        rt.enqueue_microtask("quiescence microtask", |_| Ok(()));
+        let mut reactor = AgentReactor::new();
+        reactor.register_with_role(js_job_queue_source(), SourceRole::Js);
+        assert!(!reactor.run_main_with_activity(&mut rt).unwrap());
+        assert!(rt.job_queue.is_empty());
+    }
+
+    #[test]
+    fn run_main_activity_includes_macrotask_created_inside_checkpoint() {
+        let mut rt = Runtime::new_with_agent_id(fresh_id());
+        rt.enqueue_microtask("admit macrotask", |rt| {
+            rt.enqueue_macrotask("quiescence macrotask", |_| Ok(()));
+            Ok(())
+        });
+        let mut reactor = AgentReactor::new();
+        reactor.register_with_role(js_job_queue_source(), SourceRole::Js);
+        assert!(reactor.run_main_with_activity(&mut rt).unwrap());
+        assert!(rt.job_queue.is_empty());
+        assert!(!reactor.run_main_with_activity(&mut rt).unwrap());
+    }
+
+    #[test]
+    fn run_main_activity_includes_pending_host_without_ready_callback() {
+        let mut rt = Runtime::new_with_agent_id(fresh_id());
+        let mut reactor = AgentReactor::new();
+        let mut pending = true;
+        reactor.register_with_role(
+            Box::new(move |_: &mut Runtime| {
+                Ok(if std::mem::take(&mut pending) {
+                    ReactorPoll::Pending(Duration::ZERO)
+                } else {
+                    ReactorPoll::Closed
+                })
+            }),
+            SourceRole::Host,
+        );
+        assert!(reactor.run_main_with_activity(&mut rt).unwrap());
     }
 
     #[test]
@@ -250,7 +347,11 @@ mod tests {
         }
         producer.join().unwrap();
 
-        assert_eq!(dispatched.load(Ordering::SeqCst), 1, "source dispatched exactly once");
+        assert_eq!(
+            dispatched.load(Ordering::SeqCst),
+            1,
+            "source dispatched exactly once"
+        );
 
         reactor.turn(&mut rt, Duration::from_millis(1)).unwrap();
         assert!(reactor.is_empty(), "closed source retired from the reactor");
@@ -259,6 +360,42 @@ mod tests {
             turns.load(Ordering::SeqCst) < 50,
             "reactor parked rather than busy-polled (turns={})",
             turns.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn main_driver_polls_host_after_each_js_turn() {
+        let mut rt = Runtime::new_with_agent_id(fresh_id());
+        let js_polls = Arc::new(AtomicUsize::new(0));
+        let host_polls = Arc::new(AtomicUsize::new(0));
+        let js_polls_for_source = js_polls.clone();
+        let host_polls_for_source = host_polls.clone();
+
+        let mut reactor = AgentReactor::new();
+        reactor.register_with_role(
+            Box::new(move |_rt: &mut Runtime| {
+                if js_polls_for_source.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(ReactorPoll::Ready)
+                } else {
+                    Ok(ReactorPoll::NotReady)
+                }
+            }),
+            SourceRole::Js,
+        );
+        reactor.register_with_role(
+            Box::new(move |_rt: &mut Runtime| {
+                host_polls_for_source.fetch_add(1, Ordering::SeqCst);
+                Ok(ReactorPoll::NotReady)
+            }),
+            SourceRole::Host,
+        );
+
+        reactor.run_main(&mut rt).unwrap();
+        assert_eq!(js_polls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            host_polls.load(Ordering::SeqCst),
+            2,
+            "the host is polled after every JS turn so due timers cannot starve"
         );
     }
 
@@ -343,21 +480,30 @@ mod tests {
 
         let comp_ran = Arc::new(AtomicUsize::new(0));
         let cr = comp_ran.clone();
-        assert!(rt.agent_handle().post_completion(Box::new(move |_rt: &mut Runtime| {
-            cr.fetch_add(1, Ordering::SeqCst);
-        })));
+        assert!(rt
+            .agent_handle()
+            .post_completion(Box::new(move |_rt: &mut Runtime| {
+                cr.fetch_add(1, Ordering::SeqCst);
+            })));
 
         let mut reactor = AgentReactor::new();
         reactor.register(js_job_queue_source());
         reactor.register(host_completion_inbox_source());
 
         for _ in 0..16 {
-            if !reactor.turn(&mut rt, std::time::Duration::from_millis(1)).unwrap() {
+            if !reactor
+                .turn(&mut rt, std::time::Duration::from_millis(1))
+                .unwrap()
+            {
                 break;
             }
         }
 
-        assert_eq!(js_ran.get(), 1, "reactor pumped the JS job queue (macrotask ran)");
+        assert_eq!(
+            js_ran.get(),
+            1,
+            "reactor pumped the JS job queue (macrotask ran)"
+        );
         assert_eq!(
             comp_ran.load(Ordering::SeqCst),
             1,
@@ -382,7 +528,10 @@ mod tests {
 
         let mut rt2 = Runtime::new_with_agent_id(fresh_id());
         rt2.microtask_budget_used = 9_999_999;
-        assert!(!rt2.agent_run_tick().unwrap(), "no jobs -> no work this turn");
+        assert!(
+            !rt2.agent_run_tick().unwrap(),
+            "no jobs -> no work this turn"
+        );
         assert_eq!(
             rt2.microtask_budget_used, 0,
             "agent_run_tick resets the per-turn microtask budget"
@@ -458,7 +607,9 @@ mod tests {
             SourceRole::Host,
         );
 
-        reactor.run_main(&mut rt).expect("idle main-agent exits cleanly");
+        reactor
+            .run_main(&mut rt)
+            .expect("idle main-agent exits cleanly");
     }
 
     #[test]
@@ -481,6 +632,29 @@ mod tests {
         reactor.run_main(&mut rt).expect("exits after host drains");
 
         assert_eq!(remaining.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn run_main_parks_for_pending_host_then_exits_when_closed() {
+        let mut rt = Runtime::new_with_agent_id(fresh_id());
+        let mut reactor = AgentReactor::new();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        reactor.register_with_role(
+            Box::new(move |_rt: &mut Runtime| {
+                Ok(if p.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ReactorPoll::Pending(Duration::ZERO)
+                } else {
+                    ReactorPoll::Closed
+                })
+            }),
+            SourceRole::Host,
+        );
+
+        reactor
+            .run_main(&mut rt)
+            .expect("pending host keeps the reactor live until it closes");
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

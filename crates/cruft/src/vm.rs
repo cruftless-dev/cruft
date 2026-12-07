@@ -3,11 +3,19 @@ use crate::register::{new_object, register_method, set_constant};
 use rusty_js_runtime::realm_adapter::{
     boundary_filter, realm_alloc, realm_evaluate, BoundaryPolicy, Endowments,
 };
-use rusty_js_runtime::value::Object as RtObject;
 use rusty_js_runtime::value::ObjectRef;
+use rusty_js_runtime::value::{Object as RtObject, PropertyDescriptor, PropertyKey};
 use rusty_js_runtime::{Runtime, RuntimeError, Value};
 
 pub fn contextify_in_place(rt: &mut Runtime, obj: ObjectRef) -> usize {
+    contextify_in_place_with_vanilla_global(rt, obj, false)
+}
+
+pub fn contextify_in_place_with_vanilla_global(
+    rt: &mut Runtime,
+    obj: ObjectRef,
+    vanilla_global: bool,
+) -> usize {
 
     let realm_idx = realm_alloc(
         rt,
@@ -15,6 +23,44 @@ pub fn contextify_in_place(rt: &mut Runtime, obj: ObjectRef) -> usize {
         Endowments::new(),
         rusty_js_runtime::caps::CapMode::Compat,
     );
+
+    let backing_global = if vanilla_global {
+        obj
+    } else {
+
+        rt.alloc_object(RtObject::new_dictionary())
+    };
+
+    let global_surface = rt.alloc_object(RtObject::new_ordinary());
+    rt.set_object_prototype_internal(global_surface, rt.realms[realm_idx].object_prototype);
+    rt.set_object_prototype_internal(backing_global, Some(global_surface));
+
+    let sandbox_descriptors = rt
+        .obj_mut(obj)
+        .dict_mut()
+        .iter()
+        .map(|(key, descriptor)| (key.clone(), descriptor.clone()))
+        .collect::<Vec<_>>();
+    for (key, descriptor) in sandbox_descriptors {
+        rt.obj_mut(backing_global)
+            .dict_mut()
+            .insert(key, descriptor);
+    }
+
+    if matches!(
+        rt.obj(obj).internal_kind,
+        rusty_js_runtime::value::InternalKind::Array
+    ) {
+        let length = rt.array_length(obj);
+        for index in 0..length {
+            rt.object_set(
+                backing_global,
+                index.to_string(),
+                rt.object_get(obj, &index.to_string()),
+            );
+        }
+        rt.set_engine_sentinel(backing_global, "length", Value::Number(length as f64));
+    }
     for key in rt.ordinary_own_enumerable_string_keys(obj) {
         let value = rt.object_get(obj, &key);
         rt.realms[realm_idx].globals_overrides.insert(key, value);
@@ -40,37 +86,370 @@ pub fn contextify_in_place(rt: &mut Runtime, obj: ObjectRef) -> usize {
         }
     }
     for (name, v) in to_install {
-        rt.set_engine_sentinel(obj, &name, v);
+
+        if matches!(
+            name.as_str(),
+            "Composite" | "__cruft_tolerate" | "__post_eval_trace"
+        ) {
+            continue;
+        }
+
+        rt.realms[realm_idx]
+            .globals_overrides
+            .insert(name.clone(), v.clone());
+        rt.define_data_property_attrs(backing_global, &name, v, true, false, true);
     }
 
-    rt.set_engine_sentinel(obj, "undefined", Value::Undefined);
+    if matches!(rt.object_get(obj, "Intl"), Value::Undefined) {
+        if let Some(gt) = primordial_gt {
+            let intl = rt.object_get(gt, "Intl");
+            if !matches!(intl, Value::Undefined) {
+                rt.define_data_property_attrs(
+                    backing_global,
+                    "Intl",
+                    intl.clone(),
+                    true,
+                    false,
+                    true,
+                );
+                rt.realms[realm_idx]
+                    .globals_overrides
+                    .insert("Intl".to_string(), intl);
+            }
+        }
+    }
+
+    if matches!(rt.object_get(obj, "console"), Value::Undefined) {
+        if let Some(gt) = primordial_gt {
+            if let Value::Object(console) = rt.object_get(gt, "console") {
+                let console = Value::Object(rt.clone_host_namespace_into_realm(console, realm_idx));
+                rt.define_data_property_attrs(
+                    backing_global,
+                    "console",
+                    console.clone(),
+                    true,
+                    false,
+                    true,
+                );
+                rt.realms[realm_idx]
+                    .globals_overrides
+                    .insert("console".to_string(), console);
+            }
+        }
+    }
+
+    if matches!(rt.object_get(obj, "WebAssembly"), Value::Undefined) {
+        if let Some(gt) = primordial_gt {
+            let wasm = rt.object_get(gt, "WebAssembly");
+            if let Value::Object(wasm) = wasm {
+                let wasm = Value::Object(rt.clone_host_namespace_into_realm(wasm, realm_idx));
+                rt.define_data_property_attrs(
+                    backing_global,
+                    "WebAssembly",
+                    wasm.clone(),
+                    true,
+                    false,
+                    true,
+                );
+                rt.realms[realm_idx]
+                    .globals_overrides
+                    .insert("WebAssembly".to_string(), wasm);
+            }
+        }
+    }
+
+    rt.define_data_property_attrs(
+        backing_global,
+        "undefined",
+        Value::Undefined,
+        false,
+        false,
+        false,
+    );
     rt.realms[realm_idx]
         .globals_overrides
         .insert("undefined".to_string(), Value::Undefined);
-    rt.object_set(obj, "__vm_realm".into(), Value::Number(realm_idx as f64));
-    rt.object_set(obj, "__vm_context".into(), Value::Boolean(true));
 
-    rt.object_set(obj, "globalThis".into(), Value::Object(obj));
-    rt.realms[realm_idx].global = Some(obj);
+    rt.set_engine_sentinel(backing_global, "globalThis", Value::Object(backing_global));
+    rt.realms[realm_idx].global = Some(backing_global);
+    rt.realms[realm_idx].vm_context = Some(obj);
     rt.realms[realm_idx]
         .globals_overrides
-        .insert("globalThis".to_string(), Value::Object(obj));
+        .insert("globalThis".to_string(), Value::Object(backing_global));
+    if vanilla_global {
+        for name in [
+            "process",
+            "require",
+            "module",
+            "exports",
+            "__filename",
+            "__dirname",
+        ] {
+            rt.define_data_property_attrs(
+                backing_global,
+                name,
+                Value::Undefined,
+                true,
+                false,
+                true,
+            );
+            rt.realms[realm_idx]
+                .globals_overrides
+                .insert(name.to_string(), Value::Undefined);
+        }
+    }
+    rt.realms[realm_idx].vm_global_baseline = rt
+        .obj(backing_global)
+        .properties
+        .iter()
+        .filter_map(|(key, descriptor)| match key {
+            PropertyKey::String(name) => Some((name.clone(), descriptor.value.clone())),
+            _ => None,
+        })
+        .collect();
     realm_idx
 }
 
 pub fn sync_context_global_after_eval(rt: &mut Runtime, ctx: ObjectRef, realm_idx: usize) {
-    if let Value::Object(global) = rt.object_get(ctx, "globalThis") {
-        if global != ctx {
-            for key in rt.ordinary_own_enumerable_string_keys(global) {
-                let value = rt.object_get(global, &key);
+
+    let Some(backing_global) = rt.realms.get(realm_idx).and_then(|realm| realm.global) else {
+        return;
+    };
+    if backing_global != ctx {
+        let baseline = rt.realms[realm_idx].vm_global_baseline.clone();
+        if !rt.obj(ctx).extensible {
+            let global_keys = rt
+                .obj_mut(backing_global)
+                .dict_mut()
+                .keys()
+                .filter_map(|key| matches!(key, PropertyKey::String(_)).then(|| key.clone()))
+                .collect::<Vec<_>>();
+            let leaked_keys = global_keys
+                .into_iter()
+                .filter_map(|key| match key {
+                    PropertyKey::String(name) if !rt.obj(ctx).has_own_str(&name) => Some(name),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            for name in leaked_keys {
+                rt.obj_mut(backing_global).remove_str(&name);
+            }
+        }
+        let global_descriptors = rt
+            .obj_mut(backing_global)
+            .dict_mut()
+            .iter()
+            .filter_map(|(key, descriptor)| {
+                matches!(key, PropertyKey::String(_)).then(|| (key.clone(), descriptor.clone()))
+            })
+            .collect::<Vec<_>>();
+        let descriptors = global_descriptors
+            .into_iter()
+            .filter_map(|(key, descriptor)| match key {
+                PropertyKey::String(name)
+                    if baseline
+                        .get(&name)
+                        .is_none_or(|value| *value != descriptor.value)
+                        || rt.realms[realm_idx].global_var_names.contains(&name) =>
+                {
+                    Some((name, descriptor))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (name, mut descriptor) in descriptors {
+
+            if matches!(descriptor.value, Value::Object(value) if value == backing_global) {
+                descriptor.value = Value::Object(ctx);
+            }
+
+            if rt.vm_live_keys.contains(&(ctx, name.clone())) {
+                continue;
+            }
+
+            if descriptor.getter.is_none()
+                && descriptor.setter.is_none()
+                && descriptor.writable
+                && descriptor.enumerable
+                && descriptor.configurable
+                && rt
+                    .vm_copied_in
+                    .get(&(ctx, name.clone()))
+                    .is_some_and(|projected| *projected == descriptor.value)
+            {
+                continue;
+            }
+            let _ = project_context_descriptor(rt, ctx, PropertyKey::String(name), descriptor);
+        }
+        for key in rt.ordinary_own_enumerable_string_keys(backing_global) {
+            let mut value = rt.object_get(backing_global, &key);
+            if matches!(value, Value::Object(id) if id == backing_global) {
+                value = Value::Object(ctx);
+            }
+            if rt.vm_live_keys.contains(&(ctx, key.clone())) {
+                continue;
+            }
+            if rt
+                .vm_copied_in
+                .get(&(ctx, key.clone()))
+                .is_some_and(|projected| *projected == value)
+            {
+                continue;
+            }
+            if baseline.get(&key).is_none_or(|initial| *initial != value) {
                 rt.object_set(ctx, key, value);
             }
         }
     }
-    rt.object_set(ctx, "globalThis".into(), Value::Object(ctx));
     rt.realms[realm_idx]
         .globals_overrides
-        .insert("globalThis".to_string(), Value::Object(ctx));
+        .insert("globalThis".to_string(), Value::Object(backing_global));
+}
+
+fn project_context_descriptor(
+    rt: &mut Runtime,
+    ctx: ObjectRef,
+    key: PropertyKey,
+    descriptor: PropertyDescriptor,
+) -> Result<(), RuntimeError> {
+    let PropertyDescriptor {
+        value,
+        writable,
+        enumerable,
+        configurable,
+        getter,
+        setter,
+    } = descriptor;
+    let descriptor_obj = new_object(rt);
+    let key_value = match key {
+        PropertyKey::String(name) => Value::String(std::rc::Rc::new(
+            rusty_js_runtime::value::JsString::from(name),
+        )),
+        PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
+    };
+    let is_accessor = getter.is_some() || setter.is_some();
+    let mut roots = vec![
+        Value::Object(ctx),
+        Value::Object(descriptor_obj),
+        key_value.clone(),
+    ];
+    roots.push(value.clone());
+    if let Some(getter) = &getter {
+        roots.push(getter.clone());
+    }
+    if let Some(setter) = &setter {
+        roots.push(setter.clone());
+    }
+    let _roots = rt.push_temporary_value_roots(&roots);
+    if is_accessor {
+        if let Some(getter) = getter {
+            rt.obj_mut(descriptor_obj).set_own("get".into(), getter);
+        }
+        if let Some(setter) = setter {
+            rt.obj_mut(descriptor_obj).set_own("set".into(), setter);
+        }
+    } else {
+        rt.obj_mut(descriptor_obj).set_own("value".into(), value);
+        rt.obj_mut(descriptor_obj)
+            .set_own("writable".into(), Value::Boolean(writable));
+    }
+    rt.obj_mut(descriptor_obj)
+        .set_own("enumerable".into(), Value::Boolean(enumerable));
+    rt.obj_mut(descriptor_obj)
+        .set_own("configurable".into(), Value::Boolean(configurable));
+    rt.object_define_property_via(
+        &Value::Object(ctx),
+        &key_value,
+        &Value::Object(descriptor_obj),
+    )?;
+    Ok(())
+}
+
+pub fn sync_context_global_before_eval(
+    rt: &mut Runtime,
+    ctx: ObjectRef,
+    realm_idx: usize,
+) -> Result<(), RuntimeError> {
+
+    rt.vm_live_keys.retain(|(context, _)| *context != ctx);
+    rt.vm_copied_in.retain(|(context, _), _| *context != ctx);
+    let Some(global) = rt.realms.get(realm_idx).and_then(|realm| realm.global) else {
+        return Ok(());
+    };
+    let context = Value::Object(ctx);
+    let keys = rt.reflect_own_keys_via(&context)?;
+    let len = rt.length_of_array_like(&keys)?;
+    let proxy_context = matches!(
+        rt.obj(ctx).internal_kind,
+        rusty_js_runtime::value::InternalKind::Proxy(_)
+    );
+    for index in 0..len {
+        let key = rt.spec_get(&keys, &index.to_string())?;
+
+        if matches!(&key, Value::String(name) if name.as_str() == "globalThis") {
+            continue;
+        }
+        if proxy_context {
+
+            let name = rusty_js_runtime::abstract_ops::to_string(&key)
+                .as_str()
+                .to_string();
+            let value = rt.spec_get(&context, &name)?;
+
+            let unchanged = rt.obj(global).get_own(&name).is_some_and(|desc| {
+                desc.getter.is_none() && desc.setter.is_none() && desc.value == value
+            });
+            if !unchanged {
+                rt.define_data_property_attrs(global, &name, value.clone(), true, true, true);
+            }
+            rt.vm_copied_in.insert((ctx, name), value);
+            continue;
+        }
+        let descriptor = rt.object_get_own_property_descriptor_via(&context, &key)?;
+        let Value::Object(descriptor_id) = descriptor else {
+            continue;
+        };
+
+        rt.vm_sync_in_progress = true;
+        let projected = rt.object_define_property_via(
+            &Value::Object(global),
+            &key,
+            &Value::Object(descriptor_id),
+        );
+        rt.vm_sync_in_progress = false;
+        projected?;
+        if let Value::String(ref name) = key {
+            if rusty_js_runtime::abstract_ops::to_boolean(
+                &rt.spec_get(&Value::Object(descriptor_id), "enumerable")?,
+            ) {
+                let value = rt.spec_get(&context, name.as_str())?;
+                rt.realms[realm_idx]
+                    .globals_overrides
+                    .insert(name.as_str().to_string(), value);
+            }
+        }
+
+        if let Value::String(ref name) = key {
+            if matches!(rt.object_get(global, name.as_str()), Value::Object(value) if value == ctx)
+            {
+                rt.object_set(global, name.as_str().to_string(), Value::Object(global));
+                rt.realms[realm_idx]
+                    .globals_overrides
+                    .insert(name.as_str().to_string(), Value::Object(global));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn context_realm(rt: &Runtime, ctx: ObjectRef) -> Option<usize> {
+    rt.realms
+        .iter()
+        .position(|realm| realm.vm_context == Some(ctx))
+}
+
+pub fn is_context(rt: &Runtime, ctx: ObjectRef) -> bool {
+    context_realm(rt, ctx).is_some()
 }
 
 fn copy_own_enumerable(rt: &mut Runtime, src: ObjectRef, dst: ObjectRef) {
@@ -91,12 +470,9 @@ fn copy_own_enumerable(rt: &mut Runtime, src: ObjectRef, dst: ObjectRef) {
 }
 
 fn ctx_realm(rt: &Runtime, ctx: ObjectRef) -> Result<usize, RuntimeError> {
-    match rt.object_get(ctx, "__vm_realm") {
-        Value::Number(n) => Ok(n as usize),
-        _ => Err(RuntimeError::TypeError(
-            "cruft:vm: argument is not a context (use createContext)".into(),
-        )),
-    }
+    context_realm(rt, ctx).ok_or_else(|| {
+        RuntimeError::TypeError("cruft:vm: argument is not a context (use createContext)".into())
+    })
 }
 
 fn source_arg(args: &[Value], who: &str) -> Result<String, RuntimeError> {
@@ -186,7 +562,7 @@ mod tests {
         let ctx = rt.alloc_object(RtObject::new_ordinary());
         let realm_idx = contextify_in_place(&mut rt, ctx);
 
-        assert_eq!(rt.realms[realm_idx].global, Some(ctx));
+        assert_eq!(rt.realms[realm_idx].vm_context, Some(ctx));
         assert_eq!(rt.heap.owner(ctx), Some(0));
         let err = rt
             .collect_realm(realm_idx, std::iter::empty())

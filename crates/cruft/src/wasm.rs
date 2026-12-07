@@ -26,6 +26,7 @@ thread_local! {
     static WASM_MODULE_CACHE: RefCell<HashMap<Vec<u8>, Module>> = RefCell::new(HashMap::new());
     static WASM_LAST_MODULE_CACHE: RefCell<Option<(Vec<u8>, Module)>> = const { RefCell::new(None) };
     static WASM_MODULES: RefCell<Vec<Option<Module>>> = const { RefCell::new(Vec::new()) };
+    static WASM_MODULE_BYTES: RefCell<Vec<Option<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
     static WASM_INSTANCES: RefCell<Vec<Option<Instance>>> = const { RefCell::new(Vec::new()) };
     static WASM_INSTANCE_MODULE_ID: RefCell<Vec<Option<usize>>> = const { RefCell::new(Vec::new()) };
     static WASM_MODULE_EXPORT_FUNC_META: RefCell<Vec<Option<Vec<WasmExportFuncMeta>>>> = const { RefCell::new(Vec::new()) };
@@ -535,7 +536,7 @@ fn wasm_cached_export_func_meta(module_id: usize) -> Option<Vec<WasmExportFuncMe
     Some(specs)
 }
 
-fn wasm_bytes(rt: &mut Runtime, v: &Value) -> Vec<u8> {
+pub(crate) fn wasm_bytes(rt: &mut Runtime, v: &Value) -> Vec<u8> {
     match v {
         Value::Object(id) => {
             if let Some(rec) = rt.array_buffers.get(id) {
@@ -607,6 +608,7 @@ where
             name: name.to_string(),
             length: length as u32,
             native,
+            call_effect: rusty_js_runtime::value::NativeCallEffectDescriptor::Opaque,
             is_constructor: true,
             creation_realm: 0,
             roots: Vec::new(),
@@ -1147,6 +1149,7 @@ fn make_array_buffer_with_max(
             data: bytes,
             detached: false,
             untransferable: false,
+            immutable: false,
             shared: None,
         },
     );
@@ -1242,6 +1245,7 @@ fn make_shared_array_buffer(
             data: Vec::new(),
             detached: false,
             untransferable: false,
+            immutable: false,
             shared: Some(std::sync::Arc::new(std::sync::Mutex::new(vec![
                 0u8;
                 byte_length
@@ -3142,6 +3146,7 @@ fn make_module_obj_with_prefix(
         v.push(Some(module));
         v.len() - 1
     });
+    WASM_MODULE_BYTES.with(|v| v.borrow_mut().push(Some(bytes.to_vec())));
     let registry_ns = registry_start.map(elapsed_ns_since).unwrap_or(0);
     let object_start = phase_counters.then(Instant::now);
     let obj = new_object(rt);
@@ -3167,6 +3172,28 @@ fn make_module_obj_with_prefix(
         total_start.map(elapsed_ns_since).unwrap_or(0),
     );
     Ok(obj)
+}
+
+pub(crate) fn module_transfer_bytes(rt: &Runtime, value: &Value) -> Option<Vec<u8>> {
+    let Value::Object(obj) = value else {
+        return None;
+    };
+    let Value::Number(id) = rt.object_get(*obj, "__wasm_module") else {
+        return None;
+    };
+    WASM_MODULE_BYTES.with(|modules| {
+        modules
+            .borrow()
+            .get(id as usize)
+            .and_then(|bytes| bytes.clone())
+    })
+}
+
+pub(crate) fn module_from_transfer_bytes(
+    rt: &mut Runtime,
+    bytes: &[u8],
+) -> Result<ObjectRef, RuntimeError> {
+    make_module_obj_with_prefix(rt, bytes, "WebAssembly.Module()")
 }
 
 fn make_module_obj(rt: &mut Runtime, bytes: &[u8]) -> Result<ObjectRef, RuntimeError> {
@@ -4307,6 +4334,18 @@ fn make_instance_obj(
                     Value::Object(ns) => Some(rt.object_get(ns, &decl.name)),
                     _ => None,
                 });
+
+                let v = match v {
+                    Some(Value::Object(wrapper))
+                        if matches!(
+                            rt.object_get(wrapper, "__wasm_suspending"),
+                            Value::Boolean(true)
+                        ) =>
+                    {
+                        Some(rt.object_get(wrapper, "__wasm_suspending_target"))
+                    }
+                    value => value,
+                };
                 let Some(f) = v.filter(|x| rt.is_callable(x)) else {
                     return Err(RuntimeError::Thrown(wasm_link_error_value(
                         rt,
@@ -4601,6 +4640,13 @@ pub fn install(rt: &mut Runtime) {
     let wasm = new_object(rt);
 
     let module_ctor = native_function(rt, "Module", 1, |rt, args| {
+
+        if rt.realms[rt.current_realm].code_generation_wasm_disallowed {
+            return Err(RuntimeError::Thrown(wasm_compile_error_value(
+                rt,
+                "Wasm code generation disallowed by embedder".into(),
+            )));
+        }
         let phase_counters = wasm_module_counters_enabled();
         let total_start = phase_counters.then(Instant::now);
         let buffer_start = phase_counters.then(Instant::now);
@@ -5130,6 +5176,27 @@ pub fn install(rt: &mut Runtime) {
 pub fn install_wasi(rt: &mut Runtime) {
     let ns = new_object(rt);
     let wasi_ctor = make_callable(rt, "WASI", |rt, args| {
+
+        if crate::permission::enabled() && std::env::var_os("CRUFT_NODE_ALLOW_WASI").is_none() {
+            let message =
+                "Access to this API has been restricted. Use --allow-wasi to manage permissions.";
+            if let Some(error) =
+                rusty_js_runtime::intrinsics::make_error_instance(rt, "Error", message)
+            {
+                rt.object_set(
+                    error,
+                    "code".into(),
+                    Value::String(Rc::new(JsString::from("ERR_ACCESS_DENIED"))),
+                );
+                rt.object_set(
+                    error,
+                    "permission".into(),
+                    Value::String(Rc::new(JsString::from("WASI"))),
+                );
+                return Err(RuntimeError::Thrown(Value::Object(error)));
+            }
+            return Err(RuntimeError::TypeError(message.into()));
+        }
         let this = match rt.current_this() {
             Value::Object(t) => t,
             _ => rt.alloc_object(rusty_js_runtime::value::Object::new_ordinary()),

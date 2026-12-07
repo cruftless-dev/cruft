@@ -112,6 +112,67 @@ impl DistinctSet {
 
 pub type SqlResult<T> = Result<T, String>;
 
+fn max_call_arity(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut max = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len()
+                || bytes[i] != b'('
+                || matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "CREATE" | "TABLE" | "VALUES" | "IN" | "AS"
+                )
+            {
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut commas = 0usize;
+            let mut nonempty = false;
+            let mut quoted = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\'' {
+                    quoted = !quoted;
+                    i += 1;
+                    continue;
+                }
+                if quoted {
+                    i += 1;
+                    continue;
+                }
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                } else if depth == 1 && b == b',' {
+                    commas += 1;
+                } else if depth == 1 && !b.is_ascii_whitespace() {
+                    nonempty = true;
+                }
+                i += 1;
+            }
+            if nonempty {
+                max = max.max(commas + 1);
+            }
+        }
+        i += 1;
+    }
+    max
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Ident(String),
@@ -467,6 +528,15 @@ pub struct ColumnDef {
     pub default: Option<Expr>,
 
     pub generated: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnMetadata {
+    pub column: Option<String>,
+    pub database: Option<String>,
+    pub name: String,
+    pub table: Option<String>,
+    pub decl_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1140,7 +1210,12 @@ impl Parser {
         let mut decl = String::new();
         loop {
             let word = match self.peek() {
-                Some(Tok::Keyword(k)) | Some(Tok::Ident(k)) if !is_constraint(k) => k.clone(),
+
+                Some(Tok::Keyword(k)) | Some(Tok::Ident(k))
+                    if !is_constraint(k) || (decl.is_empty() && k.eq_ignore_ascii_case("NULL")) =>
+                {
+                    k.clone()
+                }
                 _ => break,
             };
             ty.push_str(&word);
@@ -3005,10 +3080,162 @@ pub struct Statement {
     index_hints: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizerAction {
+    Select,
+    Read { table: String, column: String },
+    Insert { table: String },
+    Update { table: String },
+    Delete { table: String },
+}
+
+impl Statement {
+
+    pub fn authorizer_actions(&self) -> Vec<AuthorizerAction> {
+        fn expr_reads(expr: &Expr, table: Option<&str>, out: &mut Vec<AuthorizerAction>) {
+            match expr {
+                Expr::Col(name) => {
+                    let (table_name, column) = match name.rsplit_once('.') {
+                        Some((qualifier, column)) => (qualifier, column),
+                        None => (table.unwrap_or(""), name.as_str()),
+                    };
+                    if !table_name.is_empty() && column != "*" {
+                        out.push(AuthorizerAction::Read {
+                            table: table_name.to_string(),
+                            column: column.to_string(),
+                        });
+                    }
+                }
+                Expr::Unary(_, inner) | Expr::Collate(inner, _) | Expr::Distinct(inner) => {
+                    expr_reads(inner, table, out)
+                }
+                Expr::Binary(_, left, right) => {
+                    expr_reads(left, table, out);
+                    expr_reads(right, table, out);
+                }
+                Expr::Func(_, args) => {
+                    for arg in args {
+                        expr_reads(arg, table, out);
+                    }
+                }
+                Expr::Case { operand, arms, els } => {
+                    if let Some(operand) = operand {
+                        expr_reads(operand, table, out);
+                    }
+                    for (when, then) in arms {
+                        expr_reads(when, table, out);
+                        expr_reads(then, table, out);
+                    }
+                    if let Some(els) = els {
+                        expr_reads(els, table, out);
+                    }
+                }
+                Expr::AggFilter { args, filter, .. } => {
+                    for arg in args {
+                        expr_reads(arg, table, out);
+                    }
+                    expr_reads(filter, table, out);
+                }
+                Expr::AggOrder {
+                    args,
+                    order,
+                    filter,
+                    ..
+                } => {
+                    for arg in args {
+                        expr_reads(arg, table, out);
+                    }
+                    for (key, _) in order {
+                        expr_reads(key, table, out);
+                    }
+                    if let Some(filter) = filter {
+                        expr_reads(filter, table, out);
+                    }
+                }
+                Expr::Window {
+                    args,
+                    partition,
+                    order,
+                    filter,
+                    ..
+                } => {
+                    for arg in args {
+                        expr_reads(arg, table, out);
+                    }
+                    for key in partition {
+                        expr_reads(key, table, out);
+                    }
+                    for (key, _) in order {
+                        expr_reads(key, table, out);
+                    }
+                    if let Some(filter) = filter {
+                        expr_reads(filter, table, out);
+                    }
+                }
+
+                Expr::Subquery(_)
+                | Expr::InSelect(_, _)
+                | Expr::Exists(_)
+                | Expr::Lit(_)
+                | Expr::Param(_)
+                | Expr::Star => {}
+            }
+        }
+
+        fn collect(stmt: &Stmt, out: &mut Vec<AuthorizerAction>) {
+            match stmt {
+                Stmt::Select {
+                    items,
+                    from,
+                    where_,
+                    ..
+                } => {
+                    out.push(AuthorizerAction::Select);
+                    let table = from.as_deref();
+                    for item in items {
+                        expr_reads(&item.expr, table, out);
+                    }
+                    if let Some(where_) = where_ {
+                        expr_reads(where_, table, out);
+                    }
+                }
+                Stmt::Insert { table, .. } => out.push(AuthorizerAction::Insert {
+                    table: table.clone(),
+                }),
+                Stmt::Update { table, .. } => out.push(AuthorizerAction::Update {
+                    table: table.clone(),
+                }),
+                Stmt::Delete { table, .. } => out.push(AuthorizerAction::Delete {
+                    table: table.clone(),
+                }),
+                Stmt::With { ctes, body, .. } => {
+                    for cte in ctes {
+                        collect(&cte.select, out);
+                    }
+                    collect(body, out);
+                }
+                Stmt::CompoundSelect { first, rest, .. } => {
+                    collect(first, out);
+                    for (_, branch) in rest {
+                        collect(branch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut actions = Vec::new();
+        collect(&self.stmt, &mut actions);
+        actions
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Bindings {
     pub positional: Vec<Value>,
     pub named: BTreeMap<String, Value>,
+
+    pub missing_as_null: bool,
 }
 
 impl Bindings {
@@ -3163,10 +3390,52 @@ pub struct Database {
     user_version: i64,
     foreign_keys_on: bool,
 
+    journal_mode: String,
+
     cte_scopes: Vec<Vec<(String, (Vec<ColumnDef>, Vec<Vec<Value>>))>>,
+
+    limits: ConnectionLimits,
+}
+
+#[derive(Clone)]
+pub struct ConnectionLimits {
+    pub length: usize,
+    pub sql_length: usize,
+    pub column: usize,
+    pub expr_depth: usize,
+    pub compound_select: usize,
+    pub vdbe_op: usize,
+    pub function_arg: usize,
+    pub attach: usize,
+    pub like_pattern_length: usize,
+    pub variable_number: usize,
+    pub trigger_depth: usize,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            length: 1_000_000_000,
+            sql_length: 1_000_000_000,
+            column: 2_000,
+            expr_depth: 1_000,
+            compound_select: 500,
+            vdbe_op: 250_000_000,
+            function_arg: 1_000,
+            attach: 10,
+            like_pattern_length: 50_000,
+            variable_number: 32_766,
+            trigger_depth: 1_000,
+        }
+    }
 }
 
 impl Database {
+
+    pub fn in_transaction(&self) -> bool {
+        self.in_txn
+    }
+
     pub fn open_memory() -> Self {
         Database {
             tables: BTreeMap::new(),
@@ -3182,8 +3451,51 @@ impl Database {
             triggers: Vec::new(),
             user_version: 0,
             foreign_keys_on: false,
+            journal_mode: "memory".into(),
             cte_scopes: Vec::new(),
+            limits: ConnectionLimits::default(),
         }
+    }
+
+    pub fn limits(&self) -> &ConnectionLimits {
+        &self.limits
+    }
+    pub fn set_limit(&mut self, name: &str, value: usize) -> SqlResult<()> {
+        match name {
+            "length" => self.limits.length = value,
+            "sqlLength" => self.limits.sql_length = value,
+            "column" => self.limits.column = value,
+            "exprDepth" => self.limits.expr_depth = value,
+            "compoundSelect" => self.limits.compound_select = value,
+            "vdbeOp" => self.limits.vdbe_op = value,
+            "functionArg" => self.limits.function_arg = value,
+            "attach" => self.limits.attach = value,
+            "likePatternLength" => self.limits.like_pattern_length = value,
+            "variableNumber" => self.limits.variable_number = value,
+            "triggerDepth" => self.limits.trigger_depth = value,
+            _ => return Err(format!("unknown SQLite limit {name}")),
+        }
+        Ok(())
+    }
+    pub fn reset_limit(&mut self, name: &str) -> SqlResult<()> {
+        let defaults = ConnectionLimits::default();
+        self.set_limit(
+            name,
+            match name {
+                "length" => defaults.length,
+                "sqlLength" => defaults.sql_length,
+                "column" => defaults.column,
+                "exprDepth" => defaults.expr_depth,
+                "compoundSelect" => defaults.compound_select,
+                "vdbeOp" => defaults.vdbe_op,
+                "functionArg" => defaults.function_arg,
+                "attach" => defaults.attach,
+                "likePatternLength" => defaults.like_pattern_length,
+                "variableNumber" => defaults.variable_number,
+                "triggerDepth" => defaults.trigger_depth,
+                _ => return Err(format!("unknown SQLite limit {name}")),
+            },
+        )
     }
 
     pub fn open_file(path: &str) -> SqlResult<Self> {
@@ -3221,6 +3533,35 @@ impl Database {
             };
         }
         Ok(db)
+    }
+
+    pub fn serialize_schema_bytes(&self, schema: &str) -> SqlResult<Vec<u8>> {
+        match schema {
+            "main" | "temp" => Ok(self.serialize_bytes()),
+            name => {
+                let tables = self
+                    .attached
+                    .get(name)
+                    .ok_or_else(|| format!("unknown database {name}"))?;
+                let mut image = Database::open_memory();
+                image.tables = tables.clone();
+                Ok(image.serialize_bytes())
+            }
+        }
+    }
+
+    pub fn deserialize_schema_bytes(&mut self, schema: &str, bytes: &[u8]) -> SqlResult<()> {
+        let image = Database::deserialize_bytes(bytes)?;
+        match schema {
+            "main" | "temp" => self.tables = image.tables,
+            name => {
+                if !self.attached.contains_key(name) {
+                    return Err(format!("unknown database {name}"));
+                }
+                self.attached.insert(name.to_string(), image.tables);
+            }
+        }
+        Ok(())
     }
 
     pub fn changes(&self) -> i64 {
@@ -3285,6 +3626,95 @@ impl Database {
 
     pub fn prepare(&self, sql: &str) -> SqlResult<Statement> {
         parse_statement(sql)
+    }
+
+    pub fn column_metadata(&self, statement: &Statement) -> Vec<ColumnMetadata> {
+        self.column_metadata_stmt(&statement.stmt)
+    }
+
+    fn column_metadata_stmt(&self, stmt: &Stmt) -> Vec<ColumnMetadata> {
+        let Stmt::Select {
+            items,
+            star,
+            from,
+            from_sub,
+            joins,
+            ..
+        } = stmt
+        else {
+            return Vec::new();
+        };
+
+        let table_columns = |table: &str| -> Vec<ColumnMetadata> {
+            let (_, bare) = split_schema(table);
+            self.tbl(table)
+                .map(|table_def| {
+                    table_def
+                        .columns
+                        .iter()
+                        .map(|column| ColumnMetadata {
+                            column: Some(column.name.clone()),
+                            database: Some("main".into()),
+                            name: column.name.clone(),
+                            table: Some(bare.to_string()),
+
+                            decl_type: column
+                                .decl_type
+                                .clone()
+                                .filter(|decl| !decl.eq_ignore_ascii_case("NULL")),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let mut source = match (from_sub, from) {
+            (Some(subquery), _) => self.column_metadata_stmt(subquery),
+            (None, Some(table)) => table_columns(table),
+            (None, None) => Vec::new(),
+        };
+        for join in joins {
+            let joined = match &join.sub {
+                Some(subquery) => self.column_metadata_stmt(subquery),
+                None => table_columns(&join.table),
+            };
+            source.extend(joined);
+        }
+        if *star {
+            return source;
+        }
+
+        items
+            .iter()
+            .map(|item| {
+                let requested = match &item.expr {
+                    Expr::Col(name) => name.rsplit('.').next().unwrap_or(name),
+                    _ => "",
+                };
+                let mut metadata = source
+                    .iter()
+                    .find(|column| {
+                        column
+                            .column
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(requested))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| ColumnMetadata {
+                        column: None,
+                        database: None,
+                        name: item.source.clone().unwrap_or_default(),
+                        table: None,
+                        decl_type: None,
+                    });
+                metadata.name = item
+                    .alias
+                    .clone()
+                    .or_else(|| item.source.clone())
+                    .unwrap_or_else(|| requested.to_string());
+                metadata
+            })
+            .collect()
     }
 
     fn subquery_hoistable(&self, sub: &Stmt) -> bool {
@@ -3365,6 +3795,7 @@ impl Database {
     }
 
     pub fn run(&mut self, stmt: &Statement, b: &Bindings) -> SqlResult<Outcome> {
+        self.check_limits(&stmt.stmt, &stmt.sql)?;
 
         for (table, index) in &stmt.index_hints {
             let has = self.tbl(table).is_some_and(|t| {
@@ -3647,6 +4078,7 @@ impl Database {
             last_insert_rowid: self.last_insert_rowid,
         };
         for s in stmts {
+            self.check_limits(&s, sql)?;
             let b = Bindings::new();
             let mut ctx = ParamCtx {
                 b: &b,
@@ -3662,6 +4094,33 @@ impl Database {
         Ok(last)
     }
 
+    fn check_limits(&self, stmt: &Stmt, sql: &str) -> SqlResult<()> {
+        if sql.len() > self.limits.sql_length {
+            return Err("string or blob too big".into());
+        }
+        match stmt {
+            Stmt::CreateTable { columns, .. } if columns.len() > self.limits.column => {
+                return Err("too many columns on table".into())
+            }
+            Stmt::Attach { .. } if self.attached.len() >= self.limits.attach => {
+                return Err("too many attached databases - max 0".into())
+            }
+            Stmt::CompoundSelect { rest, .. } if rest.len() + 1 > self.limits.compound_select => {
+                return Err("too many terms in compound SELECT".into())
+            }
+            _ => {}
+        }
+
+        if sql.as_bytes().iter().filter(|byte| **byte == b'?').count() > self.limits.variable_number
+        {
+            return Err("too many SQL variables".into());
+        }
+        if max_call_arity(sql) > self.limits.function_arg {
+            return Err("too many arguments on function max".into());
+        }
+        Ok(())
+    }
+
     fn exec(&mut self, stmt: &Stmt, ctx: &mut ParamCtx) -> SqlResult<Outcome> {
         match stmt {
             Stmt::Begin => {
@@ -3673,7 +4132,8 @@ impl Database {
                 self.in_txn = false;
                 self.txn_snapshot = None;
                 self.persist()?;
-                Ok(self.mutation(0))
+
+                Ok(self.mutation(self.changes))
             }
             Stmt::Rollback => {
                 if let Some(snap) = self.txn_snapshot.take() {
@@ -3681,7 +4141,8 @@ impl Database {
                 }
                 self.savepoints.clear();
                 self.in_txn = false;
-                Ok(self.mutation(0))
+
+                Ok(self.mutation(self.changes))
             }
             Stmt::Savepoint(name) => {
                 self.savepoints.push((name.clone(), self.tables.clone()));
@@ -4261,16 +4722,20 @@ impl Database {
                 columns: vec!["quick_check".into()],
                 rows: vec![vec![Value::Text("ok".into())]],
             }),
-
             "journal_mode" => {
-                if value.is_some() || arg.is_some() {
-                    Ok(self.mutation(0))
-                } else {
-                    Ok(Outcome::Rows {
-                        columns: vec!["journal_mode".into()],
-                        rows: vec![vec![Value::Text("memory".into())]],
-                    })
+                if let Some(requested) = value.as_ref().map(expr_to_sql).or_else(|| arg.clone()) {
+                    let requested = requested.trim().trim_matches('\'').to_ascii_lowercase();
+
+                    if requested == "off" {
+                        self.journal_mode = "off".into();
+                    } else if self.path.is_some() && requested == "wal" {
+                        self.journal_mode = "wal".into();
+                    }
                 }
+                Ok(Outcome::Rows {
+                    columns: vec!["journal_mode".into()],
+                    rows: vec![vec![Value::Text(self.journal_mode.clone())]],
+                })
             }
             "synchronous" => {
                 if value.is_some() || arg.is_some() {
@@ -7317,6 +7782,7 @@ impl ParamCtx<'_> {
                 .positional
                 .get(n - 1)
                 .cloned()
+                .or_else(|| self.b.missing_as_null.then_some(Value::Null))
                 .ok_or_else(|| format!("missing bound parameter ?{n}")),
             ParamRef::Pos(None) => {
                 let idx = self.next_pos;
@@ -7325,6 +7791,7 @@ impl ParamCtx<'_> {
                     .positional
                     .get(idx)
                     .cloned()
+                    .or_else(|| self.b.missing_as_null.then_some(Value::Null))
                     .ok_or_else(|| "missing positional parameter".to_string())
             }
             ParamRef::Name(name) => self
@@ -7332,6 +7799,7 @@ impl ParamCtx<'_> {
                 .named
                 .get(name)
                 .cloned()
+                .or_else(|| self.b.missing_as_null.then_some(Value::Null))
                 .ok_or_else(|| format!("missing bound parameter :{name}")),
         }
     }
@@ -8421,6 +8889,11 @@ fn eval_scalar_func(
                 glob_match(&text_of(&vals[0]), &text_of(&vals[1])) as i64,
             ))
         }
+        "OCTET_LENGTH" => Ok(match vals.first() {
+            Some(Value::Null) | None => Value::Null,
+            Some(Value::Blob(b)) => Value::Int(b.len() as i64),
+            Some(v) => Value::Int(text_of(v).len() as i64),
+        }),
         "LENGTH" => Ok(match vals.first() {
             Some(Value::Null) | None => Value::Null,
             Some(Value::Blob(b)) => Value::Int(b.len() as i64),
@@ -9940,6 +10413,56 @@ mod tests {
             assert!(matches!(&r[0][0], Value::Text(s) if s == "persisted"));
         }
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn pragma_journal_mode_assignment_returns_effective_memory_mode() {
+        let mut db = Database::open_memory();
+        let (_, assigned) = rows(q(&mut db, "PRAGMA journal_mode = WAL", Bindings::new()));
+        assert!(matches!(&assigned[0][0], Value::Text(mode) if mode == "memory"));
+
+        let (_, read) = rows(q(&mut db, "PRAGMA journal_mode", Bindings::new()));
+        assert!(matches!(&read[0][0], Value::Text(mode) if mode == "memory"));
+    }
+
+    #[test]
+    fn pragma_journal_mode_off_returns_and_retains_effective_mode() {
+        let mut db = Database::open_memory();
+        let (_, assigned) = rows(q(&mut db, "PRAGMA journal_mode = OFF", Bindings::new()));
+        assert!(matches!(&assigned[0][0], Value::Text(mode) if mode == "off"));
+
+        let (_, read) = rows(q(&mut db, "PRAGMA journal_mode", Bindings::new()));
+        assert!(matches!(&read[0][0], Value::Text(mode) if mode == "off"));
+    }
+
+    #[test]
+    fn transaction_boundaries_preserve_last_mutation_outcome() {
+        for boundary in ["COMMIT", "ROLLBACK"] {
+            let mut db = Database::open_memory();
+            db.exec_script("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                .unwrap();
+            assert!(matches!(
+                q(&mut db, "BEGIN", Bindings::new()),
+                Outcome::Mutation {
+                    changes: 0,
+                    last_insert_rowid: 0
+                }
+            ));
+            assert!(matches!(
+                q(&mut db, "INSERT INTO t (id) VALUES (100)", Bindings::new()),
+                Outcome::Mutation {
+                    changes: 1,
+                    last_insert_rowid: 100
+                }
+            ));
+            assert!(matches!(
+                q(&mut db, boundary, Bindings::new()),
+                Outcome::Mutation {
+                    changes: 1,
+                    last_insert_rowid: 100
+                }
+            ));
+        }
     }
 
     #[test]

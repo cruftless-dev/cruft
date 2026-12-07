@@ -46,7 +46,7 @@ fn check_private_in_lhs(left: &Expr, scope: &[String]) -> Result<(), ParseError>
     };
     let is_private = VALIDATION_SOURCE.with(|c| {
         c.borrow()
-            .get(span.start..span.end)
+            .get(span.start()..span.end())
             .is_some_and(|s| s.starts_with('#'))
     });
     if is_private && !scope.iter().any(|n| n == pn) {
@@ -179,7 +179,7 @@ fn walk_stmt(stmt: &Stmt, scope: &[String]) -> Result<(), ParseError> {
             super_class,
             members,
             ..
-        } => walk_class(super_class.as_ref(), members, scope),
+        } => walk_class(super_class.as_deref(), members, scope),
         Stmt::If {
             test,
             consequent,
@@ -200,7 +200,7 @@ fn walk_stmt(stmt: &Stmt, scope: &[String]) -> Result<(), ParseError> {
             body,
             ..
         } => {
-            match init {
+            match init.as_deref() {
                 Some(ForInit::Expression(e)) => walk_expr(e, scope)?,
                 Some(ForInit::Variable(vs)) => {
                     for d in &vs.declarators {

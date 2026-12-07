@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use crate::export_shape::StaticExportShape;
 use crate::fetcher::{fetch_into_store, FetchError};
 use crate::linker::{materialize_from_store, LinkError, MaterializeMode};
-use crate::lockfile::{Lockfile, LockfileError, LEGACY_LOCKFILE_NAME, LOCKFILE_NAME};
+use crate::lockfile::{Lockfile, LockfileError, LOCKFILE_NAME};
 use crate::module_map::ModuleMap;
 use crate::resolver::{
     resolve_closure_prefetch, validate_tarball_origin, Placement, ResolvedDep, ResolverError,
@@ -245,12 +245,8 @@ pub fn pm_install_with_mode(
     let deps = manifest.dependencies;
 
     let lock_path = project_dir.join(LOCKFILE_NAME);
-    let legacy_lock_path = project_dir.join(LEGACY_LOCKFILE_NAME);
     let mut lock = if lock_path.exists() {
         Lockfile::read_from(&lock_path)?
-    } else if legacy_lock_path.exists() {
-
-        Lockfile::read_from(&legacy_lock_path)?
     } else {
         Lockfile::new()
     };
@@ -799,8 +795,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_lockfile_name_is_read_but_canonical_name_is_written() {
-        let dir = workdir("legacy-lockfile-read");
+    fn canonical_lockfile_is_read_and_written() {
+        let dir = workdir("canonical-lockfile-read");
         std::fs::create_dir_all(dir.join("node_modules/left-pad")).unwrap();
         std::fs::write(
             dir.join("package.json"),
@@ -828,11 +824,10 @@ mod tests {
             caps: Default::default(),
             publisher: None,
         };
-        let mut legacy = Lockfile::from_resolved([dep]);
-        legacy.set_placements("left-pad", "1.3.0", vec![String::new()]);
-        legacy
-            .write_to(&dir.join(LEGACY_LOCKFILE_NAME))
-            .expect("write legacy lockfile");
+        let mut lock = Lockfile::from_resolved([dep]);
+        lock.set_placements("left-pad", "1.3.0", vec![String::new()]);
+        lock.write_to(&dir.join(LOCKFILE_NAME))
+            .expect("write lockfile");
 
         let report = pm_install(&dir, "https://example.invalid").expect("frozen install");
         assert_eq!(report.installed.len(), 0);
@@ -844,11 +839,6 @@ mod tests {
             dir.join(LOCKFILE_NAME).exists(),
             "canonical lockfile is written"
         );
-        assert!(
-            dir.join(LEGACY_LOCKFILE_NAME).exists(),
-            "migration reads but does not remove the legacy lockfile"
-        );
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 

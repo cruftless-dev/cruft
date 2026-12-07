@@ -4,6 +4,6 @@ publish.workspace = true
 name = "rusty-js-indexmap"
 version = "0.1.0"
 edition = "2021"
-description = "Hand-derived insertion-ordered map/set covering the indexmap consumed surface."
+description = "Pin-Art hand-derived insertion-ordered map/set substrate covering the V020 indexmap consumed surface."
 
 [dependencies]

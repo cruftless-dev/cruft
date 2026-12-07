@@ -9,6 +9,14 @@ use crate::register::{make_callable_rooted, new_object, register_method, set_con
 use rusty_js_runtime::value::{InternalKind, JsString, ObjectRef};
 use rusty_js_runtime::{AgentId, Runtime, RuntimeError, Value};
 
+fn notify_agent_wake(wake: &Arc<(Mutex<u64>, std::sync::Condvar)>) {
+    let (lock, cv) = &**wake;
+    if let Ok(mut generation) = lock.lock() {
+        *generation = generation.wrapping_add(1);
+        cv.notify_all();
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     data: Vec<u8>,
@@ -40,6 +48,36 @@ pub fn install(rt: &mut Runtime, process: ObjectRef) {
         rt.object_set(stdin, "isTTY".into(), Value::Boolean(true));
     }
     rt.object_set(stdin, "fd".into(), Value::Number(0.0));
+
+    let handle = new_object(rt);
+    rt.object_set(handle, "fd".into(), Value::Number(0.0));
+    rt.object_set(
+        handle,
+        "__cruft_stdin_handle_closed".into(),
+        Value::Boolean(false),
+    );
+    rt.object_set(handle, "__cruft_stdin_owner".into(), Value::Object(stdin));
+    register_method(rt, handle, "close", |rt, _args| {
+        if let Value::Object(this) = rt.current_this() {
+            rt.object_set(
+                this,
+                "__cruft_stdin_handle_closed".into(),
+                Value::Boolean(true),
+            );
+            if let Value::Object(stdin) = rt.object_get(this, "__cruft_stdin_owner") {
+
+                disable_for_runtime(rt);
+                rt.object_set(stdin, "readable".into(), Value::Boolean(false));
+                rt.object_set(stdin, "destroyed".into(), Value::Boolean(true));
+                net_emit(rt, stdin, "close", Vec::new());
+            }
+        }
+        Ok(Value::Undefined)
+    });
+    register_method(rt, handle, "unref", |_rt, _args| Ok(Value::Undefined));
+    register_method(rt, handle, "ref", |rt, _args| Ok(rt.current_this()));
+    register_method(rt, handle, "hasRef", |_rt, _args| Ok(Value::Boolean(true)));
+    rt.object_set(stdin, "_handle".into(), Value::Object(handle));
 
     rt.object_set(stdin, "readable".into(), Value::Boolean(true));
     rt.object_set(stdin, "readableEnded".into(), Value::Boolean(false));
@@ -162,6 +200,11 @@ pub fn register(rt: &Runtime, obj: ObjectRef, realm: usize) {
     });
 }
 
+pub fn disable_for_runtime(rt: &Runtime) {
+    let agent_id = rt.agent_id();
+    STDIN.with(|c| c.borrow_mut().retain(|state| state.agent_id != agent_id));
+}
+
 pub fn resume(rt: &Runtime) {
     let agent_id = rt.agent_id();
     STDIN.with(|c| {
@@ -175,6 +218,7 @@ pub fn resume(rt: &Runtime) {
         }
         st.started = true;
         let sh = st.shared.clone();
+        let wake = rt.agent_wake_handle();
         std::thread::spawn(move || {
             let mut input = std::io::stdin();
             let mut buf = [0u8; 65536];
@@ -182,11 +226,16 @@ pub fn resume(rt: &Runtime) {
                 match input.read(&mut buf) {
                     Ok(0) => {
                         sh.lock().unwrap().eof = true;
+                        notify_agent_wake(&wake);
                         break;
                     }
-                    Ok(n) => sh.lock().unwrap().data.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        sh.lock().unwrap().data.extend_from_slice(&buf[..n]);
+                        notify_agent_wake(&wake);
+                    }
                     Err(_) => {
                         sh.lock().unwrap().eof = true;
+                        notify_agent_wake(&wake);
                         break;
                     }
                 }
@@ -288,7 +337,12 @@ pub fn poll_io(rt: &mut Runtime) -> Result<bool, RuntimeError> {
             }
         });
         let prior = rt.enter_realm(realm);
+
+        rt.object_set(obj, "readableEnded".into(), Value::Boolean(true));
+        rt.object_set(obj, "readable".into(), Value::Boolean(false));
         net_emit(rt, obj, "end", Vec::new());
+        rt.object_set(obj, "destroyed".into(), Value::Boolean(true));
+        net_emit(rt, obj, "close", Vec::new());
         rt.exit_realm(prior);
         return Ok(true);
     }

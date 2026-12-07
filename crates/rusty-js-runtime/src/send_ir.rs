@@ -24,6 +24,11 @@ pub enum SendIr {
     BigInt(String),
     Str(SendStr),
 
+    Blob {
+        bytes: String,
+        type_: String,
+    },
+
     ArrayBuffer(Vec<u8>),
 
     TypedArray {
@@ -32,10 +37,24 @@ pub enum SendIr {
         bytes: Vec<u8>,
     },
 
+    SharedTypedArray {
+        kind: String,
+        is_buffer: bool,
+        byte_offset: usize,
+        view_length: usize,
+        max_byte_length: usize,
+        shared: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    },
+
     SharedArrayBuffer {
         byte_length: usize,
         max_byte_length: usize,
         shared: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    },
+
+    SharedArray {
+        handle: u64,
+        length: usize,
     },
 
     Composite {
@@ -74,6 +93,23 @@ pub enum SendIr {
         cause: Option<Box<SendIr>>,
     },
 
+    KeyObject {
+        key_type: String,
+        material: String,
+    },
+
+    X509Certificate {
+        der: Vec<u8>,
+    },
+
+    CryptoKey {
+        type_: Box<SendIr>,
+        extractable: Box<SendIr>,
+        algorithm: Box<SendIr>,
+        usages: Box<SendIr>,
+        material: Box<SendIr>,
+    },
+
     Ref(u32),
 
     Callable {
@@ -96,7 +132,10 @@ impl SendIr {
     pub fn disposition(&self) -> SendIrDisposition {
         match self {
             SendIr::ArrayBuffer(_) | SendIr::TypedArray { .. } => SendIrDisposition::Transfer,
-            SendIr::SharedArrayBuffer { .. } => SendIrDisposition::SharedBacking,
+            SendIr::SharedArrayBuffer { .. } | SendIr::SharedTypedArray { .. } => {
+                SendIrDisposition::SharedBacking
+            }
+            SendIr::SharedArray { .. } => SendIrDisposition::Clone,
             SendIr::Callable { .. } => SendIrDisposition::CallableProxy,
             SendIr::Undefined
             | SendIr::Null
@@ -104,12 +143,16 @@ impl SendIr {
             | SendIr::Number(_)
             | SendIr::BigInt(_)
             | SendIr::Str(_)
+            | SendIr::Blob { .. }
             | SendIr::Composite { .. }
             | SendIr::MapData { .. }
             | SendIr::SetData { .. }
             | SendIr::RegExp { .. }
             | SendIr::BoxedPrimitive { .. }
             | SendIr::ErrorObj { .. }
+            | SendIr::KeyObject { .. }
+            | SendIr::X509Certificate { .. }
+            | SendIr::CryptoKey { .. }
             | SendIr::Ref(_) => SendIrDisposition::Clone,
         }
     }
@@ -241,6 +284,21 @@ pub fn lower_to_send_ir(
                 return Ok(SendIr::Ref(*ref_id));
             }
 
+            if matches!(rt.obj(*oid).internal_kind, InternalKind::Proxy(_)) {
+                return Err(RuntimeError::TypeError(
+                    "send IR: Proxy values are not transferable".into(),
+                ));
+            }
+            if let (Value::Number(handle), Value::Number(length)) = (
+                rt.object_get(*oid, "__cruft_shared_array_handle"),
+                rt.object_get(*oid, "__cruft_shared_array_length"),
+            ) {
+                return Ok(SendIr::SharedArray {
+                    handle: handle as u64,
+                    length: length as usize,
+                });
+            }
+
             if matches!(
                 rt.obj(*oid).internal_kind,
                 InternalKind::Function(_)
@@ -278,11 +336,32 @@ pub fn lower_to_send_ir(
                 let kind = view.element_kind.to_string();
                 let backing = view.buffer;
                 let byte_offset = view.byte_offset;
-                let byte_len = match rt.object_get(*oid, "byteLength") {
-                    Value::Number(n) if n >= 0.0 => n as usize,
-                    _ => 0,
+
+                let byte_len = match view.fixed_length {
+                    Some(length) => length.saturating_mul(view.bytes_per_element),
+                    None => rt
+                        .array_buffers
+                        .get(&backing)
+                        .map(|rec| rec.byte_length.saturating_sub(byte_offset))
+                        .unwrap_or(0),
                 };
                 let is_buffer = rt.obj(*oid).is_buffer;
+                if let Some(rec) = rt.array_buffers.get(&backing) {
+                    if let Some(shared) = &rec.shared {
+                        let view_length = match rt.object_get(*oid, "length") {
+                            Value::Number(n) if n >= 0.0 => n as usize,
+                            _ => byte_len,
+                        };
+                        return Ok(SendIr::SharedTypedArray {
+                            kind,
+                            is_buffer,
+                            byte_offset,
+                            view_length,
+                            max_byte_length: rec.max_byte_length,
+                            shared: shared.clone(),
+                        });
+                    }
+                }
                 let bytes = match rt.array_buffers.get(&backing) {
                     Some(rec) => rec
                         .data
@@ -320,6 +399,16 @@ pub fn lower_to_send_ir(
                     flags: re.flags.to_string(),
                 });
             }
+            if let Value::String(bytes) = rt.object_get(*oid, "__blob_bytes") {
+                let type_ = match rt.object_get(*oid, "__blob_type") {
+                    Value::String(value) => value.as_str().to_string(),
+                    _ => String::new(),
+                };
+                return Ok(SendIr::Blob {
+                    bytes: bytes.as_str().to_string(),
+                    type_,
+                });
+            }
 
             {
                 let boxed: Option<(&str, Value)> = match &rt.obj(*oid).internal_kind {
@@ -346,6 +435,18 @@ pub fn lower_to_send_ir(
                 ) -> Option<String> {
                     let mut cur = Some(start);
                     while let Some(id) = cur {
+
+                        if let Some(shape) = rt.obj(id).shape.as_ref() {
+                            for (name, slot) in shape.iter_slots() {
+                                if name == key {
+                                    if let Some(Value::String(s)) =
+                                        rt.obj(id).shape_values.get(slot as usize)
+                                    {
+                                        return Some(s.as_str().to_string());
+                                    }
+                                }
+                            }
+                        }
                         if let Some(d) = rt.obj(id).get_own(key) {
                             if let Value::String(s) = &d.value {
                                 return Some(s.as_str().to_string());
@@ -374,6 +475,78 @@ pub fn lower_to_send_ir(
                     message,
                     stack,
                     cause,
+                });
+            }
+            if matches!(
+                rt.obj(*oid)
+                    .private_members()
+                    .and_then(|members| members.fields.get("__cruft_key_object")),
+                Some(Value::Boolean(true))
+            ) {
+                let key_type = match rt
+                    .obj(*oid)
+                    .private_members()
+                    .and_then(|members| members.fields.get("__cruft_key_type"))
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+                {
+                    Value::String(value) => value.as_str().to_string(),
+                    _ => {
+                        return Err(RuntimeError::TypeError(
+                            "send IR: malformed KeyObject type".into(),
+                        ))
+                    }
+                };
+                let material_property = match key_type.as_str() {
+                    "public" | "private" => "__cruft_key_pem",
+                    "secret" => "__cruft_key_bytes",
+                    _ => {
+                        return Err(RuntimeError::TypeError(
+                            "send IR: unsupported KeyObject type".into(),
+                        ))
+                    }
+                };
+                let material = match rt
+                    .obj(*oid)
+                    .private_members()
+                    .and_then(|members| members.fields.get(material_property))
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+                {
+                    Value::String(value) => value.as_str().to_string(),
+                    _ => {
+                        return Err(RuntimeError::TypeError(
+                            "send IR: malformed KeyObject material".into(),
+                        ))
+                    }
+                };
+                return Ok(SendIr::KeyObject { key_type, material });
+            }
+
+            if matches!(
+                rt.object_get(*oid, "__cruft_x509_certificate__"),
+                Value::Boolean(true)
+            ) {
+                if let Value::Object(raw) = rt.object_get(*oid, "raw") {
+                    if let Some(der) = rt.typed_array_view_bytes(raw) {
+                        return Ok(SendIr::X509Certificate { der });
+                    }
+                }
+                return Err(RuntimeError::TypeError(
+                    "send IR: malformed X509Certificate".into(),
+                ));
+            }
+            if !matches!(
+                crate::crypto_key_slot(rt, *oid, "material"),
+                Value::Undefined
+            ) {
+                let slot = |name: &str| crate::crypto_key_slot(rt, *oid, name);
+                return Ok(SendIr::CryptoKey {
+                    type_: Box::new(lower_to_send_ir(rt, &slot("type"), ctx)?),
+                    extractable: Box::new(lower_to_send_ir(rt, &slot("extractable"), ctx)?),
+                    algorithm: Box::new(lower_to_send_ir(rt, &slot("algorithm"), ctx)?),
+                    usages: Box::new(lower_to_send_ir(rt, &slot("usages"), ctx)?),
+                    material: Box::new(lower_to_send_ir(rt, &slot("material"), ctx)?),
                 });
             }
 
@@ -540,10 +713,38 @@ pub fn rematerialize_send_ir(
                     data: bytes.clone(),
                     detached: false,
                     untransferable: false,
+                    immutable: false,
 
                     shared: None,
                 },
             );
+            Ok(Value::Object(id))
+        }
+        SendIr::Blob { bytes, type_ } => {
+            let proto = match rt.global_get("Blob") {
+                Value::Object(ctor) => match rt.object_get(ctor, "prototype") {
+                    Value::Object(proto) => Some(proto),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let mut object = Object::new_ordinary();
+            object.proto = proto;
+            let id = rt.alloc_object(object);
+
+            let _blob_root = rt.push_temporary_value_roots(&[Value::Object(id)]);
+            rt.set_engine_sentinel(
+                id,
+                "__blob_bytes",
+                Value::String(Rc::new(crate::value::JsString::from(bytes.clone()))),
+            );
+            rt.set_engine_sentinel(
+                id,
+                "__blob_type",
+                Value::String(Rc::new(crate::value::JsString::from(type_.clone()))),
+            );
+            let chunks = rt.alloc_object(Object::new_array());
+            rt.set_engine_sentinel(id, "__blob_chunks", Value::Object(chunks));
             Ok(Value::Object(id))
         }
         SendIr::RegExp { source, flags } => {
@@ -595,10 +796,147 @@ pub fn rematerialize_send_ir(
                 Value::String(Rc::new(crate::value::JsString::from(stack.clone()))),
             );
             if let Some(cause_ir) = cause {
+
+                let _error_root = rt.push_temporary_value_roots(&[Value::Object(id)]);
                 let cause_val = rematerialize_send_ir(rt, cause_ir, string_arena, table)?;
                 rt.obj_mut(id).set_own_internal("cause".into(), cause_val);
             }
             Ok(Value::Object(id))
+        }
+        SendIr::X509Certificate { der } => {
+            let require = rt.global_get("require");
+            if !rt.is_callable(&require) {
+                return Err(RuntimeError::TypeError(
+                    "send IR: require unavailable for X509Certificate".into(),
+                ));
+            }
+            let crypto = rt.call_function(
+                require,
+                Value::Undefined,
+                vec![Value::String(Rc::new(crate::value::JsString::from(
+                    "crypto",
+                )))],
+            )?;
+            let _crypto_root = rt.push_temporary_value_roots(&[crypto.clone()]);
+            let ctor = match &crypto {
+                Value::Object(id) => rt.object_get(*id, "X509Certificate"),
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "send IR: crypto unavailable for X509Certificate".into(),
+                    ))
+                }
+            };
+            let _ctor_root = rt.push_temporary_value_roots(&[ctor.clone()]);
+            let ab =
+                rematerialize_send_ir(rt, &SendIr::ArrayBuffer(der.clone()), string_arena, table)?;
+            let _ab_root = rt.push_temporary_value_roots(&[ab.clone()]);
+            let uint8 = rt.global_get("Uint8Array");
+            let bytes = rt.construct(uint8, vec![ab])?;
+            let _bytes_root = rt.push_temporary_value_roots(&[bytes.clone()]);
+            rt.construct(ctor, vec![bytes])
+        }
+        SendIr::KeyObject { key_type, material } => {
+            let method = match key_type.as_str() {
+                "public" => "createPublicKey",
+                "private" => "createPrivateKey",
+                "secret" => "createSecretKey",
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "send IR: unsupported KeyObject type".into(),
+                    ))
+                }
+            };
+
+            let require = rt.global_get("require");
+            let crypto = if rt.is_callable(&require) {
+                rt.call_function(
+                    require,
+                    Value::Undefined,
+                    vec![Value::String(Rc::new(crate::value::JsString::from(
+                        "crypto",
+                    )))],
+                )?
+            } else {
+                return Err(RuntimeError::TypeError(
+                    "send IR: require unavailable for KeyObject".into(),
+                ));
+            };
+            let function = match &crypto {
+                Value::Object(id) => rt.object_get(*id, method),
+                _ => {
+                    return Err(RuntimeError::TypeError(
+                        "send IR: crypto unavailable for KeyObject".into(),
+                    ))
+                }
+            };
+            let key_input = if key_type == "secret" {
+                let buffer = match rt.global_get("Buffer") {
+                    value @ Value::Object(_) => value,
+                    _ => {
+                        let require = rt.global_get("require");
+                        if !rt.is_callable(&require) {
+                            return Err(RuntimeError::TypeError(
+                                "send IR: Buffer unavailable for secret KeyObject".into(),
+                            ));
+                        }
+                        let module = rt.call_function(
+                            require,
+                            Value::Undefined,
+                            vec![Value::String(Rc::new(crate::value::JsString::from(
+                                "buffer",
+                            )))],
+                        )?;
+                        match module {
+                            Value::Object(module) => rt.object_get(module, "Buffer"),
+                            _ => Value::Undefined,
+                        }
+                    }
+                };
+                let from = match buffer {
+                    Value::Object(id) => rt.object_get(id, "from"),
+                    _ => {
+                        return Err(RuntimeError::TypeError(
+                            "send IR: Buffer unavailable for secret KeyObject".into(),
+                        ))
+                    }
+                };
+                rt.call_function(
+                    from,
+                    buffer,
+                    vec![
+                        Value::String(Rc::new(crate::value::JsString::from(material.clone()))),
+                        Value::String(Rc::new(crate::value::JsString::from("hex"))),
+                    ],
+                )?
+            } else {
+                Value::String(Rc::new(crate::value::JsString::from(material.clone())))
+            };
+            rt.call_function(function, crypto, vec![key_input])
+        }
+        SendIr::CryptoKey {
+            type_,
+            extractable,
+            algorithm,
+            usages,
+            material,
+        } => {
+            let clone = rt.global_get("__cruft_clone_crypto_key");
+
+            let _clone_root = rt.push_temporary_value_roots(&[clone.clone()]);
+            let type_ = rematerialize_send_ir(rt, type_, string_arena, table)?;
+            let _type_root = rt.push_temporary_value_roots(&[type_.clone()]);
+            let extractable = rematerialize_send_ir(rt, extractable, string_arena, table)?;
+            let algorithm = rematerialize_send_ir(rt, algorithm, string_arena, table)?;
+            let _algorithm_root = rt.push_temporary_value_roots(&[algorithm.clone()]);
+            let usages = rematerialize_send_ir(rt, usages, string_arena, table)?;
+            let _usages_root = rt.push_temporary_value_roots(&[usages.clone()]);
+            let material = rematerialize_send_ir(rt, material, string_arena, table)?;
+            let _material_root = rt.push_temporary_value_roots(&[material.clone()]);
+            rt.call_function(
+                clone,
+                Value::Undefined,
+                vec![type_, extractable, algorithm, usages, material],
+            )
         }
         SendIr::TypedArray {
             kind,
@@ -613,15 +951,70 @@ pub fn rematerialize_send_ir(
                 table,
             )?;
             if *is_buffer {
+
+                let buffer_ctor = rt.global_get("Buffer");
+
+                let buffer_proto = rt.intrinsic_buffer_prototype_id;
+                let uint8_ctor = rt.global_get("Uint8Array");
+                let _roots =
+                    rt.push_temporary_value_roots(&[buffer_ctor, uint8_ctor.clone(), ab.clone()]);
+                let value = rt.construct(uint8_ctor, vec![ab])?;
+                if let (Value::Object(id), Some(proto)) = (&value, buffer_proto) {
+                    {
+                        let object = rt.obj_mut(*id);
+                        object.proto = Some(proto);
+                        object.is_buffer = true;
+                        object.set_own_internal("__is_buffer__".into(), Value::Boolean(true));
+                    }
+                }
+                return Ok(value);
+            }
+            let ctor = rt.global_get(kind);
+            rt.construct(ctor, vec![ab])
+        }
+        SendIr::SharedTypedArray {
+            kind,
+            is_buffer,
+            byte_offset,
+            view_length,
+            max_byte_length,
+            shared,
+        } => {
+            let sab = rematerialize_send_ir(
+                rt,
+                &SendIr::SharedArrayBuffer {
+                    byte_length: shared.lock().map(|bytes| bytes.len()).unwrap_or_default(),
+                    max_byte_length: *max_byte_length,
+                    shared: shared.clone(),
+                },
+                string_arena,
+                table,
+            )?;
+            if *is_buffer {
                 let buffer_ctor = rt.global_get("Buffer");
                 let from = match &buffer_ctor {
                     Value::Object(cid) => rt.object_get(*cid, "from"),
                     _ => Value::Undefined,
                 };
-                return rt.call_function(from, buffer_ctor, vec![ab]);
+                return rt.call_function(
+                    from,
+                    buffer_ctor,
+                    vec![
+                        sab,
+                        Value::Number(*byte_offset as f64),
+                        Value::Number(*view_length as f64),
+                    ],
+                );
             }
             let ctor = rt.global_get(kind);
-            rt.construct(ctor, vec![ab])
+            rt.construct(
+                ctor,
+                vec![
+                    sab,
+                    Value::Number(*byte_offset as f64),
+                    Value::Number(*view_length as f64),
+                ],
+            )
         }
         SendIr::SharedArrayBuffer {
             byte_length,
@@ -651,10 +1044,23 @@ pub fn rematerialize_send_ir(
                     data: Vec::new(),
                     detached: false,
                     untransferable: false,
+                    immutable: false,
                     shared: Some(shared.clone()),
                 },
             );
             Ok(Value::Object(id))
+        }
+        SendIr::SharedArray { handle, length } => {
+            let mut object = Object::new_ordinary();
+            object.set_own_internal(
+                "__cruft_shared_array_handle".into(),
+                Value::Number(*handle as f64),
+            );
+            object.set_own_internal(
+                "__cruft_shared_array_length".into(),
+                Value::Number(*length as f64),
+            );
+            Ok(Value::Object(rt.alloc_object(object)))
         }
         SendIr::Ref(ref_id) => match table.get(ref_id) {
             Some(id) => Ok(Value::Object(*id)),
@@ -835,6 +1241,11 @@ fn write_send_ir(ir: &SendIr, out: &mut Vec<u8>) -> Result<(), String> {
             w_u32(bytes.len() as u32, out);
             out.extend_from_slice(bytes);
         }
+        SendIr::Blob { bytes, type_ } => {
+            out.push(17);
+            w_str(bytes, out);
+            w_str(type_, out);
+        }
         SendIr::TypedArray {
             kind,
             is_buffer,
@@ -917,11 +1328,37 @@ fn write_send_ir(ir: &SendIr, out: &mut Vec<u8>) -> Result<(), String> {
                 None => out.push(0),
             }
         }
+        SendIr::KeyObject { key_type, material } => {
+            out.push(15);
+            w_str(key_type, out);
+            w_str(material, out);
+        }
+        SendIr::X509Certificate { der } => {
+            out.push(18);
+            out.extend_from_slice(&(der.len() as u32).to_le_bytes());
+            out.extend_from_slice(der);
+        }
+        SendIr::CryptoKey {
+            type_,
+            extractable,
+            algorithm,
+            usages,
+            material,
+        } => {
+            out.push(16);
+            write_send_ir(type_, out)?;
+            write_send_ir(extractable, out)?;
+            write_send_ir(algorithm, out)?;
+            write_send_ir(usages, out)?;
+            write_send_ir(material, out)?;
+        }
         SendIr::Ref(id) => {
             out.push(10);
             w_u32(*id, out);
         }
-        SendIr::SharedArrayBuffer { .. } => {
+        SendIr::SharedArrayBuffer { .. }
+        | SendIr::SharedTypedArray { .. }
+        | SendIr::SharedArray { .. } => {
             return Err("v8.serialize: SharedArrayBuffer cannot be serialized".into());
         }
         SendIr::Callable { .. } => {
@@ -1031,6 +1468,31 @@ fn read_send_ir(data: &[u8], pos: &mut usize) -> Result<SendIr, String> {
                 cause,
             }
         }
+        15 => SendIr::KeyObject {
+            key_type: r_str(data, pos)?,
+            material: r_str(data, pos)?,
+        },
+        18 => {
+            let len = r_u32(data, pos)? as usize;
+            let end = pos
+                .checked_add(len)
+                .filter(|end| *end <= data.len())
+                .ok_or_else(|| "send IR: truncated X509Certificate".to_string())?;
+            let der = data[*pos..end].to_vec();
+            *pos = end;
+            SendIr::X509Certificate { der }
+        }
+        16 => SendIr::CryptoKey {
+            type_: Box::new(read_send_ir(data, pos)?),
+            extractable: Box::new(read_send_ir(data, pos)?),
+            algorithm: Box::new(read_send_ir(data, pos)?),
+            usages: Box::new(read_send_ir(data, pos)?),
+            material: Box::new(read_send_ir(data, pos)?),
+        },
+        17 => SendIr::Blob {
+            bytes: r_str(data, pos)?,
+            type_: r_str(data, pos)?,
+        },
         7 => {
             let ref_id = r_u32(data, pos)?;
             let is_array = one(data, pos)? != 0;

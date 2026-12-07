@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_from": "Cruft node-modules compatibility evidence export",
+  "generated_from": "apparatus/arcs/2026-07-23-node-modules-compatibility-evidence/public-compatibility-export.md",
   "admission_policy": "Exact-mouth only. Runtime auto-selection may admit Cruft only from explicit package-script:* or direct-file:* PASS rows with no owning pipeline.",
   "rows": [
     {

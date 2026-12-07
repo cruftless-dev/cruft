@@ -493,14 +493,19 @@ mod tests {
         let id = a.agent_id();
         assert!(sched.register(a.agent_handle()));
 
-        let m0 = sched.agent_metrics(id).expect("registered agent has metrics");
+        let m0 = sched
+            .agent_metrics(id)
+            .expect("registered agent has metrics");
         assert_eq!(m0.queue_length, 0);
         assert!(!m0.blocked);
         assert!(m0.last_error.is_none());
         assert!(sched.post_completion(id, Box::new(|_rt: &mut Runtime| {})));
         assert!(sched.post_completion(id, Box::new(|_rt: &mut Runtime| {})));
         let m1 = sched.agent_metrics(id).unwrap();
-        assert_eq!(m1.queue_length, 2, "queue length reflects posted completions");
+        assert_eq!(
+            m1.queue_length, 2,
+            "queue length reflects posted completions"
+        );
         assert!(
             m1.wake_generation > m0.wake_generation,
             "posting advances the wake generation"
@@ -510,7 +515,10 @@ mod tests {
         a.publish_agent_heap_bytes(4096);
         a.set_agent_last_error(Some("boom".to_string()));
         let m2 = sched.agent_metrics(id).unwrap();
-        assert!(m2.blocked, "published blocked state is visible to the scheduler");
+        assert!(
+            m2.blocked,
+            "published blocked state is visible to the scheduler"
+        );
         assert_eq!(m2.heap_bytes, 4096);
         assert_eq!(m2.last_error.as_deref(), Some("boom"));
 
@@ -545,12 +553,21 @@ mod tests {
         while !sched.is_registered(id) && Instant::now() < deadline {
             std::thread::yield_now();
         }
-        assert!(sched.is_registered(id), "AgentRuntime::new registered the agent");
-        assert!(sched.agent_metrics(id).is_some(), "scheduler sees the agent's metrics");
+        assert!(
+            sched.is_registered(id),
+            "AgentRuntime::new registered the agent"
+        );
+        assert!(
+            sched.agent_metrics(id).is_some(),
+            "scheduler sees the agent's metrics"
+        );
 
         assert!(sched.terminate(id));
         let terminated = tb.join().unwrap();
-        assert!(terminated, "AgentRuntime observed the Terminate and its loop exited");
+        assert!(
+            terminated,
+            "AgentRuntime observed the Terminate and its loop exited"
+        );
         assert!(
             !sched.is_registered(id),
             "AgentRuntime Drop deregistered the agent"
@@ -588,7 +605,10 @@ mod tests {
             cancelled.contains(&42),
             "agent recorded the Cancel(42) control message before exiting"
         );
-        assert!(!sched.is_registered(id), "agent exited its loop and deregistered");
+        assert!(
+            !sched.is_registered(id),
+            "agent exited its loop and deregistered"
+        );
     }
 
     #[test]

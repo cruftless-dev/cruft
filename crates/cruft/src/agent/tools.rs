@@ -640,8 +640,8 @@ const AGENT_TOOL_MANIFESTS: &[AgentToolManifest] = &[
     },
     AgentToolManifest {
         name: "model.call",
-        available: "required_not_available reason=agent_model_tool_membrane_required_not_available",
-        worker: "required_not_available reason=agent_model_tool_membrane_required_not_available",
+        available: "with_--model-fixture_or_--model-provider=openai.responses",
+        worker: "with_--model-fixture_or_test_provider_response",
         timeout: "--tool-timeout-ms",
         authority_class: "model",
         grant_requirements: &["--tool=model.call", "--model-fixture=<json>|same-thread --model-provider=openai.responses --model-api-key-env=<ENV>"],
@@ -651,9 +651,9 @@ const AGENT_TOOL_MANIFESTS: &[AgentToolManifest] = &[
         replay_counters: &["tool_call", "tool_result", "tool_denial", "tool_error", "model_call"],
         secret_scopes: &["host-only --model-api-key-env; token value never audited"],
         cancellation: "tool-timeout-ms",
-        nonclaims: &["no ambient network", "no fetch", "no tenant credential exposure", "worker model tool membrane routed"],
-        residual_owner: Some("agent model tool membrane"),
-        human_summary: "model.call  available=required_not_available reason=agent_model_tool_membrane_required_not_available worker=required_not_available reason=agent_model_tool_membrane_required_not_available timeout=--tool-timeout-ms audit=unsupported_control schema=args:{id:string,model?:string,input?:json} result:routed; model tool membrane routed; no ambient network or tenant credential exposure",
+        nonclaims: &["no ambient network", "no fetch", "no tenant credential exposure", "worker live provider transport"],
+        residual_owner: Some("agent model live provider transport"),
+        human_summary: "model.call  available=with_--model-fixture_or_--model-provider=openai.responses worker=with_--model-fixture_or_test_provider_response timeout=--tool-timeout-ms audit=tool_call,tool_result,tool_denial,tool_error schema=args:{id:string,model?:string,input?:json} result:fixture response object or provider response JSON; no ambient network or tenant credential exposure",
     },
     AgentToolManifest {
         name: "process",
@@ -807,6 +807,10 @@ fn agent_tool_manifest_json(tool: &AgentToolManifest) -> String {
             .map(json_string_literal)
             .unwrap_or_else(|| "null".to_string())
     )
+}
+
+pub(crate) fn agent_tool_method_json(tool: &str) -> String {
+    json_string_literal(tool)
 }
 
 fn json_str_array(values: &[&str]) -> String {
@@ -1098,13 +1102,13 @@ pub(crate) fn run_agent_tool_subcommand(args: &[String]) -> ExitCode {
                 }
                 "model.call" => {
                     println!("tool: model.call");
-                    println!("status: required_not_available reason=agent_model_tool_membrane_required_not_available");
-                    println!("worker: required_not_available reason=agent_model_tool_membrane_required_not_available");
+                    println!("status: available with --model-fixture or --model-provider=openai.responses");
+                    println!("worker: fixture-backed or deterministic test-provider response; live provider transport remains unavailable");
                     println!("arguments: JSON object with id string, optional model string, optional input JSON");
-                    println!("result: routed");
-                    println!("audit: unsupported_control before tenant execution");
-                    println!("credential: no model credential is consumed while routed");
-                    println!("authority: no model authority is granted while routed");
+                    println!("result: fixture response object or provider response JSON");
+                    println!("audit: tool_call, tool_result, tool_denial, and tool_error; payloads are redacted");
+                    println!("credential: host-only --model-api-key-env or --secret=model.call=ENV; value is never audited");
+                    println!("authority: named model call only; no ambient network or tenant credential exposure");
                     ExitCode::SUCCESS
                 }
                 "process" => {

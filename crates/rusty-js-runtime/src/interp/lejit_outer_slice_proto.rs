@@ -1,0 +1,40 @@
+use super::Frame;
+
+pub(super) fn outer_slice_synthetic_function_proto_with_locals(
+    frame: &Frame<'_>,
+    site_pc: usize,
+    normalized_bytecode: Vec<u8>,
+    locals: Vec<rusty_js_bytecode::compiler::LocalDescriptor>,
+) -> rusty_js_bytecode::compiler::FunctionProto {
+    rusty_js_bytecode::compiler::FunctionProto {
+        bytecode: normalized_bytecode,
+        constants: frame.constants.clone(),
+        params: 0,
+        display_name: format!("<osr-outer-slice@{site_pc}>"),
+        function_length: 0,
+        has_simple_parameters: true,
+        locals,
+        catch_param_names: frame.catch_param_names.to_vec(),
+        upvalues: Vec::new(),
+        upvalue_binding_origins: None,
+        declaration_binding_origin: None,
+        rest_param_slot: None,
+        arguments_slot: None,
+        self_name_slot: None,
+        self_name_is_immutable: false,
+        param_prologue_end: 0,
+        is_generator: false,
+        line_starts: std::rc::Rc::new(Vec::new()),
+        source_map: Vec::new(),
+        call_method_sites: Vec::new(),
+        construct_tags: Vec::new(),
+        source_url: String::new(),
+        source_text: None,
+        diagnostic_source_text: None,
+        is_async: false,
+        strict: frame.strict,
+        is_method: false,
+        arguments_forbidden: false,
+        is_class_constructor: false,
+    }
+}

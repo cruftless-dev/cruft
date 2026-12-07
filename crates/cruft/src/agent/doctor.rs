@@ -1,9 +1,10 @@
 use std::process::ExitCode;
 
 use super::policy::{
-    agent_policy_load_target, agent_policy_string_field, agent_policy_validate_value_with_options,
-    AgentPolicyValidationOptions,
+    agent_policy_load_target, agent_policy_string_array_field, agent_policy_string_field,
+    agent_policy_validate_value_with_options, AgentPolicyValidationOptions,
 };
+use super::tools::agent_tool_method_json;
 use crate::json_escape;
 
 pub(crate) fn run_agent_doctor_subcommand(args: &[String]) -> ExitCode {
@@ -116,6 +117,16 @@ fn run_agent_project_doctor(project: &str, human: bool) -> ExitCode {
             .map(|v| v.len())
             .unwrap_or(0)
     };
+    let tools = agent_policy_string_array_field(object, "tools").unwrap_or_default();
+    let approval_required_tools =
+        agent_policy_string_array_field(object, "approval_required_tools").unwrap_or_default();
+    let approved_tools =
+        agent_policy_string_array_field(object, "approved_tools").unwrap_or_default();
+    let secrets = agent_policy_string_array_field(object, "secrets").unwrap_or_default();
+    let secret_tools = secrets
+        .iter()
+        .filter_map(|scope| scope.split_once('=').map(|(tool, _)| tool.to_string()))
+        .collect::<Vec<_>>();
     if human {
         println!("Cruft agent project doctor");
         println!("project: {project}");
@@ -154,8 +165,37 @@ fn run_agent_project_doctor(project: &str, human: bool) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    let mut effective_tool_manifest = String::new();
+    effective_tool_manifest.push('[');
+    for (i, tool) in tools.iter().enumerate() {
+        if i > 0 {
+            effective_tool_manifest.push(',');
+        }
+        effective_tool_manifest.push_str("{\"state\":\"granted\",\"configured\":true,\"method\":");
+        effective_tool_manifest.push_str(&agent_tool_method_json(tool));
+        effective_tool_manifest.push_str(",\"approval_required\":");
+        effective_tool_manifest.push_str(if approval_required_tools.iter().any(|t| t == tool) {
+            "true"
+        } else {
+            "false"
+        });
+        effective_tool_manifest.push_str(",\"approved\":");
+        effective_tool_manifest.push_str(if approved_tools.iter().any(|t| t == tool) {
+            "true"
+        } else {
+            "false"
+        });
+        effective_tool_manifest.push_str(",\"secret_scoped\":");
+        effective_tool_manifest.push_str(if secret_tools.iter().any(|t| t == tool) {
+            "true"
+        } else {
+            "false"
+        });
+        effective_tool_manifest.push('}');
+    }
+    effective_tool_manifest.push(']');
     println!(
-        "{{\"type\":\"agent_project_doctor\",\"project\":\"{}\",\"policy\":\"{}\",\"profile\":\"{}\",\"validation\":{{\"valid\":{},\"profile\":\"strict_project_confined\"}},\"authority_counts\":{{\"tools\":{},\"approval_required_tools\":{},\"approved_tools\":{},\"secrets\":{},\"modules\":{},\"packages\":{},\"import_hooks\":{},\"fs_read\":{},\"fs_write\":{},\"process_commands\":{}}},\"non_claims\":[\"ambient fs\",\"ambient network\",\"ambient process/model authority\",\"shell/exec/spawn\",\"OS sandboxing\",\"arbitrary npm/lockfile graphs\"],\"control_snapshot\":{}}}",
+        "{{\"type\":\"agent_project_doctor\",\"project\":\"{}\",\"policy\":\"{}\",\"profile\":\"{}\",\"validation\":{{\"valid\":{},\"profile\":\"strict_project_confined\"}},\"authority_counts\":{{\"tools\":{},\"approval_required_tools\":{},\"approved_tools\":{},\"secrets\":{},\"modules\":{},\"packages\":{},\"import_hooks\":{},\"fs_read\":{},\"fs_write\":{},\"process_commands\":{}}},\"effective_tool_manifest\":{},\"non_claims\":[\"ambient fs\",\"ambient network\",\"ambient process/model authority\",\"shell/exec/spawn\",\"OS sandboxing\",\"arbitrary npm/lockfile graphs\"],\"control_snapshot\":{}}}",
         json_escape(project),
         json_escape(&policy_path),
         json_escape(profile),
@@ -170,6 +210,7 @@ fn run_agent_project_doctor(project: &str, human: bool) -> ExitCode {
         count_array("fs_read"),
         count_array("fs_write"),
         count_array("process_commands"),
+        effective_tool_manifest,
         agent_doctor_json()
     );
     if validation.is_ok() {

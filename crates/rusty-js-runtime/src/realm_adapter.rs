@@ -3,6 +3,41 @@ use crate::caps::CapMode;
 use crate::interp::{Runtime, RuntimeError};
 use crate::value::Value;
 
+fn realm_public_syntax_message(source: &str, message: String) -> String {
+    let mut byte = message
+        .rsplit_once("@byte")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let internal = message.strip_prefix("compile: parse: ").unwrap_or(&message);
+
+    if internal.starts_with("expected binding identifier or pattern") {
+        let rest = &source[byte.min(source.len())..];
+        if let Some(keyword_end) =
+            rest.find(|ch: char| !(ch == '$' || ch == '_' || ch.is_alphanumeric()))
+        {
+            let keyword = &rest[..keyword_end];
+            if matches!(keyword, "var" | "let" | "const") {
+                byte += keyword_end;
+                while let Some(ch) = source[byte..].chars().next() {
+                    if !ch.is_whitespace() {
+                        break;
+                    }
+                    byte += ch.len_utf8();
+                }
+            }
+        }
+    }
+    let public = crate::module::v8_parse_error_projection(source, byte, source.len(), internal)
+        .unwrap_or_else(|| {
+            internal
+                .split(" @byte")
+                .next()
+                .unwrap_or(internal)
+                .to_string()
+        });
+    format!("{public} @byte{byte}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundaryPolicy {
 
@@ -32,8 +67,7 @@ pub fn realm_alloc(
     };
     for (k, v) in endowments {
 
-        let translated =
-            crate::intrinsics::grant_translate(rt, idx, &v).unwrap_or(v);
+        let translated = crate::intrinsics::grant_translate(rt, idx, &v).unwrap_or(v);
         rt.realms[idx].globals_overrides.insert(k, translated);
     }
 
@@ -64,6 +98,26 @@ pub fn effective_capability_mode_for_realm(rt: &Runtime, realm_idx: usize) -> Ca
     }
 }
 
+impl Runtime {
+
+    pub fn vm_context_for_backing_global(
+        &self,
+        global: crate::ObjectRef,
+    ) -> Option<crate::ObjectRef> {
+        self.realms
+            .iter()
+            .find(|record| record.global == Some(global))
+            .and_then(|record| record.vm_context)
+            .filter(|context| *context != global)
+    }
+}
+
+pub fn is_engine_global_temp(name: &str) -> bool {
+    name.starts_with("__realm_adapter_")
+        || name.starts_with("__eval_cmpl")
+        || name.starts_with("__cruft_fin_cv_")
+}
+
 pub fn realm_evaluate(
     rt: &mut Runtime,
     realm_idx: usize,
@@ -75,8 +129,12 @@ pub fn realm_evaluate(
     static EVAL_COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = EVAL_COUNTER.fetch_add(1, Ordering::Relaxed);
     let stash_key = format!("__realm_adapter_out_{}", n);
-    let expr_candidate = source.trim().trim_end_matches(';').trim_end();
-    let expr_source = format!("{} = ({});", stash_key, expr_candidate);
+
+    let expr_candidate = source.trim_end().trim_end_matches(';').trim_end();
+    let capture_key = format!("__realm_adapter_capture_{}", n);
+    let capture_result_key = format!("__realm_adapter_capture_result_{}", n);
+    let expr_source = format!("{}((\n{}\n));", capture_key, expr_candidate);
+    let expr_url = format!("{url}#cruft-cjs-prefix=1");
     let trimmed = source.trim_start();
 
     let statement_leading = trimmed.starts_with('{')
@@ -112,59 +170,60 @@ pub fn realm_evaluate(
         });
     let has_strict_directive = source.contains("\"use strict\"") || source.contains("'use strict'");
 
-    let prior_realm = rt.current_realm;
-    let prior_gt = rt.global_object;
-    let prior_this = std::mem::replace(&mut rt.current_this, Value::Undefined);
+    let realm_globalthis = realm_globalthis.map(|global| {
+        if rt.realms.get(realm_idx).and_then(|realm| realm.vm_context) == Some(global) {
+            rt.realms[realm_idx].global.unwrap_or(global)
+        } else {
+            global
+        }
+    });
+    let realm_global_context = rt.enter_realm_global_context(realm_idx, realm_globalthis);
     let swapped_global_env = if realm_idx == 0 {
         None
     } else {
-        let prior = (
-            std::mem::take(&mut rt.global_lexical_bindings),
-            std::mem::take(&mut rt.global_immutable_lexical_bindings),
-            std::mem::take(&mut rt.global_var_names),
-        );
-        rt.global_lexical_bindings =
-            std::mem::take(&mut rt.realms[realm_idx].global_lexical_bindings);
-        rt.global_immutable_lexical_bindings =
-            std::mem::take(&mut rt.realms[realm_idx].global_immutable_lexical_bindings);
-        rt.global_var_names = std::mem::take(&mut rt.realms[realm_idx].global_var_names);
-        Some(prior)
+        Some(rt.swap_global_lexical_env_with_realm(realm_idx))
     };
-    rt.current_realm = realm_idx;
-    if let Some(gt) = realm_globalthis {
-        rt.global_object = Some(gt);
-        rt.current_this = Value::Object(gt);
-    } else {
-        rt.current_this = prior_this.clone();
-    }
+    let prior_top_level_call_site = rt.top_level_call_site.clone();
+    let prior_evaluation_top_level_call_site_first = rt.evaluation_top_level_call_site_first;
+    let prior_evaluation_call_chain_base = rt.evaluation_call_chain_base;
+    let prior_evaluation_outer_top_level_call_site =
+        rt.evaluation_outer_top_level_call_site.clone();
+
+    rt.evaluation_top_level_call_site_first = true;
+    rt.evaluation_call_chain_base = Some(rt.call_chain.len());
+    rt.evaluation_outer_top_level_call_site = rt
+        .active_invocation_site()
+        .map(|(url, line, col)| (std::rc::Rc::<str>::from(url), line, col))
+        .or_else(|| prior_top_level_call_site.clone());
     rt.current_module_url.push(url.to_string());
 
     let expr_shaped = !statement_leading && rusty_js_parser::parse_script(&expr_source).is_ok();
 
     let result = if expr_shaped {
-        let expr_result = rt.evaluate_script(&expr_source, url);
-        rt.module_remove(url);
+
+        rt.engine_helpers
+            .insert(capture_result_key.clone(), Value::Undefined);
+        let result_key = capture_result_key.clone();
+        let capture = rt.alloc_object(crate::intrinsics::make_native_with_length(
+            &capture_key,
+            1,
+            move |rt, args| {
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                rt.engine_helpers.insert(result_key.clone(), value.clone());
+                Ok(value)
+            },
+        ));
+        rt.engine_helpers
+            .insert(capture_key.clone(), Value::Object(capture));
+        let expr_result = rt.evaluate_script(&expr_source, &expr_url);
+        rt.module_remove(&expr_url);
+        let completion = rt
+            .engine_helpers
+            .remove(&capture_result_key)
+            .unwrap_or(Value::Undefined);
+        rt.engine_helpers.remove(&capture_key);
         match expr_result {
-            Ok(_) => {
-                let v = match realm_globalthis {
-                    Some(gt) => {
-                        let from_context = rt.object_get(gt, &stash_key);
-                        if matches!(from_context, Value::Undefined) {
-                            rt.global_get(&stash_key)
-                        } else {
-                            from_context
-                        }
-                    }
-                    None => rt.global_get(&stash_key),
-                };
-                if let Some(gt) = realm_globalthis {
-                    rt.obj_mut(gt).remove_str(&stash_key);
-                }
-                if let Some(gt) = rt.global_object {
-                    rt.obj_mut(gt).remove_str(&stash_key);
-                }
-                Ok(v)
-            }
+            Ok(_) => Ok(completion),
             Err(e)
                 if (matches!(e, RuntimeError::CompileError(_)) && !has_strict_directive)
                     || matches!(
@@ -208,7 +267,9 @@ pub fn realm_evaluate(
                 realm_remove_globalish_stash(rt, realm_globalthis, &completion_key);
                 match r {
                     Ok(_) => Ok(completion),
-                    Err(RuntimeError::CompileError(msg)) => Err(RuntimeError::SyntaxError(msg)),
+                    Err(RuntimeError::CompileError(msg)) => Err(RuntimeError::SyntaxError(
+                        realm_public_syntax_message(source, msg),
+                    )),
                     Err(e) => Err(e),
                 }
             }
@@ -244,27 +305,43 @@ pub fn realm_evaluate(
         realm_remove_globalish_stash(rt, realm_globalthis, &completion_key);
         match r {
             Ok(_) => Ok(completion),
-            Err(RuntimeError::CompileError(msg)) => Err(RuntimeError::SyntaxError(msg)),
+            Err(RuntimeError::CompileError(msg)) => Err(RuntimeError::SyntaxError(
+                realm_public_syntax_message(source, msg),
+            )),
             Err(e) => Err(e),
         }
     };
 
     rt.current_module_url.pop();
 
-    if let Some((lexical, immutable, var_names)) = swapped_global_env {
+    rt.top_level_call_site = prior_top_level_call_site;
+    rt.evaluation_top_level_call_site_first = prior_evaluation_top_level_call_site_first;
+    rt.evaluation_call_chain_base = prior_evaluation_call_chain_base;
+    rt.evaluation_outer_top_level_call_site = prior_evaluation_outer_top_level_call_site;
 
-        let _ = std::mem::take(&mut rt.global_lexical_bindings);
-        let _ = std::mem::take(&mut rt.global_immutable_lexical_bindings);
-        rt.realms[realm_idx].global_lexical_bindings = Default::default();
-        rt.realms[realm_idx].global_immutable_lexical_bindings = Default::default();
-        rt.realms[realm_idx].global_var_names = std::mem::take(&mut rt.global_var_names);
-        rt.global_lexical_bindings = lexical;
-        rt.global_immutable_lexical_bindings = immutable;
-        rt.global_var_names = var_names;
+    let result = if realm_idx == 0 {
+        result
+    } else {
+        result.map_err(|error| {
+            let (name, message) = match &error {
+                RuntimeError::SyntaxError(message) => ("SyntaxError", message.clone()),
+                RuntimeError::ReferenceError(message) => ("ReferenceError", message.clone()),
+                RuntimeError::RangeError(message) => ("RangeError", message.clone()),
+                RuntimeError::TypeError(message) => ("TypeError", message.clone()),
+                _ => return error,
+            };
+            match crate::intrinsics::make_error_instance(rt, name, &message) {
+                Some(id) => RuntimeError::Thrown(Value::Object(id)),
+                None => error,
+            }
+        })
+    };
+
+    if let Some(snapshot) = swapped_global_env {
+
+        rt.restore_global_lexical_env_discarding_realm_lexicals(realm_idx, snapshot);
     }
-    rt.current_realm = prior_realm;
-    rt.global_object = prior_gt;
-    rt.current_this = prior_this;
+    rt.restore_realm_global_context(realm_global_context);
     result
 }
 
@@ -273,17 +350,26 @@ fn realm_read_globalish_stash(
     realm_globalthis: Option<rusty_js_gc::ObjectId>,
     key: &str,
 ) -> Value {
-    match realm_globalthis {
-        Some(gt) => {
-            let from_context = rt.object_get(gt, key);
-            if matches!(from_context, Value::Undefined) {
-                rt.global_get(key)
-            } else {
-                from_context
-            }
+
+    if let Some(gt) = realm_globalthis {
+        let from_global = rt.object_get(gt, key);
+        if !matches!(from_global, Value::Undefined) || rt.obj(gt).has_own_str(key) {
+            return from_global;
         }
-        None => rt.global_get(key),
     }
+
+    if let Some(context) = realm_globalthis.and_then(|global| {
+        rt.realms
+            .iter()
+            .find(|realm| realm.global == Some(global))
+            .and_then(|realm| realm.vm_context)
+    }) {
+        let from_context = rt.object_get(context, key);
+        if !matches!(from_context, Value::Undefined) || rt.obj(context).has_own_str(key) {
+            return from_context;
+        }
+    }
+    rt.global_get(key)
 }
 
 fn realm_statement_source_with_tail_stash<'a>(
@@ -307,6 +393,14 @@ fn realm_remove_globalish_stash(
     realm_globalthis: Option<rusty_js_gc::ObjectId>,
     key: &str,
 ) {
+    if let Some(context) = realm_globalthis.and_then(|global| {
+        rt.realms
+            .iter()
+            .find(|realm| realm.global == Some(global))
+            .and_then(|realm| realm.vm_context)
+    }) {
+        rt.obj_mut(context).remove_str(key);
+    }
     if let Some(gt) = realm_globalthis {
         rt.obj_mut(gt).remove_str(key);
     }
@@ -398,10 +492,17 @@ fn find_top_level_parenthesized_function_tail(source: &str) -> Option<usize> {
             }
             b'(' if paren == 0 && brace == 0 && bracket == 0 => {
                 let tail = &source[i + 1..];
-                if tail.starts_with("function")
-                    || tail.starts_with("async function")
-                    || tail.starts_with("function*")
-                    || tail.starts_with("async function*")
+
+                let starts_statement =
+                    source[..i].trim_end().as_bytes().last().is_none_or(|prev| {
+                        !(prev.is_ascii_alphanumeric()
+                            || matches!(prev, b'_' | b'$' | b')' | b']' | b'\'' | b'"' | b'`'))
+                    });
+                if starts_statement
+                    && (tail.starts_with("function")
+                        || tail.starts_with("async function")
+                        || tail.starts_with("function*")
+                        || tail.starts_with("async function*"))
                 {
                     return Some(i);
                 }
@@ -554,6 +655,10 @@ pub fn wrapped_callable(
     let target_for_meta = callable.clone();
     let target_callable = callable;
     let wrapper_creation_realm = rt.current_realm;
+    let captured_roots = match &target_for_meta {
+        Value::Object(id) => vec![*id],
+        _ => Vec::new(),
+    };
     let mut wrapper = crate::intrinsics::make_native(
         "wrapped",
         move |rt: &mut Runtime, args: &[Value]| -> Result<Value, RuntimeError> {
@@ -626,8 +731,10 @@ pub fn wrapped_callable(
     );
     if let crate::value::InternalKind::Function(fi) = &mut wrapper.internal_kind {
         fi.creation_realm = wrapper_creation_realm;
+        fi.roots = captured_roots;
     }
 
+    let _target_meta_roots = rt.push_temporary_value_roots(std::slice::from_ref(&target_for_meta));
     let prior_realm = rt.enter_realm(target_realm);
     let copy_result = copy_wrapped_function_name_and_length(rt, &mut wrapper, &target_for_meta);
     rt.exit_realm(prior_realm);
@@ -637,11 +744,6 @@ pub fn wrapped_callable(
             e
         ))
     })?;
-    wrapper.set_own_internal("__shadowrealm_wrapped_target".into(), target_for_meta);
-    wrapper.set_own_internal(
-        "__shadowrealm_target_realm".into(),
-        Value::Number(target_realm as f64),
-    );
     Ok(Value::Object(rt.alloc_object(wrapper)))
 }
 
@@ -741,10 +843,9 @@ mod tests {
         run_test_on_large_stack(|| {
             let mut rt = fresh();
             let realm_idx = rt.allocate_realm();
-            let prior = rt.current_realm;
-            rt.current_realm = realm_idx;
+            let prior = rt.enter_realm(realm_idx);
             let object = rt.alloc_object(crate::value::Object::new_ordinary());
-            rt.current_realm = prior;
+            rt.exit_realm(prior);
 
             let err = boundary_filter(
                 &mut rt,

@@ -242,7 +242,11 @@ pub(crate) fn japanese_era_long(year: i32, month: u32, day: u32) -> &'static str
     let key = (year, month, day);
     let mut chosen = JAPANESE_ERA_ROWS[0].3;
     for &(y, m, d, name) in JAPANESE_ERA_ROWS {
-        if (y, m, d) <= key { chosen = name; } else { break; }
+        if (y, m, d) <= key {
+            chosen = name;
+        } else {
+            break;
+        }
     }
     chosen
 }

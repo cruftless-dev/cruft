@@ -4,7 +4,7 @@ publish.workspace = true
 name = "rusty-js-percent-encoding"
 version = "0.1.0"
 edition = "2021"
-description = "Hand-derived RFC 3986 percent-encoding over rusty-js-basen."
+description = "Hand-derived RFC 3986 percent-encoding substrate over rusty-js-basen."
 
 [lib]
 path = "src/lib.rs"

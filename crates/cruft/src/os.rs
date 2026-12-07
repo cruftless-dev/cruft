@@ -39,9 +39,14 @@ const TMPDIR_ENV: &str = "TEMP";
 #[cfg(not(windows))]
 const TMPDIR_ENV: &str = "TMPDIR";
 
-fn js_process_env_var(rt: &mut Runtime, name: &str) -> Option<String> {
-    let Value::Object(process) = rt.global_get("process") else {
-        return None;
+pub(crate) fn js_process_env_var(rt: &mut Runtime, name: &str) -> Option<String> {
+
+    let process = match rt.global_get("__cruft_node_process") {
+        Value::Object(process) => process,
+        _ => match rt.global_get("process") {
+            Value::Object(process) => process,
+            _ => return None,
+        },
     };
     let Value::Object(env) = rt.object_get(process, "env") else {
         return None;
@@ -85,17 +90,68 @@ fn os_homedir_from_rt(rt: &mut Runtime) -> String {
     os_homedir_fallback()
 }
 
-fn os_tmpdir() -> String {
+fn checked_os_homedir_override(rt: &mut Runtime) -> Result<(), RuntimeError> {
+    let Value::Object(global) = rt.global_get("globalThis") else {
+        return Ok(());
+    };
+    let Value::Object(binding) = rt.object_get(global, "__cruft_internal_os_binding") else {
+        return Ok(());
+    };
+    let getter = rt.object_get(binding, "getHomeDirectory");
+    if !rt.is_callable(&getter) {
+        return Ok(());
+    }
+    let context = rt.alloc_object(Object::new_ordinary());
+    rt.call_function(getter, Value::Object(binding), vec![Value::Object(context)])?;
+    let syscall = match rt.object_get(context, "syscall") {
+        Value::String(value) => value.as_str().to_string(),
+        _ => return Ok(()),
+    };
+    let code = match rt.object_get(context, "code") {
+        Value::String(value) => value.as_str().to_string(),
+        _ => return Ok(()),
+    };
+    let message = match rt.object_get(context, "message") {
+        Value::String(value) => value.as_str().to_string(),
+        _ => return Ok(()),
+    };
+    Err(RuntimeError::TypeError(format!(
+        "A system error occurred: {syscall} returned {code} ({message})"
+    )))
+}
+
+fn os_tmpdir(rt: &mut Runtime) -> String {
     #[cfg(windows)]
     {
-        std::env::var("TEMP")
-            .or_else(|_| std::env::var("TMP"))
-            .unwrap_or_else(|_| "C:\\Windows\\Temp".to_string())
+        js_process_env_var(rt, "TEMP")
+            .or_else(|| js_process_env_var(rt, "TMP"))
+            .unwrap_or_else(|| "C:\\Windows\\Temp".to_string())
     }
     #[cfg(not(windows))]
     {
-        std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string())
+        let value = js_process_env_var(rt, "TMPDIR")
+            .or_else(|| js_process_env_var(rt, "TMP"))
+            .or_else(|| js_process_env_var(rt, "TEMP"))
+            .unwrap_or_else(|| "/tmp".to_string());
+        if value.len() > 1 && value.ends_with('/') {
+            value.trim_end_matches('/').to_string()
+        } else {
+            value
+        }
     }
+}
+
+fn install_live_host_coercion(rt: &mut Runtime, namespace: ObjectRef, name: &str) {
+    let method = rt.object_get(namespace, name);
+    let Value::Object(method_id) = method.clone() else {
+        return;
+    };
+    let primitive = crate::register::make_callable(rt, "@@toPrimitive", move |rt, _args| {
+        rt.call_function(method.clone(), Value::Object(namespace), Vec::new())
+    });
+
+    rt.obj_mut(method_id)
+        .set_own_internal("@@toPrimitive".into(), Value::Object(primitive));
 }
 
 pub fn install_canonical(rt: &mut Runtime) {
@@ -137,6 +193,7 @@ pub fn install_canonical(rt: &mut Runtime) {
     });
     register_method(rt, os, "homedir", |rt, _args| {
         check_env(rt, caps::EnvOp::ReadVar(HOMEDIR_ENV.into()))?;
+        checked_os_homedir_override(rt)?;
         let h = os_homedir_from_rt(rt);
         Ok(Value::String(Rc::new(
             rusty_js_runtime::value::JsString::from(h),
@@ -144,7 +201,7 @@ pub fn install_canonical(rt: &mut Runtime) {
     });
     register_method(rt, os, "tmpdir", |rt, _args| {
         check_env(rt, caps::EnvOp::ReadVar(TMPDIR_ENV.into()))?;
-        let t = os_tmpdir();
+        let t = os_tmpdir(rt);
         Ok(Value::String(Rc::new(
             rusty_js_runtime::value::JsString::from(t),
         )))
@@ -203,13 +260,15 @@ pub fn install_canonical(rt: &mut Runtime) {
             .unwrap_or(1);
         Ok(Value::Number(n as f64))
     });
-    set_constant(
-        rt,
+    rt.define_data_property_attrs(
         os,
         "EOL",
         Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
             OS_EOL.to_string(),
         ))),
+        false,
+        true,
+        true,
     );
 
     rt.define_global_property("__cruft_os", Value::Object(os));
@@ -260,6 +319,7 @@ pub fn install(rt: &mut Runtime) {
     });
     register_method(rt, os, "homedir", |rt, _args| {
         check_env(rt, caps::EnvOp::ReadVar(HOMEDIR_ENV.into()))?;
+        checked_os_homedir_override(rt)?;
         let h = os_homedir_from_rt(rt);
         Ok(Value::String(Rc::new(
             rusty_js_runtime::value::JsString::from(h),
@@ -267,7 +327,7 @@ pub fn install(rt: &mut Runtime) {
     });
     register_method(rt, os, "tmpdir", |rt, _args| {
         check_env(rt, caps::EnvOp::ReadVar(TMPDIR_ENV.into()))?;
-        let t = os_tmpdir();
+        let t = os_tmpdir(rt);
         Ok(Value::String(Rc::new(
             rusty_js_runtime::value::JsString::from(t),
         )))
@@ -282,13 +342,15 @@ pub fn install(rt: &mut Runtime) {
         )))
     });
 
-    set_constant(
-        rt,
+    rt.define_data_property_attrs(
         os,
         "EOL",
         Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
             OS_EOL.to_string(),
         ))),
+        false,
+        true,
+        true,
     );
     set_constant(
         rt,
@@ -299,8 +361,8 @@ pub fn install(rt: &mut Runtime) {
         ))),
     );
 
-    register_method(rt, os, "getPriority", |_rt, _args| Ok(Value::Number(0.0)));
-    register_method(rt, os, "setPriority", |_rt, _args| Ok(Value::Undefined));
+    register_method(rt, os, "getPriority", |rt, args| os_get_priority(rt, args));
+    register_method(rt, os, "setPriority", |rt, args| os_set_priority(rt, args));
     register_method(rt, os, "cpus", |rt, _args| {
         check_env(rt, caps::EnvOp::SystemInfo("cpus"))?;
         let cpus = host_cpus();
@@ -414,6 +476,8 @@ pub fn install(rt: &mut Runtime) {
     ] {
         set_constant(rt, signals, name, Value::Number(*num as f64));
     }
+
+    let _ = rt.object_freeze_via(&Value::Object(signals));
     set_constant(rt, constants, "signals", Value::Object(signals));
 
     let errno = new_object(rt);
@@ -538,6 +602,24 @@ pub fn install(rt: &mut Runtime) {
         Value::String(Rc::new(rusty_js_runtime::value::JsString::from(OS_EOL))),
     );
 
+    for name in [
+        "hostname",
+        "homedir",
+        "release",
+        "type",
+        "endianness",
+        "tmpdir",
+        "arch",
+        "platform",
+        "version",
+        "machine",
+        "totalmem",
+        "uptime",
+        "availableParallelism",
+        "freemem",
+    ] {
+        install_live_host_coercion(rt, os, name);
+    }
     rt.define_global_property("os", Value::Object(os));
 }
 
@@ -660,6 +742,24 @@ fn host_uptime() -> f64 {
         let mut info = std::mem::zeroed::<libc::sysinfo>();
         if libc::sysinfo(&mut info) == 0 {
             return info.uptime as f64;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let name = std::ffi::CString::new("kern.boottime").expect("static sysctl name");
+        let mut boot = std::mem::zeroed::<libc::timeval>();
+        let mut len = std::mem::size_of::<libc::timeval>();
+        if libc::sysctlbyname(
+            name.as_ptr(),
+            &mut boot as *mut _ as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) == 0
+        {
+            if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                return (now.as_secs_f64() - boot.tv_sec as f64).max(0.0);
+            }
         }
     }
     0.0
@@ -832,6 +932,16 @@ fn parse_linux_cpu_times() -> Vec<CpuTimes> {
         .collect()
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::host_uptime;
+
+    #[test]
+    fn macos_uptime_is_positive() {
+        assert!(host_uptime() > 0.0);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn clock_tick_ms() -> f64 {
     unsafe {
@@ -903,6 +1013,157 @@ fn user_info_wants_buffer(rt: &Runtime, value: Option<&Value>) -> bool {
         rt.object_get(*id, "encoding"),
         Value::String(s) if s.as_str() == "buffer"
     )
+}
+
+fn os_string(value: impl Into<String>) -> Value {
+    Value::String(Rc::new(rusty_js_runtime::value::JsString::from(
+        value.into(),
+    )))
+}
+
+fn os_arg_type_error(rt: &mut Runtime, name: &str) -> RuntimeError {
+    let message = format!("The \"{name}\" argument must be of type number.");
+    match rusty_js_runtime::intrinsics::make_error_instance(rt, "TypeError", &message) {
+        Some(error) => {
+            rt.object_set(error, "code".into(), os_string("ERR_INVALID_ARG_TYPE"));
+            RuntimeError::Thrown(Value::Object(error))
+        }
+        None => RuntimeError::TypeError(message),
+    }
+}
+
+fn os_arg_range_error(rt: &mut Runtime, name: &str) -> RuntimeError {
+    let message = format!("The value of \"{name}\" is out of range.");
+    match rusty_js_runtime::intrinsics::make_error_instance(rt, "RangeError", &message) {
+        Some(error) => {
+            rt.object_set(error, "code".into(), os_string("ERR_OUT_OF_RANGE"));
+            RuntimeError::Thrown(Value::Object(error))
+        }
+        None => RuntimeError::RangeError(message),
+    }
+}
+
+fn os_priority_pid(rt: &mut Runtime, value: Option<&Value>) -> Result<u32, RuntimeError> {
+    match value {
+        None | Some(Value::Undefined) => Ok(0),
+        Some(Value::Number(value)) if value.is_finite() && value.fract() == 0.0 => {
+
+            if !(-1.0..=(u32::MAX as f64)).contains(value) {
+                return Err(os_arg_range_error(rt, "pid"));
+            }
+            if *value == -1.0 {
+                Ok(u32::MAX)
+            } else {
+                Ok(*value as u32)
+            }
+        }
+        Some(Value::Number(_)) => Err(os_arg_range_error(rt, "pid")),
+        Some(_) => Err(os_arg_type_error(rt, "pid")),
+    }
+}
+
+fn os_priority_value(rt: &mut Runtime, value: Option<&Value>) -> Result<i32, RuntimeError> {
+    match value {
+        Some(Value::Number(value)) if value.is_finite() && value.fract() == 0.0 => {
+            if !(-20.0..=19.0).contains(value) {
+                return Err(os_arg_range_error(rt, "priority"));
+            }
+            Ok(*value as i32)
+        }
+        Some(Value::Number(_)) => Err(os_arg_range_error(rt, "priority")),
+        _ => Err(os_arg_type_error(rt, "priority")),
+    }
+}
+
+fn os_errno_name(errno: i32) -> &'static str {
+    match errno {
+        libc::EACCES => "EACCES",
+        libc::ESRCH => "ESRCH",
+        libc::EINVAL => "EINVAL",
+        _ => "UNKNOWN",
+    }
+}
+
+fn os_system_error(rt: &mut Runtime, operation: &str, errno: i32) -> RuntimeError {
+    let detail = std::io::Error::from_raw_os_error(errno);
+    let message = format!("A system error occurred: {operation} returned {errno} ({detail})");
+    match rusty_js_runtime::intrinsics::make_error_instance(rt, "Error", &message) {
+        Some(error) => {
+            rt.object_set(error, "name".into(), os_string("SystemError"));
+            rt.object_set(error, "code".into(), os_string("ERR_SYSTEM_ERROR"));
+            let info = new_object(rt);
+            rt.object_set(info, "code".into(), os_string(os_errno_name(errno)));
+            rt.object_set(error, "info".into(), Value::Object(info));
+            RuntimeError::Thrown(Value::Object(error))
+        }
+        None => RuntimeError::TypeError(message),
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn os_clear_errno() {
+    *libc::__error() = 0;
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+unsafe fn os_clear_errno() {
+    *libc::__errno_location() = 0;
+}
+
+#[cfg(unix)]
+fn os_get_priority(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let pid = os_priority_pid(rt, args.first())?;
+
+    if pid == u32::MAX {
+        return Err(os_system_error(rt, "uv_os_getpriority", libc::ESRCH));
+    }
+    unsafe {
+        os_clear_errno();
+        let priority = libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t);
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if priority == -1 && errno != 0 {
+            return Err(os_system_error(rt, "uv_os_getpriority", errno));
+        }
+        Ok(Value::Number(priority as f64))
+    }
+}
+
+#[cfg(not(unix))]
+fn os_get_priority(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let _ = os_priority_pid(rt, args.first())?;
+    Err(os_system_error(rt, "uv_os_getpriority", libc::ENOSYS))
+}
+
+#[cfg(unix)]
+fn os_set_priority(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let (pid_arg, priority_arg) = if args.len() <= 1 {
+        (None, args.first())
+    } else {
+        (args.first(), args.get(1))
+    };
+    let pid = os_priority_pid(rt, pid_arg)?;
+    let priority = os_priority_value(rt, priority_arg)?;
+    unsafe {
+        if libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, priority) != 0 {
+            let errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EINVAL);
+            return Err(os_system_error(rt, "uv_os_setpriority", errno));
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+#[cfg(not(unix))]
+fn os_set_priority(rt: &mut Runtime, args: &[Value]) -> Result<Value, RuntimeError> {
+    let (pid_arg, priority_arg) = if args.len() <= 1 {
+        (None, args.first())
+    } else {
+        (args.first(), args.get(1))
+    };
+    let _ = os_priority_pid(rt, pid_arg)?;
+    let _ = os_priority_value(rt, priority_arg)?;
+    Err(os_system_error(rt, "uv_os_setpriority", libc::ENOSYS))
 }
 
 fn set_user_info_field(rt: &mut Runtime, obj: ObjectRef, name: &str, value: &str, as_buffer: bool) {

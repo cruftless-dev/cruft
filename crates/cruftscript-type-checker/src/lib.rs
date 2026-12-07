@@ -108,8 +108,8 @@ impl CruftScriptDiagnosticRecord {
             self.stage.as_str(),
             self.path,
             self.code,
-            self.span.start,
-            self.span.end,
+            self.span.start(),
+            self.span.end(),
             self.exit_code,
             self.message
         )
@@ -11073,7 +11073,7 @@ fn lower_class_method_statement_sequence(
                     .last()
                     .map(BodyStmt::span)
                     .or_else(|| fallback_return.map(|expr| expr.span))
-                    .unwrap_or(Span { start: 0, end: 0 });
+                    .unwrap_or_else(|| Span::new(0, 0));
                 return Err(LoweringDiagnostic {
                     code: LoweringDiagnosticCode::UnsupportedBodyShape,
                     span,
@@ -13680,8 +13680,43 @@ fn validate_runtime_export_args(
                 ),
             });
         }
+
+        let expected = if matches!(&expected, TypeTerm::Mapped { .. }) {
+            aliases
+                .reduce_mapped_to_object(&expected, &mut diagnostics)
+                .ok_or_else(|| LoweringDiagnostic {
+                    code: LoweringDiagnosticCode::UnsupportedFunctionShape,
+                    span: param.span,
+                    message: format!(
+                        "CruftScript runtime export `{}` cannot validate mapped parameter `{}`",
+                        template.function_name, param.name
+                    ),
+                })?
+        } else {
+            expected
+        };
+        if diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+        {
+            return Err(LoweringDiagnostic {
+                code: LoweringDiagnosticCode::UnsupportedFunctionShape,
+                span: param.span,
+                message: format!(
+                    "CruftScript runtime export `{}` could not reduce parameter `{}` type",
+                    template.function_name, param.name
+                ),
+            });
+        }
         if !runtime_export_param_requires_lowered_validation(&expected) {
-            continue;
+            return Err(LoweringDiagnostic {
+                code: LoweringDiagnosticCode::UnsupportedFunctionShape,
+                span: param.span,
+                message: format!(
+                    "CruftScript runtime export `{}` cannot validate parameter `{}` type",
+                    template.function_name, param.name
+                ),
+            });
         }
         if !lowered_value_matches_type(arg, &expected) {
             return Err(LoweringDiagnostic {
@@ -16353,7 +16388,9 @@ impl ValueEnvironment {
                 span: binding.span,
                 message: format!(
                     "duplicate value binding `{}`; first declared at {}..{}",
-                    binding.name, first.span.start, first.span.end
+                    binding.name,
+                    first.span.start(),
+                    first.span.end()
                 ),
             });
         } else {
@@ -18216,7 +18253,7 @@ fn parse_zero_arg_new_expression(spelling: &str) -> Option<&str> {
 }
 
 fn stdlib_span() -> Span {
-    Span { start: 0, end: 0 }
+    Span::new(0, 0)
 }
 
 fn stdlib_named(name: &str) -> TypeTerm {
@@ -24900,8 +24937,8 @@ impl Namespace {
                 span,
                 message: format!(
                     "duplicate {namespace_name} binding `{name}`; first declared at {}..{}",
-                    first_span.start,
-                    first_span.end,
+                    first_span.start(),
+                    first_span.end(),
                     namespace_name = namespace.name(),
                 ),
             });

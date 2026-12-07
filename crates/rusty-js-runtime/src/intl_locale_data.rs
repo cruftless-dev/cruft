@@ -63,23 +63,22 @@ const SHARED_INTL_PRIMARIES: &[&str] = &[
 ];
 
 const PLURAL_RULES_PRIMARIES: &[&str] = &[
-    "af", "ak", "am", "an", "ar", "ars", "as", "asa", "ast", "az", "bal", "be", "bem", "bez",
-    "bg", "bho", "blo", "bm", "bn", "bo", "br", "brx", "bs", "ca", "ce", "ceb", "cgg", "chr",
-    "ckb", "cs", "csw", "cv", "cy", "da", "de", "doi", "dsb", "dv", "dz", "ee", "el", "en",
-    "eo", "es", "et", "eu", "fa", "ff", "fi", "fil", "fo", "fr", "fur", "fy", "ga", "gd",
-    "gl", "gsw", "gu", "guw", "gv", "ha", "haw", "he", "hi", "hnj", "hr", "hsb", "hu", "hy",
-    "ia", "id", "ie", "ig", "ii", "in", "io", "is", "it", "iu", "iw", "ja", "jbo", "jgo",
-    "ji", "jmc", "jv", "jw", "ka", "kab", "kaj", "kcg", "kde", "kea", "kk", "kkj", "kl", "km",
-    "kn", "ko", "kok", "ks", "ksb", "ksh", "ku", "kw", "ky", "lag", "lb", "lg", "lij", "lkt",
-    "lld", "ln", "lo", "lt", "lv", "mas", "mg", "mgo", "mk", "ml", "mn", "mo", "mr", "ms",
-    "mt", "my", "nah", "naq", "nb", "nd", "ne", "nl", "nn", "nnh", "no", "nqo", "nr", "nso",
-    "ny", "nyn", "om", "or", "os", "osa", "pa", "pap", "pcm", "pl", "prg", "ps", "pt", "rm",
-    "ro", "rof", "ru", "rwk", "sah", "saq", "sat", "sc", "scn", "sd", "sdh", "se", "seh",
-    "ses", "sg", "sgs", "sh", "shi", "si", "sk", "sl", "sma", "smi", "smj", "smn", "sms",
-    "sn", "so", "sq", "sr", "ss", "ssy", "st", "su", "sv", "sw", "syr", "ta", "te", "teo",
-    "th", "ti", "tig", "tk", "tl", "tn", "to", "tpi", "tr", "ts", "tzm", "ug", "uk", "ur",
-    "uz", "ve", "vec", "vi", "vo", "vun", "wa", "wae", "wo", "xh", "xog", "yi", "yo", "yue",
-    "zh", "zu",
+    "af", "ak", "am", "an", "ar", "ars", "as", "asa", "ast", "az", "bal", "be", "bem", "bez", "bg",
+    "bho", "blo", "bm", "bn", "bo", "br", "brx", "bs", "ca", "ce", "ceb", "cgg", "chr", "ckb",
+    "cs", "csw", "cv", "cy", "da", "de", "doi", "dsb", "dv", "dz", "ee", "el", "en", "eo", "es",
+    "et", "eu", "fa", "ff", "fi", "fil", "fo", "fr", "fur", "fy", "ga", "gd", "gl", "gsw", "gu",
+    "guw", "gv", "ha", "haw", "he", "hi", "hnj", "hr", "hsb", "hu", "hy", "ia", "id", "ie", "ig",
+    "ii", "in", "io", "is", "it", "iu", "iw", "ja", "jbo", "jgo", "ji", "jmc", "jv", "jw", "ka",
+    "kab", "kaj", "kcg", "kde", "kea", "kk", "kkj", "kl", "km", "kn", "ko", "kok", "ks", "ksb",
+    "ksh", "ku", "kw", "ky", "lag", "lb", "lg", "lij", "lkt", "lld", "ln", "lo", "lt", "lv", "mas",
+    "mg", "mgo", "mk", "ml", "mn", "mo", "mr", "ms", "mt", "my", "nah", "naq", "nb", "nd", "ne",
+    "nl", "nn", "nnh", "no", "nqo", "nr", "nso", "ny", "nyn", "om", "or", "os", "osa", "pa", "pap",
+    "pcm", "pl", "prg", "ps", "pt", "rm", "ro", "rof", "ru", "rwk", "sah", "saq", "sat", "sc",
+    "scn", "sd", "sdh", "se", "seh", "ses", "sg", "sgs", "sh", "shi", "si", "sk", "sl", "sma",
+    "smi", "smj", "smn", "sms", "sn", "so", "sq", "sr", "ss", "ssy", "st", "su", "sv", "sw", "syr",
+    "ta", "te", "teo", "th", "ti", "tig", "tk", "tl", "tn", "to", "tpi", "tr", "ts", "tzm", "ug",
+    "uk", "ur", "uz", "ve", "vec", "vi", "vo", "vun", "wa", "wae", "wo", "xh", "xog", "yi", "yo",
+    "yue", "zh", "zu",
 ];
 
 impl IntlLocaleService {
@@ -405,6 +404,12 @@ fn intl_root_primary_compat_expand(s: &str, profile: IntlCollationProfile) -> St
         match c {
             'ẞ' | 'ß' => out.push_str("ss"),
             'Ĳ' | 'ĳ' => out.push_str("ij"),
+
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
             'Ł' | 'ł' if profile != IntlCollationProfile::Polish => out.push('l'),
             'Ð' | 'ð' if profile != IntlCollationProfile::Icelandic => out.push('d'),
             'Đ' | 'đ' if profile != IntlCollationProfile::Vietnamese => out.push('d'),
@@ -1400,8 +1405,6 @@ impl LocaleData {
                 "islamic-umalqura",
                 "iso8601",
                 "japanese",
-
-                "orthodox",
                 "persian",
                 "roc",
             ]),
@@ -1946,6 +1949,21 @@ impl LocaleData {
             ];
             const SHORT: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
             return if width == "long" { LONG[i] } else { SHORT[i] };
+        }
+        if width != "long" {
+            macro_rules! short_weekdays {
+                ($($prefix:literal => [$($name:literal),+ $(,)?]),+ $(,)?) => {
+                    $(
+                        if locale == $prefix || locale.starts_with(concat!($prefix, "-")) {
+                            const DAYS: [&str; 7] = [$($name),+];
+                            return DAYS[i];
+                        }
+                    )+
+                };
+            }
+            short_weekdays! {
+                "de" => ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."],
+            }
         }
         const LONG: [&str; 7] = [
             "Sunday",

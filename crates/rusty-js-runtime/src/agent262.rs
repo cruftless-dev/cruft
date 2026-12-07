@@ -362,6 +362,7 @@ fn build_shared_sab(rt: &mut Runtime, arc: Arc<Mutex<Vec<u8>>>, len: usize) -> V
             data: Vec::new(),
             detached: false,
             untransferable: false,
+            immutable: false,
             shared: Some(arc),
         },
     );

@@ -15,6 +15,7 @@ pub enum FrameType {
     GoAway,
     WindowUpdate,
     Continuation,
+    AltSvc,
     Unknown(u8),
 }
 
@@ -31,6 +32,7 @@ impl FrameType {
             0x07 => FrameType::GoAway,
             0x08 => FrameType::WindowUpdate,
             0x09 => FrameType::Continuation,
+            0x0a => FrameType::AltSvc,
             other => FrameType::Unknown(other),
         }
     }
@@ -46,6 +48,7 @@ impl FrameType {
             FrameType::GoAway => 0x07,
             FrameType::WindowUpdate => 0x08,
             FrameType::Continuation => 0x09,
+            FrameType::AltSvc => 0x0a,
             FrameType::Unknown(b) => b,
         }
     }
@@ -259,6 +262,35 @@ pub fn decode_goaway(payload: &[u8]) -> Option<GoAway> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AltSvc {
+    pub origin: Vec<u8>,
+    pub field_value: Vec<u8>,
+}
+
+pub fn encode_altsvc(stream_id: u32, origin: &[u8], field_value: &[u8]) -> Option<Vec<u8>> {
+    let origin_len: u16 = origin.len().try_into().ok()?;
+    let mut payload = Vec::with_capacity(2 + origin.len() + field_value.len());
+    payload.extend_from_slice(&origin_len.to_be_bytes());
+    payload.extend_from_slice(origin);
+    payload.extend_from_slice(field_value);
+    Some(encode_frame(FrameType::AltSvc, 0, stream_id, &payload))
+}
+
+pub fn decode_altsvc(payload: &[u8]) -> Option<AltSvc> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let origin_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    if payload.len() < 2 + origin_len {
+        return None;
+    }
+    Some(AltSvc {
+        origin: payload[2..2 + origin_len].to_vec(),
+        field_value: payload[2 + origin_len..].to_vec(),
+    })
+}
+
 pub fn encode_data(stream_id: u32, end_stream: bool, data: &[u8]) -> Vec<u8> {
     let flags = if end_stream { FLAG_END_STREAM } else { 0 };
     encode_frame(FrameType::Data, flags, stream_id, data)
@@ -278,10 +310,28 @@ pub fn encode_headers(
     if end_stream {
         flags |= FLAG_END_STREAM;
     }
-    if end_headers {
-        flags |= FLAG_END_HEADERS;
+    let limit = DEFAULT_MAX_FRAME_SIZE as usize;
+    if !end_headers || header_block.len() <= limit {
+        if end_headers {
+            flags |= FLAG_END_HEADERS;
+        }
+        return encode_frame(FrameType::Headers, flags, stream_id, header_block);
     }
-    encode_frame(FrameType::Headers, flags, stream_id, header_block)
+    let mut chunks = header_block.chunks(limit);
+    let first = chunks.next().unwrap_or_default();
+    let mut out = encode_frame(FrameType::Headers, flags, stream_id, first);
+    let rest: Vec<&[u8]> = chunks.collect();
+    for (index, chunk) in rest.iter().enumerate() {
+        let last = index + 1 == rest.len();
+        let continuation_flags = if last { FLAG_END_HEADERS } else { 0 };
+        out.extend_from_slice(&encode_frame(
+            FrameType::Continuation,
+            continuation_flags,
+            stream_id,
+            chunk,
+        ));
+    }
+    out
 }
 
 pub fn header_block_fragment(frame: &Frame) -> Option<Vec<u8>> {
@@ -457,6 +507,21 @@ mod tests {
 
         let hb = b"\x88";
         let (hf, _) = take_frame(&encode_headers(1, hb, true, true)).unwrap();
+
+        let big = vec![0x42u8; DEFAULT_MAX_FRAME_SIZE as usize * 2 + 7];
+        let wire = encode_headers(3, &big, true, true);
+        let (h1, n1) = take_frame(&wire).unwrap();
+        assert_eq!(h1.header.frame_type, FrameType::Headers);
+        assert_eq!(h1.header.flags & FLAG_END_HEADERS, 0);
+        assert_eq!(h1.header.flags & FLAG_END_STREAM, FLAG_END_STREAM);
+        let (c1, n2) = take_frame(&wire[n1..]).unwrap();
+        assert_eq!(c1.header.frame_type, FrameType::Continuation);
+        assert_eq!(c1.header.flags & FLAG_END_HEADERS, 0);
+        let (c2, n3) = take_frame(&wire[n1 + n2..]).unwrap();
+        assert_eq!(c2.header.flags & FLAG_END_HEADERS, FLAG_END_HEADERS);
+        assert_eq!(n1 + n2 + n3, wire.len());
+        let joined: Vec<u8> = [h1.payload, c1.payload, c2.payload].concat();
+        assert_eq!(joined, big);
         assert_eq!(hf.header.frame_type, FrameType::Headers);
         assert_eq!(hf.header.flags, FLAG_END_HEADERS | FLAG_END_STREAM);
         assert_eq!(header_block_fragment(&hf).unwrap(), hb);
@@ -468,5 +533,22 @@ mod tests {
         let frame = encode_frame(FrameType::Headers, FLAG_PADDED | FLAG_PRIORITY, 1, &p);
         let (hpf, _) = take_frame(&frame).unwrap();
         assert_eq!(header_block_fragment(&hpf).unwrap(), hb);
+    }
+
+    #[test]
+    fn altsvc_carrier_round_trips_and_rejects_short_origin() {
+        let wire = encode_altsvc(0, b"https://example.test", b"h2=\":8443\"").unwrap();
+        let (frame, _) = take_frame(&wire).unwrap();
+        assert_eq!(frame.header.frame_type, FrameType::AltSvc);
+        assert_eq!(frame.header.stream_id, 0);
+        assert_eq!(
+            decode_altsvc(&frame.payload),
+            Some(AltSvc {
+                origin: b"https://example.test".to_vec(),
+                field_value: b"h2=\":8443\"".to_vec(),
+            })
+        );
+        assert_eq!(decode_altsvc(&[]), None);
+        assert_eq!(decode_altsvc(&[0, 2, b'x']), None);
     }
 }

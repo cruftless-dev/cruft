@@ -500,7 +500,7 @@ fn is_module_exports(e: &Expr) -> bool {
 
 fn member_prop_name(p: &MemberProperty) -> Option<String> {
     match p {
-        MemberProperty::Identifier { name, .. } => Some(name.clone()),
+        MemberProperty::Identifier { name, .. } => Some(name.to_string()),
         MemberProperty::Computed { expr, .. } => match expr {
             Expr::StringLiteral { value, .. } => Some(value.clone()),
             _ => None,

@@ -473,17 +473,51 @@ fn short_date_style_numeric_profile(locale_lower: &str) -> Option<NumericDatePro
     }
 }
 
+fn dt_connectors(lang: &str) -> [&'static str; 4] {
+    match lang {
+        "de" => [" um ", " um ", ", ", ", "],
+        "fr" => [" à ", " à ", ", ", " "],
+        "es" => [", ", " a las ", ", ", ", "],
+        "pt" => [" às ", " às ", ", ", ", "],
+        "it" => [" alle ore ", " alle ore ", ", ", ", "],
+        "ja" => [" ", " ", " ", " "],
+        "ko" => [" ", " ", " ", " "],
+        "zh" => [" ", " ", " ", " "],
+        "ar" => [" في ", " في ", "، ", "، "],
+        "he" => [" בשעה ", " בשעה ", ", ", ", "],
+        "fa" => [" ساعت ", " ساعت ", "، ", ", "],
+        "bn" => [" এ ", " এ ", ", ", ", "],
+        "ru" => [" в ", " в ", ", ", ", "],
+        "pl" => [" ", " ", ", ", ", "],
+        "cs" => [" v ", " v ", " ", " "],
+        "fi" => [" klo ", " klo ", " klo ", " klo "],
+        "sv" => [" kl. ", " kl. ", " ", " "],
+
+        _ => [" at ", " at ", ", ", ", "],
+    }
+}
+
 pub fn date_time_connector(
+    locale: Option<&str>,
     date_style: Option<&str>,
     date_numeric: bool,
     month_width: Option<&str>,
 ) -> &'static str {
-    match date_style {
-        Some("full") | Some("long") => " at ",
-        Some("medium") => ", ",
-        None if !date_numeric && month_width == Some("long") => " at ",
-        _ => ", ",
-    }
+    let lang = locale
+        .unwrap_or("en")
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    let idx = match date_style {
+        Some("full") => 0,
+        Some("long") => 1,
+        Some("medium") => 2,
+        Some("short") => 3,
+        None if !date_numeric && month_width == Some("long") => 1,
+        _ => 2,
+    };
+    dt_connectors(&lang)[idx]
 }
 
 pub fn long_time_zone_display_name(
@@ -1036,6 +1070,7 @@ pub fn apply_numbering_system<F>(
 }
 
 pub fn join_date_time_parts(
+    locale: Option<&str>,
     date_parts: Vec<DatePart>,
     time_parts: Vec<DatePart>,
     date_style: Option<&str>,
@@ -1048,7 +1083,7 @@ pub fn join_date_time_parts(
     if has_date && has_time {
         parts.push((
             "literal",
-            date_time_connector(date_style, date_numeric, month_width).into(),
+            date_time_connector(locale, date_style, date_numeric, month_width).into(),
         ));
     }
     parts.extend(time_parts);

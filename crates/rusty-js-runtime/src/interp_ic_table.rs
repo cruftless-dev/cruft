@@ -30,12 +30,22 @@ pub enum IhiReceiverKind {
     Buffer,
 
     RegExp,
+
+    Date,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IhiCachedField {
 
     RegexpExec,
+
+    RegexpTest,
+
+    DateGetTime,
+
+    DateGetTimezoneOffset,
+
+    DateSetTime,
     StringCharCodeAt,
     StringCharAt,
 
@@ -46,6 +56,8 @@ pub enum IhiCachedField {
     StringIndexOf,
 
     ArrayIndexOf,
+
+    ArrayPush,
 
     ObjectKeys,
 
@@ -137,8 +149,7 @@ fn fast_string_char_code_at(_rt: &mut Runtime, recv: &Value, args: &[Value]) -> 
                     None => Value::Number(f64::NAN),
                 });
             }
-            let bytes = s.as_bytes();
-            let result = if s.is_ascii() {
+            let result = if let Some(bytes) = s.ascii_bytes_if_known() {
                 if i < bytes.len() {
                     Value::Number(bytes[i] as f64)
                 } else {
@@ -339,6 +350,22 @@ fn fast_array_index_of_1(rt: &mut Runtime, recv: &Value, args: &[Value]) -> Opti
         }
     }
     Some(Value::Number(-1.0))
+}
+
+fn fast_array_push_1(rt: &mut Runtime, recv: &Value, args: &[Value]) -> Option<Value> {
+    if args.len() != 1 {
+        return None;
+    }
+    let Value::Object(id) = recv else {
+        return None;
+    };
+    if !matches!(rt.obj(*id).internal_kind, crate::value::InternalKind::Array) {
+        return None;
+    }
+    if rt.indexed_prototype_mutation_epoch() != 0 || rt.obj(*id).get_own("length").is_some() {
+        return None;
+    }
+    rt.array_proto_push_array_id_via(*id, args).ok()
 }
 
 fn fast_object_keys_1(rt: &mut Runtime, _recv: &Value, args: &[Value]) -> Option<Value> {
@@ -720,6 +747,55 @@ fn record_buffer_ihi_probe(method: &'static str, outcome: &'static str) {
     }
 }
 
+fn fast_date_get_time(rt: &mut Runtime, recv: &Value, args: &[Value]) -> Option<Value> {
+    if !args.is_empty() {
+        return None;
+    }
+    let Value::Object(id) = recv else {
+        return None;
+    };
+    if !rt.is_date_object(*id) {
+        return None;
+    }
+    rt.date_ms_value(*id).map(Value::Number)
+}
+
+fn fast_date_get_timezone_offset(rt: &mut Runtime, recv: &Value, args: &[Value]) -> Option<Value> {
+    if !args.is_empty() {
+        return None;
+    }
+    let Value::Object(id) = recv else {
+        return None;
+    };
+    if !rt.is_date_object(*id) {
+        return None;
+    }
+    let ms = rt.date_ms_value(*id)?;
+    if ms.is_nan() {
+        return Some(Value::Number(f64::NAN));
+    }
+    let off_min = crate::intrinsics::date_local_offset_ms(ms) / 60_000.0;
+    Some(Value::Number(if off_min == 0.0 { 0.0 } else { -off_min }))
+}
+
+fn fast_date_set_time(rt: &mut Runtime, recv: &Value, args: &[Value]) -> Option<Value> {
+    if args.len() != 1 {
+        return None;
+    }
+    let Value::Object(id) = recv else {
+        return None;
+    };
+    if !rt.is_date_object(*id) {
+        return None;
+    }
+    let Value::Number(raw) = args[0] else {
+        return None;
+    };
+    let clipped = crate::interp::time_clip(raw);
+    rt.set_date_ms_value(*id, clipped);
+    Some(Value::Number(clipped))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachedDispatch {
     NotCached,
@@ -735,6 +811,34 @@ pub static IHI_TABLE: &[IhiEntry] = &[
         arity: Some(1),
         cached_id_field: IhiCachedField::RegexpExec,
         fast: crate::regexp::ihi_fast_regexp_exec,
+    },
+    IhiEntry {
+        key: "test",
+        receiver: IhiReceiverKind::RegExp,
+        arity: Some(1),
+        cached_id_field: IhiCachedField::RegexpTest,
+        fast: crate::regexp::ihi_fast_regexp_test,
+    },
+    IhiEntry {
+        key: "getTime",
+        receiver: IhiReceiverKind::Date,
+        arity: Some(0),
+        cached_id_field: IhiCachedField::DateGetTime,
+        fast: fast_date_get_time,
+    },
+    IhiEntry {
+        key: "getTimezoneOffset",
+        receiver: IhiReceiverKind::Date,
+        arity: Some(0),
+        cached_id_field: IhiCachedField::DateGetTimezoneOffset,
+        fast: fast_date_get_timezone_offset,
+    },
+    IhiEntry {
+        key: "setTime",
+        receiver: IhiReceiverKind::Date,
+        arity: Some(1),
+        cached_id_field: IhiCachedField::DateSetTime,
+        fast: fast_date_set_time,
     },
     generated_string_char_code_at_ihi_entry(),
     IhiEntry {
@@ -757,6 +861,13 @@ pub static IHI_TABLE: &[IhiEntry] = &[
         arity: Some(1),
         cached_id_field: IhiCachedField::ArrayIndexOf,
         fast: fast_array_index_of_1,
+    },
+    IhiEntry {
+        key: "push",
+        receiver: IhiReceiverKind::Array,
+        arity: Some(1),
+        cached_id_field: IhiCachedField::ArrayPush,
+        fast: fast_array_push_1,
     },
     IhiEntry {
         key: "keys",
@@ -898,7 +1009,9 @@ pub fn receiver_kind_of(rt: &Runtime, v: &Value) -> IhiReceiverKind {
         Value::String(_) => IhiReceiverKind::String,
         Value::Object(id) => {
 
-            if rt.typed_array_views.contains_key(id) {
+            if rt.is_date_object(*id) {
+                IhiReceiverKind::Date
+            } else if rt.typed_array_views.contains_key(id) {
                 IhiReceiverKind::Buffer
             } else if matches!(
                 rt.obj(*id).internal_kind,

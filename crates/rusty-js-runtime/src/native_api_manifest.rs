@@ -4,19 +4,31 @@ pub enum NativeApiReceiver {
     Array,
     ArrayBuffer,
     Buffer,
+    Date,
     DataView,
+    Math,
+    Number,
+    Object,
+    Promise,
+    SharedArrayBuffer,
     String,
     TypedArray,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeApiKind {
+    Accessor,
+    Constructor,
+    DataProperty,
     Method,
+    StaticAccessor,
     StaticMethod,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeApiAuthority {
+    AmbientEntropy,
+    AmbientTime,
     PureNonRetained,
 }
 
@@ -27,10 +39,17 @@ pub enum NativeApiOverrideGuard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeApiDomain {
+    Array,
+    ArrayBuffer,
     BigInt,
     Boolean,
     Buffer,
+    Date,
+    Null,
     Number,
+    Object,
+    Promise,
+    SharedArrayBuffer,
     String,
     Undefined,
     Unknown,
@@ -54,7 +73,12 @@ pub enum NativeApiExceptionalResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeApiEffect {
+    EntropyRead,
+    MutatesDateTimeValue,
+    MutatesObjectShape,
     Pure,
+    QueuesMicrotask,
+    ReadsWallClock,
     MutatesReceiverBytes,
 }
 
@@ -108,6 +132,31 @@ pub struct GeneratedRegistrationSpec {
     pub configurable: bool,
     pub constructor: bool,
     pub function_prototype: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeApiPropertyKeyKind {
+    String,
+    WellKnownSymbol,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeApiDataValueDomain {
+    Number,
+    String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneratedDataPropertySpec {
+    pub property: &'static str,
+    pub display_name: &'static str,
+    pub property_key_kind: NativeApiPropertyKeyKind,
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+    pub value_domain: NativeApiDataValueDomain,
+    pub number_bits: &'static str,
+    pub string_value: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +215,18 @@ pub struct NativeApiManifestRow {
     pub jit_ic: Option<GeneratedJitIcSpec>,
     pub lejit_expectation: Option<GeneratedLejitExpectationSpec>,
     pub bailouts: &'static [&'static str],
+    pub fixtures: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeApiDataPropertyManifestRow {
+    pub api: &'static str,
+    pub receiver: NativeApiReceiver,
+    pub property: &'static str,
+    pub kind: NativeApiKind,
+    pub authority: NativeApiAuthority,
+    pub data_property: GeneratedDataPropertySpec,
+    pub fixture_doc: GeneratedFixtureDocSpec,
     pub fixtures: &'static [&'static str],
 }
 
@@ -4802,6 +4863,710 @@ macro_rules! arraybuffer_lifecycle_row {
     };
 }
 
+pub const ARRAYBUFFER_CONSTRUCTOR: NativeApiManifestRow = NativeApiManifestRow {
+    api: "ArrayBuffer",
+    receiver: NativeApiReceiver::ArrayBuffer,
+    property: "ArrayBuffer",
+    kind: NativeApiKind::Constructor,
+    arity: 1,
+    args: &[NativeApiDomain::Number],
+    returns: &[NativeApiDomain::ArrayBuffer],
+    constructor: true,
+    authority: NativeApiAuthority::PureNonRetained,
+    override_guard: NativeApiOverrideGuard::MethodIdentityUnchanged,
+    slow_path: "rusty_js_runtime::intrinsics::ArrayBuffer",
+    fast_path: "None",
+    ihi: None,
+    registration:
+        crate::native_api_manifest_generated::array_buffer_constructor_generated_registration_spec(),
+    validation:
+        crate::native_api_manifest_generated::array_buffer_constructor_generated_validation_spec(),
+    fixture_doc: GeneratedFixtureDocSpec {
+        api: "ArrayBuffer",
+        cases: &[],
+    },
+    jit_ic: None,
+    lejit_expectation: None,
+    bailouts: &[
+        "plain-call",
+        "negative-byte-length",
+        "huge-byte-length",
+        "max-byte-length",
+    ],
+    fixtures: &[
+        "registration-descriptor",
+        "construct-only",
+        "length-coercion",
+        "resizable-options",
+        "consumer-ineligible",
+    ],
+};
+
+arraybuffer_lifecycle_row!(
+    ARRAYBUFFER_BYTE_LENGTH,
+    "ArrayBuffer.prototype.byteLength",
+    "byteLength",
+    NativeApiKind::Accessor,
+    0,
+    [],
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::
+        array_buffer_accessor_byte_length_generated_registration_spec(),
+    crate::native_api_manifest_generated::
+        array_buffer_accessor_byte_length_generated_validation_spec(),
+    ["receiver-not-arraybuffer"],
+    [
+        "accessor-descriptor",
+        "invalid-receiver",
+        "lifecycle-value",
+        "consumer-ineligible"
+    ]
+);
+
+arraybuffer_lifecycle_row!(
+    ARRAYBUFFER_MAX_BYTE_LENGTH,
+    "ArrayBuffer.prototype.maxByteLength",
+    "maxByteLength",
+    NativeApiKind::Accessor,
+    0,
+    [],
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::
+        array_buffer_accessor_max_byte_length_generated_registration_spec(),
+    crate::native_api_manifest_generated::
+        array_buffer_accessor_max_byte_length_generated_validation_spec(),
+    ["receiver-not-arraybuffer"],
+    [
+        "accessor-descriptor",
+        "invalid-receiver",
+        "lifecycle-value",
+        "consumer-ineligible"
+    ]
+);
+
+arraybuffer_lifecycle_row!(
+    ARRAYBUFFER_DETACHED,
+    "ArrayBuffer.prototype.detached",
+    "detached",
+    NativeApiKind::Accessor,
+    0,
+    [],
+    [NativeApiDomain::Boolean],
+    crate::native_api_manifest_generated::
+        array_buffer_accessor_detached_generated_registration_spec(),
+    crate::native_api_manifest_generated::
+        array_buffer_accessor_detached_generated_validation_spec(),
+    ["receiver-not-arraybuffer"],
+    [
+        "accessor-descriptor",
+        "invalid-receiver",
+        "lifecycle-value",
+        "consumer-ineligible"
+    ]
+);
+
+arraybuffer_lifecycle_row!(
+    ARRAYBUFFER_RESIZABLE,
+    "ArrayBuffer.prototype.resizable",
+    "resizable",
+    NativeApiKind::Accessor,
+    0,
+    [],
+    [NativeApiDomain::Boolean],
+    crate::native_api_manifest_generated::
+        array_buffer_accessor_resizable_generated_registration_spec(),
+    crate::native_api_manifest_generated::
+        array_buffer_accessor_resizable_generated_validation_spec(),
+    ["receiver-not-arraybuffer"],
+    [
+        "accessor-descriptor",
+        "invalid-receiver",
+        "lifecycle-value",
+        "consumer-ineligible"
+    ]
+);
+
+macro_rules! sharedarraybuffer_lifecycle_row {
+    (
+        $name:ident,
+        $api:expr,
+        $property:expr,
+        $kind:expr,
+        $arity:expr,
+        [$($arg:expr),* $(,)?],
+        [$($ret:expr),* $(,)?],
+        $constructor:expr,
+        $registration:expr,
+        $validation:expr,
+        [$($bailout:expr),* $(,)?],
+        [$($fixture:expr),* $(,)?]
+    ) => {
+        pub const $name: NativeApiManifestRow = NativeApiManifestRow {
+            api: $api,
+            receiver: NativeApiReceiver::SharedArrayBuffer,
+            property: $property,
+            kind: $kind,
+            arity: $arity,
+            args: &[$($arg),*],
+            returns: &[$($ret),*],
+            constructor: $constructor,
+            authority: NativeApiAuthority::PureNonRetained,
+            override_guard: NativeApiOverrideGuard::MethodIdentityUnchanged,
+            slow_path: $api,
+            fast_path: "None",
+            ihi: None,
+            registration: $registration,
+            validation: $validation,
+            fixture_doc: GeneratedFixtureDocSpec {
+                api: $api,
+                cases: &[],
+            },
+            jit_ic: None,
+            lejit_expectation: None,
+            bailouts: &[$($bailout),*],
+            fixtures: &[$($fixture),*],
+        };
+    };
+}
+
+sharedarraybuffer_lifecycle_row!(
+    SHAREDARRAYBUFFER_CONSTRUCTOR,
+    "SharedArrayBuffer",
+    "SharedArrayBuffer",
+    NativeApiKind::Constructor,
+    1,
+    [NativeApiDomain::Number],
+    [NativeApiDomain::SharedArrayBuffer],
+    true,
+    crate::native_api_manifest_generated::
+        shared_array_buffer_constructor_generated_registration_spec(),
+    crate::native_api_manifest_generated::
+        shared_array_buffer_constructor_generated_validation_spec(),
+    ["plain-call", "negative-byte-length", "huge-byte-length"],
+    [
+        "registration-descriptor",
+        "construct-only",
+        "length-coercion",
+        "non-transferable-policy",
+        "consumer-ineligible"
+    ]
+);
+
+sharedarraybuffer_lifecycle_row!(
+    SHAREDARRAYBUFFER_BYTE_LENGTH,
+    "SharedArrayBuffer.prototype.byteLength",
+    "byteLength",
+    NativeApiKind::Accessor,
+    0,
+    [],
+    [NativeApiDomain::Number],
+    false,
+    crate::native_api_manifest_generated::
+        shared_array_buffer_accessor_byte_length_generated_registration_spec(),
+    crate::native_api_manifest_generated::
+        shared_array_buffer_accessor_byte_length_generated_validation_spec(),
+    ["receiver-not-sharedarraybuffer"],
+    [
+        "accessor-descriptor",
+        "invalid-receiver",
+        "immutable-byte-length",
+        "consumer-ineligible"
+    ]
+);
+
+sharedarraybuffer_lifecycle_row!(
+    SHAREDARRAYBUFFER_SLICE,
+    "SharedArrayBuffer.prototype.slice",
+    "slice",
+    NativeApiKind::Method,
+    2,
+    [NativeApiDomain::Number, NativeApiDomain::Number],
+    [NativeApiDomain::SharedArrayBuffer],
+    false,
+    crate::native_api_manifest_generated::shared_array_buffer_slice_generated_registration_spec(),
+    crate::native_api_manifest_generated::shared_array_buffer_slice_generated_validation_spec(),
+    ["receiver-not-sharedarraybuffer", "index-coercion"],
+    [
+        "registration-descriptor",
+        "sharedarraybuffer-receiver",
+        "byte-window-copy",
+        "consumer-ineligible"
+    ]
+);
+
+macro_rules! date_row {
+    (
+        $name:ident,
+        $api:expr,
+        $property:expr,
+        $kind:expr,
+        $arity:expr,
+        [$($arg:expr),* $(,)?],
+        [$($ret:expr),* $(,)?],
+        $constructor:expr,
+        $authority:expr,
+        $registration:expr,
+        $validation:expr,
+        [$($bailout:expr),* $(,)?],
+        [$($fixture:expr),* $(,)?]
+    ) => {
+        pub const $name: NativeApiManifestRow = NativeApiManifestRow {
+            api: $api,
+            receiver: NativeApiReceiver::Date,
+            property: $property,
+            kind: $kind,
+            arity: $arity,
+            args: &[$($arg),*],
+            returns: &[$($ret),*],
+            constructor: $constructor,
+            authority: $authority,
+            override_guard: NativeApiOverrideGuard::MethodIdentityUnchanged,
+            slow_path: $api,
+            fast_path: "None",
+            ihi: None,
+            registration: $registration,
+            validation: $validation,
+            fixture_doc: GeneratedFixtureDocSpec {
+                api: $api,
+                cases: &[],
+            },
+            jit_ic: None,
+            lejit_expectation: None,
+            bailouts: &[$($bailout),*],
+            fixtures: &[$($fixture),*],
+        };
+    };
+}
+
+date_row!(
+    DATE_CONSTRUCTOR,
+    "Date",
+    "Date",
+    NativeApiKind::Constructor,
+    7,
+    [
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown
+    ],
+    [NativeApiDomain::Date],
+    true,
+    NativeApiAuthority::PureNonRetained,
+    crate::native_api_manifest_generated::date_constructor_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_constructor_generated_validation_spec(),
+    ["plain-call-string", "timeclip"],
+    [
+        "registration-descriptor",
+        "construct-vs-call",
+        "invalid-date",
+        "consumer-ineligible"
+    ]
+);
+
+date_row!(
+    DATE_NOW,
+    "Date.now",
+    "now",
+    NativeApiKind::StaticMethod,
+    0,
+    [],
+    [NativeApiDomain::Number],
+    false,
+    NativeApiAuthority::AmbientTime,
+    crate::native_api_manifest_generated::date_static_now_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_static_now_generated_validation_spec(),
+    ["wall-clock-authority"],
+    [
+        "registration-descriptor",
+        "wall-clock-domain",
+        "authority-boundary",
+        "consumer-ineligible"
+    ]
+);
+
+date_row!(
+    DATE_PARSE,
+    "Date.parse",
+    "parse",
+    NativeApiKind::StaticMethod,
+    1,
+    [NativeApiDomain::Unknown],
+    [NativeApiDomain::Number],
+    false,
+    NativeApiAuthority::PureNonRetained,
+    crate::native_api_manifest_generated::date_static_parse_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_static_parse_generated_validation_spec(),
+    ["parser-policy"],
+    [
+        "registration-descriptor",
+        "selected-iso",
+        "invalid-string",
+        "consumer-ineligible"
+    ]
+);
+
+date_row!(
+    DATE_UTC,
+    "Date.UTC",
+    "UTC",
+    NativeApiKind::StaticMethod,
+    7,
+    [
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown
+    ],
+    [NativeApiDomain::Number],
+    false,
+    NativeApiAuthority::PureNonRetained,
+    crate::native_api_manifest_generated::date_static_utc_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_static_utc_generated_validation_spec(),
+    ["timeclip"],
+    [
+        "registration-descriptor",
+        "epoch-fields",
+        "timeclip-boundary",
+        "consumer-ineligible"
+    ]
+);
+
+date_row!(
+    DATE_GET_TIME,
+    "Date.prototype.getTime",
+    "getTime",
+    NativeApiKind::Method,
+    0,
+    [],
+    [NativeApiDomain::Number],
+    false,
+    NativeApiAuthority::PureNonRetained,
+    crate::native_api_manifest_generated::date_get_time_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_time_generated_validation_spec(),
+    ["receiver-not-date"],
+    [
+        "registration-descriptor",
+        "timevalue-read",
+        "invalid-date",
+        "consumer-ineligible"
+    ]
+);
+
+date_row!(
+    DATE_VALUE_OF,
+    "Date.prototype.valueOf",
+    "valueOf",
+    NativeApiKind::Method,
+    0,
+    [],
+    [NativeApiDomain::Number],
+    false,
+    NativeApiAuthority::PureNonRetained,
+    crate::native_api_manifest_generated::date_value_of_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_value_of_generated_validation_spec(),
+    ["receiver-not-date"],
+    [
+        "registration-descriptor",
+        "timevalue-read",
+        "invalid-date",
+        "consumer-ineligible"
+    ]
+);
+
+date_row!(
+    DATE_TO_ISO_STRING,
+    "Date.prototype.toISOString",
+    "toISOString",
+    NativeApiKind::Method,
+    0,
+    [],
+    [NativeApiDomain::String],
+    false,
+    NativeApiAuthority::PureNonRetained,
+    crate::native_api_manifest_generated::date_to_isostring_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_to_isostring_generated_validation_spec(),
+    ["receiver-not-date", "invalid-date-rangeerror"],
+    [
+        "registration-descriptor",
+        "epoch-iso",
+        "invalid-date",
+        "consumer-ineligible"
+    ]
+);
+
+date_row!(
+    DATE_TO_JSON,
+    "Date.prototype.toJSON",
+    "toJSON",
+    NativeApiKind::Method,
+    1,
+    [NativeApiDomain::Unknown],
+    [NativeApiDomain::String, NativeApiDomain::Null],
+    false,
+    NativeApiAuthority::PureNonRetained,
+    crate::native_api_manifest_generated::date_to_json_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_to_json_generated_validation_spec(),
+    ["receiver-not-date"],
+    [
+        "registration-descriptor",
+        "epoch-json",
+        "invalid-date-null",
+        "consumer-ineligible"
+    ]
+);
+
+date_row!(
+    DATE_TO_UTC_STRING,
+    "Date.prototype.toUTCString",
+    "toUTCString",
+    NativeApiKind::Method,
+    0,
+    [],
+    [NativeApiDomain::String],
+    false,
+    NativeApiAuthority::PureNonRetained,
+    crate::native_api_manifest_generated::date_to_utcstring_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_to_utcstring_generated_validation_spec(),
+    ["receiver-not-date"],
+    [
+        "registration-descriptor",
+        "epoch-utc-string",
+        "invalid-date",
+        "consumer-ineligible"
+    ]
+);
+
+macro_rules! date_utc_getter_row {
+    ($name:ident, $api:expr, $property:expr, $registration:expr, $validation:expr) => {
+        date_row!(
+            $name,
+            $api,
+            $property,
+            NativeApiKind::Method,
+            0,
+            [],
+            [NativeApiDomain::Number],
+            false,
+            NativeApiAuthority::PureNonRetained,
+            $registration,
+            $validation,
+            ["receiver-not-date"],
+            [
+                "registration-descriptor",
+                "utc-field",
+                "invalid-date",
+                "consumer-ineligible"
+            ]
+        );
+    };
+}
+
+date_utc_getter_row!(
+    DATE_GET_UTC_FULL_YEAR,
+    "Date.prototype.getUTCFullYear",
+    "getUTCFullYear",
+    crate::native_api_manifest_generated::date_get_utcfull_year_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_utcfull_year_generated_validation_spec()
+);
+
+date_utc_getter_row!(
+    DATE_GET_UTC_MONTH,
+    "Date.prototype.getUTCMonth",
+    "getUTCMonth",
+    crate::native_api_manifest_generated::date_get_utcmonth_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_utcmonth_generated_validation_spec()
+);
+
+date_utc_getter_row!(
+    DATE_GET_UTC_DATE,
+    "Date.prototype.getUTCDate",
+    "getUTCDate",
+    crate::native_api_manifest_generated::date_get_utcdate_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_utcdate_generated_validation_spec()
+);
+
+date_utc_getter_row!(
+    DATE_GET_UTC_DAY,
+    "Date.prototype.getUTCDay",
+    "getUTCDay",
+    crate::native_api_manifest_generated::date_get_utcday_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_utcday_generated_validation_spec()
+);
+
+date_utc_getter_row!(
+    DATE_GET_UTC_HOURS,
+    "Date.prototype.getUTCHours",
+    "getUTCHours",
+    crate::native_api_manifest_generated::date_get_utchours_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_utchours_generated_validation_spec()
+);
+
+date_utc_getter_row!(
+    DATE_GET_UTC_MINUTES,
+    "Date.prototype.getUTCMinutes",
+    "getUTCMinutes",
+    crate::native_api_manifest_generated::date_get_utcminutes_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_utcminutes_generated_validation_spec()
+);
+
+date_utc_getter_row!(
+    DATE_GET_UTC_SECONDS,
+    "Date.prototype.getUTCSeconds",
+    "getUTCSeconds",
+    crate::native_api_manifest_generated::date_get_utcseconds_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_utcseconds_generated_validation_spec()
+);
+
+date_utc_getter_row!(
+    DATE_GET_UTC_MILLISECONDS,
+    "Date.prototype.getUTCMilliseconds",
+    "getUTCMilliseconds",
+    crate::native_api_manifest_generated::date_get_utcmilliseconds_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_get_utcmilliseconds_generated_validation_spec()
+);
+
+macro_rules! date_setter_row {
+    (
+        $name:ident,
+        $api:expr,
+        $property:expr,
+        $arity:expr,
+        [$($arg:expr),* $(,)?],
+        $argument_shape:expr,
+        $registration:expr,
+        $validation:expr
+    ) => {
+        date_row!(
+            $name,
+            $api,
+            $property,
+            NativeApiKind::Method,
+            $arity,
+            [$($arg),*],
+            [NativeApiDomain::Number],
+            false,
+            NativeApiAuthority::PureNonRetained,
+            $registration,
+            $validation,
+            ["receiver-not-date", "timeclip"],
+            [
+                "registration-descriptor",
+                "mutation-return",
+                "invalidating-nan",
+                "consumer-ineligible"
+            ]
+        );
+    };
+}
+
+date_setter_row!(
+    DATE_SET_TIME,
+    "Date.prototype.setTime",
+    "setTime",
+    1,
+    [NativeApiDomain::Unknown],
+    "date-set-timevalue",
+    crate::native_api_manifest_generated::date_set_time_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_set_time_generated_validation_spec()
+);
+
+date_setter_row!(
+    DATE_SET_UTC_FULL_YEAR,
+    "Date.prototype.setUTCFullYear",
+    "setUTCFullYear",
+    3,
+    [
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown
+    ],
+    "date-utc-field-set",
+    crate::native_api_manifest_generated::date_set_utcfull_year_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_set_utcfull_year_generated_validation_spec()
+);
+
+date_setter_row!(
+    DATE_SET_UTC_MONTH,
+    "Date.prototype.setUTCMonth",
+    "setUTCMonth",
+    2,
+    [NativeApiDomain::Unknown, NativeApiDomain::Unknown],
+    "date-utc-field-set",
+    crate::native_api_manifest_generated::date_set_utcmonth_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_set_utcmonth_generated_validation_spec()
+);
+
+date_setter_row!(
+    DATE_SET_UTC_DATE,
+    "Date.prototype.setUTCDate",
+    "setUTCDate",
+    1,
+    [NativeApiDomain::Unknown],
+    "date-utc-field-set",
+    crate::native_api_manifest_generated::date_set_utcdate_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_set_utcdate_generated_validation_spec()
+);
+
+date_setter_row!(
+    DATE_SET_UTC_HOURS,
+    "Date.prototype.setUTCHours",
+    "setUTCHours",
+    4,
+    [
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown
+    ],
+    "date-utc-field-set",
+    crate::native_api_manifest_generated::date_set_utchours_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_set_utchours_generated_validation_spec()
+);
+
+date_setter_row!(
+    DATE_SET_UTC_MINUTES,
+    "Date.prototype.setUTCMinutes",
+    "setUTCMinutes",
+    3,
+    [
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown,
+        NativeApiDomain::Unknown
+    ],
+    "date-utc-field-set",
+    crate::native_api_manifest_generated::date_set_utcminutes_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_set_utcminutes_generated_validation_spec()
+);
+
+date_setter_row!(
+    DATE_SET_UTC_SECONDS,
+    "Date.prototype.setUTCSeconds",
+    "setUTCSeconds",
+    2,
+    [NativeApiDomain::Unknown, NativeApiDomain::Unknown],
+    "date-utc-field-set",
+    crate::native_api_manifest_generated::date_set_utcseconds_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_set_utcseconds_generated_validation_spec()
+);
+
+date_setter_row!(
+    DATE_SET_UTC_MILLISECONDS,
+    "Date.prototype.setUTCMilliseconds",
+    "setUTCMilliseconds",
+    1,
+    [NativeApiDomain::Unknown],
+    "date-utc-field-set",
+    crate::native_api_manifest_generated::date_set_utcmilliseconds_generated_registration_spec(),
+    crate::native_api_manifest_generated::date_set_utcmilliseconds_generated_validation_spec()
+);
+
 arraybuffer_lifecycle_row!(
     ARRAYBUFFER_IS_VIEW,
     "ArrayBuffer.isView",
@@ -4915,6 +5680,609 @@ arraybuffer_lifecycle_row!(
         "fixed-length-result",
         "consumer-ineligible"
     ]
+);
+
+macro_rules! math_static_row {
+    (
+        $name:ident,
+        $api:literal,
+        $property:literal,
+        $arity:literal,
+        [$($arg:expr),* $(,)?],
+        $registration:expr,
+        $validation:expr,
+        [$($bailout:literal),* $(,)?],
+        [$($fixture:literal),* $(,)?]
+    ) => {
+        pub const $name: NativeApiManifestRow = NativeApiManifestRow {
+            api: $api,
+            receiver: NativeApiReceiver::Math,
+            property: $property,
+            kind: NativeApiKind::StaticMethod,
+            arity: $arity,
+            args: &[$($arg),*],
+            returns: &[NativeApiDomain::Number],
+            constructor: false,
+            authority: NativeApiAuthority::PureNonRetained,
+            override_guard: NativeApiOverrideGuard::MethodIdentityUnchanged,
+            slow_path: "generated Math static method",
+            fast_path: "None",
+            ihi: None,
+            registration: $registration,
+            validation: $validation,
+            fixture_doc: GeneratedFixtureDocSpec {
+                api: $api,
+                cases: &[],
+            },
+            jit_ic: None,
+            lejit_expectation: None,
+            bailouts: &[$($bailout),*],
+            fixtures: &[$($fixture),*],
+        };
+    };
+}
+
+math_static_row!(
+    MATH_ABS,
+    "Math.abs",
+    "abs",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_abs_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_abs_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_FLOOR,
+    "Math.floor",
+    "floor",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_floor_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_floor_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_CEIL,
+    "Math.ceil",
+    "ceil",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_ceil_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_ceil_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_TRUNC,
+    "Math.trunc",
+    "trunc",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_trunc_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_trunc_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_ROUND,
+    "Math.round",
+    "round",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_round_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_round_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_SIGN,
+    "Math.sign",
+    "sign",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_sign_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_sign_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_SQRT,
+    "Math.sqrt",
+    "sqrt",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_sqrt_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_sqrt_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_MAX,
+    "Math.max",
+    "max",
+    2,
+    [NativeApiDomain::Number, NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_max_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_max_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "variadic-to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_MIN,
+    "Math.min",
+    "min",
+    2,
+    [NativeApiDomain::Number, NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_min_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_min_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "variadic-to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_POW,
+    "Math.pow",
+    "pow",
+    2,
+    [NativeApiDomain::Number, NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_pow_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_pow_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "binary-to-number-edge",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_IMUL,
+    "Math.imul",
+    "imul",
+    2,
+    [NativeApiDomain::Number, NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_imul_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_imul_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-int32-projection",
+        "wrapping-multiply",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_CLZ32,
+    "Math.clz32",
+    "clz32",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_clz32_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_clz32_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "to-uint32-projection",
+        "leading-zero-count",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_FROUND,
+    "Math.fround",
+    "fround",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_fround_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_fround_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "float32-projection",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_F16ROUND,
+    "Math.f16round",
+    "f16round",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_f16round_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_f16round_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "half-float-projection",
+        "signed-zero-nan-infinity",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_CBRT,
+    "Math.cbrt",
+    "cbrt",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_cbrt_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_cbrt_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_EXP,
+    "Math.exp",
+    "exp",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_exp_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_exp_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_LOG10,
+    "Math.log10",
+    "log10",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_log10_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_log10_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_SIN,
+    "Math.sin",
+    "sin",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_sin_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_sin_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_COS,
+    "Math.cos",
+    "cos",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_cos_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_cos_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_ATAN2,
+    "Math.atan2",
+    "atan2",
+    2,
+    [NativeApiDomain::Number, NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_atan2_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_atan2_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_HYPOT,
+    "Math.hypot",
+    "hypot",
+    2,
+    [NativeApiDomain::Number, NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_hypot_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_hypot_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "scaled-subnormal-hypot",
+        "hex-f64-edge-values",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_COSH,
+    "Math.cosh",
+    "cosh",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_cosh_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_cosh_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_TANH,
+    "Math.tanh",
+    "tanh",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_tanh_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_tanh_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+math_static_row!(
+    MATH_ASINH,
+    "Math.asinh",
+    "asinh",
+    1,
+    [NativeApiDomain::Number],
+    crate::native_api_manifest_generated::math_static_asinh_generated_registration_spec(),
+    crate::native_api_manifest_generated::math_static_asinh_generated_validation_spec(),
+    ["symbol-to-number", "bigint-to-number", "method-overridden"],
+    [
+        "descriptor-shape",
+        "hex-f64-edge-values",
+        "override-slow-path",
+        "consumer-ineligible"
+    ]
+);
+
+pub const MATH_RANDOM: NativeApiManifestRow = NativeApiManifestRow {
+    api: "Math.random",
+    receiver: NativeApiReceiver::Math,
+    property: "random",
+    kind: NativeApiKind::StaticMethod,
+    arity: 0,
+    args: &[],
+    returns: &[NativeApiDomain::Number],
+    constructor: false,
+    authority: NativeApiAuthority::AmbientEntropy,
+    override_guard: NativeApiOverrideGuard::MethodIdentityUnchanged,
+    slow_path: "generated::math_random",
+    fast_path: "None",
+    ihi: None,
+    registration:
+        crate::native_api_manifest_generated::math_static_random_generated_registration_spec(),
+    validation: crate::native_api_manifest_generated::math_static_random_generated_validation_spec(
+    ),
+    fixture_doc: GeneratedFixtureDocSpec {
+        api: "Math.random",
+        cases: &[],
+    },
+    jit_ic: None,
+    lejit_expectation: None,
+    bailouts: &["method-overridden", "time-travel-deterministic-rng"],
+    fixtures: &[
+        "descriptor-shape",
+        "range-domain",
+        "ignored-extra-args",
+        "runtime-local-entropy-state",
+        "time-travel-deterministic-seed",
+        "consumer-ineligible",
+    ],
+};
+
+macro_rules! math_data_property_row {
+    ($name:ident, $api:literal, $property:literal, $spec:expr, [$($fixture:literal),* $(,)?]) => {
+        pub const $name: NativeApiDataPropertyManifestRow = NativeApiDataPropertyManifestRow {
+            api: $api,
+            receiver: NativeApiReceiver::Math,
+            property: $property,
+            kind: NativeApiKind::DataProperty,
+            authority: NativeApiAuthority::PureNonRetained,
+            data_property: $spec,
+            fixture_doc: GeneratedFixtureDocSpec {
+                api: $api,
+                cases: &[
+                    GeneratedFixtureDocCase {
+                        id: "descriptor-shape",
+                        surface: "runtime registration",
+                        expectation: "Math data property descriptor matches the selected Node oracle",
+                    },
+                    GeneratedFixtureDocCase {
+                        id: "value-witness",
+                        surface: "runtime value",
+                        expectation: "Math data property value matches the selected Node oracle",
+                    },
+                    GeneratedFixtureDocCase {
+                        id: "consumer-ineligible",
+                        surface: "generated consumers",
+                        expectation: "data properties emit no call validation, IHI, JIT, LeJIT, or CruftScript callable facts",
+                    },
+                ],
+            },
+            fixtures: &[$($fixture),*],
+        };
+    };
+}
+
+math_data_property_row!(
+    MATH_DATA_E,
+    "Math.E",
+    "E",
+    crate::native_api_manifest_generated::math_data_e_generated_data_property_spec(),
+    ["descriptor-shape", "f64-value-bits", "consumer-ineligible"]
+);
+
+math_data_property_row!(
+    MATH_DATA_LN10,
+    "Math.LN10",
+    "LN10",
+    crate::native_api_manifest_generated::math_data_ln10_generated_data_property_spec(),
+    ["descriptor-shape", "f64-value-bits", "consumer-ineligible"]
+);
+
+math_data_property_row!(
+    MATH_DATA_LN2,
+    "Math.LN2",
+    "LN2",
+    crate::native_api_manifest_generated::math_data_ln2_generated_data_property_spec(),
+    ["descriptor-shape", "f64-value-bits", "consumer-ineligible"]
+);
+
+math_data_property_row!(
+    MATH_DATA_LOG10E,
+    "Math.LOG10E",
+    "LOG10E",
+    crate::native_api_manifest_generated::math_data_log10_e_generated_data_property_spec(),
+    ["descriptor-shape", "f64-value-bits", "consumer-ineligible"]
+);
+
+math_data_property_row!(
+    MATH_DATA_LOG2E,
+    "Math.LOG2E",
+    "LOG2E",
+    crate::native_api_manifest_generated::math_data_log2_e_generated_data_property_spec(),
+    ["descriptor-shape", "f64-value-bits", "consumer-ineligible"]
+);
+
+math_data_property_row!(
+    MATH_DATA_PI,
+    "Math.PI",
+    "PI",
+    crate::native_api_manifest_generated::math_data_pi_generated_data_property_spec(),
+    ["descriptor-shape", "f64-value-bits", "consumer-ineligible"]
+);
+
+math_data_property_row!(
+    MATH_DATA_SQRT1_2,
+    "Math.SQRT1_2",
+    "SQRT1_2",
+    crate::native_api_manifest_generated::math_data_sqrt1_2_generated_data_property_spec(),
+    ["descriptor-shape", "f64-value-bits", "consumer-ineligible"]
+);
+
+math_data_property_row!(
+    MATH_DATA_SQRT2,
+    "Math.SQRT2",
+    "SQRT2",
+    crate::native_api_manifest_generated::math_data_sqrt2_generated_data_property_spec(),
+    ["descriptor-shape", "f64-value-bits", "consumer-ineligible"]
+);
+
+math_data_property_row!(
+    MATH_DATA_TO_STRING_TAG,
+    "Math[Symbol.toStringTag]",
+    "Symbol.toStringTag",
+    crate::native_api_manifest_generated::math_data_symbol_to_string_tag_generated_data_property_spec(),
+    ["descriptor-shape", "string-value", "consumer-ineligible"]
 );
 
 pub const MANIFEST_ROWS: &[NativeApiManifestRow] = &[
@@ -5075,11 +6443,81 @@ pub const MANIFEST_ROWS: &[NativeApiManifestRow] = &[
     TYPEDARRAY_SUBARRAY,
     TYPEDARRAY_TO_REVERSED,
     TYPEDARRAY_TO_SORTED,
+    ARRAYBUFFER_CONSTRUCTOR,
+    ARRAYBUFFER_BYTE_LENGTH,
+    ARRAYBUFFER_MAX_BYTE_LENGTH,
+    ARRAYBUFFER_DETACHED,
+    ARRAYBUFFER_RESIZABLE,
+    SHAREDARRAYBUFFER_CONSTRUCTOR,
+    SHAREDARRAYBUFFER_BYTE_LENGTH,
+    SHAREDARRAYBUFFER_SLICE,
+    DATE_CONSTRUCTOR,
+    DATE_NOW,
+    DATE_PARSE,
+    DATE_UTC,
+    DATE_GET_TIME,
+    DATE_VALUE_OF,
+    DATE_TO_ISO_STRING,
+    DATE_TO_JSON,
+    DATE_TO_UTC_STRING,
+    DATE_GET_UTC_FULL_YEAR,
+    DATE_GET_UTC_MONTH,
+    DATE_GET_UTC_DATE,
+    DATE_GET_UTC_DAY,
+    DATE_GET_UTC_HOURS,
+    DATE_GET_UTC_MINUTES,
+    DATE_GET_UTC_SECONDS,
+    DATE_GET_UTC_MILLISECONDS,
+    DATE_SET_TIME,
+    DATE_SET_UTC_FULL_YEAR,
+    DATE_SET_UTC_MONTH,
+    DATE_SET_UTC_DATE,
+    DATE_SET_UTC_HOURS,
+    DATE_SET_UTC_MINUTES,
+    DATE_SET_UTC_SECONDS,
+    DATE_SET_UTC_MILLISECONDS,
     ARRAYBUFFER_IS_VIEW,
     ARRAYBUFFER_SLICE,
     ARRAYBUFFER_RESIZE,
     ARRAYBUFFER_TRANSFER,
     ARRAYBUFFER_TRANSFER_TO_FIXED_LENGTH,
+    MATH_ABS,
+    MATH_FLOOR,
+    MATH_CEIL,
+    MATH_TRUNC,
+    MATH_ROUND,
+    MATH_SIGN,
+    MATH_SQRT,
+    MATH_MAX,
+    MATH_MIN,
+    MATH_POW,
+    MATH_IMUL,
+    MATH_CLZ32,
+    MATH_FROUND,
+    MATH_F16ROUND,
+    MATH_CBRT,
+    MATH_EXP,
+    MATH_LOG10,
+    MATH_SIN,
+    MATH_COS,
+    MATH_ATAN2,
+    MATH_HYPOT,
+    MATH_COSH,
+    MATH_TANH,
+    MATH_ASINH,
+    MATH_RANDOM,
+];
+
+pub const DATA_PROPERTY_MANIFEST_ROWS: &[NativeApiDataPropertyManifestRow] = &[
+    MATH_DATA_E,
+    MATH_DATA_LN10,
+    MATH_DATA_LN2,
+    MATH_DATA_LOG10E,
+    MATH_DATA_LOG2E,
+    MATH_DATA_PI,
+    MATH_DATA_SQRT1_2,
+    MATH_DATA_SQRT2,
+    MATH_DATA_TO_STRING_TAG,
 ];
 
 pub const fn string_char_code_at_generated_ihi_spec() -> GeneratedIhiSpec {
@@ -5122,6 +6560,29 @@ mod tests {
 
     fn string_value(s: &str) -> Value {
         Value::String(Rc::new(crate::value::JsString::from(s)))
+    }
+
+    fn generated_jit_receiver_kind(receiver: &str) -> Option<rusty_js_jit::ic_table::ReceiverKind> {
+        match receiver {
+            "String" => Some(rusty_js_jit::ic_table::ReceiverKind::String),
+            "Array" => Some(rusty_js_jit::ic_table::ReceiverKind::Array),
+            "Number" => Some(rusty_js_jit::ic_table::ReceiverKind::Number),
+            "Buffer" => Some(rusty_js_jit::ic_table::ReceiverKind::Buffer),
+            _ => None,
+        }
+    }
+
+    fn generated_jit_entry_kind(spec: GeneratedJitIcSpec) -> rusty_js_jit::ic_table::IcEntryKind {
+        match spec.kind {
+            "MethodCall" => rusty_js_jit::ic_table::IcEntryKind::MethodCall {
+                arity: spec.arity.expect("MethodCall JIT IC arity"),
+            },
+            "PropertyGet" => {
+                assert!(spec.arity.is_none());
+                rusty_js_jit::ic_table::IcEntryKind::PropertyGet
+            }
+            other => panic!("unknown generated JIT IC kind {other}"),
+        }
     }
 
     #[test]
@@ -5374,6 +6835,195 @@ mod tests {
         assert_eq!(consumed.return_domain, generated.return_domain);
         assert_eq!(consumed.override_guard, generated.override_guard);
         assert_eq!(consumed.deopt_bailouts, generated.deopt_bailouts);
+    }
+
+    #[test]
+    fn manifest_ihi_rows_match_live_interp_table() {
+        let mut manifest_ihi_rows = 0usize;
+
+        for row in MANIFEST_ROWS {
+            let Some(generated) = row.ihi else {
+                continue;
+            };
+            manifest_ihi_rows += 1;
+
+            assert_eq!(
+                generated.key, row.property,
+                "{} generated IHI key must match manifest property",
+                row.api
+            );
+            assert_eq!(
+                generated.arity,
+                Some(row.arity),
+                "{} generated IHI arity must match manifest arity",
+                row.api
+            );
+            assert_eq!(
+                generated.fast_fn,
+                row.fast_path.rsplit("::").next().unwrap(),
+                "{} generated IHI fast function must match manifest fast path",
+                row.api
+            );
+
+            let live = crate::interp_ic_table::lookup(
+                generated.key,
+                generated.receiver,
+                generated.arity.expect("method-call IHI arity"),
+            )
+            .unwrap_or_else(|| panic!("{} generated IHI row missing live table entry", row.api));
+
+            assert_eq!(live.key, generated.key, "{} live IHI key drifted", row.api);
+            assert_eq!(
+                live.receiver, generated.receiver,
+                "{} live IHI receiver drifted",
+                row.api
+            );
+            assert_eq!(
+                live.arity, generated.arity,
+                "{} live IHI arity drifted",
+                row.api
+            );
+            assert_eq!(
+                live.cached_id_field, generated.cached_id_field,
+                "{} live IHI cached ObjectId field drifted",
+                row.api
+            );
+        }
+
+        assert_eq!(
+            manifest_ihi_rows, 45,
+            "native API manifest IHI fan-out cardinality changed; update the fanout audit"
+        );
+    }
+
+    #[test]
+    fn manifest_jit_rows_match_live_jit_table() {
+        let mut manifest_jit_rows = 0usize;
+
+        for row in MANIFEST_ROWS {
+            let Some(generated) = row.jit_ic else {
+                continue;
+            };
+            manifest_jit_rows += 1;
+
+            assert_eq!(
+                generated.key, row.property,
+                "{} generated JIT IC key must match manifest property",
+                row.api
+            );
+            let expected_receiver = generated_jit_receiver_kind(generated.receiver)
+                .unwrap_or_else(|| panic!("{} unknown generated JIT receiver", row.api));
+            let expected_kind = generated_jit_entry_kind(generated);
+
+            let live = rusty_js_jit::ic_table::IC_TABLE
+                .iter()
+                .find(|entry| {
+                    entry.key == generated.key
+                        && entry.receiver == expected_receiver
+                        && entry.kind == expected_kind
+                        && entry.extern_name == generated.extern_name
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} generated JIT IC row missing exact live IC_TABLE entry",
+                        row.api
+                    )
+                });
+
+            assert_eq!(
+                live.receiver, expected_receiver,
+                "{} live JIT IC receiver drifted",
+                row.api
+            );
+            assert_eq!(
+                live.kind, expected_kind,
+                "{} live JIT IC kind/arity drifted",
+                row.api
+            );
+            assert_eq!(
+                live.extern_name, generated.extern_name,
+                "{} live JIT IC extern drifted",
+                row.api
+            );
+        }
+
+        assert_eq!(
+            manifest_jit_rows, 13,
+            "native API manifest JIT IC fan-out cardinality changed; update the fanout audit"
+        );
+    }
+
+    #[test]
+    fn manifest_lejit_rows_match_live_expectation_metadata() {
+        let mut manifest_lejit_rows = 0usize;
+
+        for row in MANIFEST_ROWS {
+            let Some(generated) = row.lejit_expectation else {
+                continue;
+            };
+            manifest_lejit_rows += 1;
+
+            let live = rusty_js_jit::ic_table::IC_TABLE
+                .iter()
+                .find(|entry| {
+                    rusty_js_jit::ic_table::expectation_metadata_for_entry(entry)
+                        .is_some_and(|metadata| metadata.key == generated.key)
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} generated LeJIT expectation missing live IC metadata",
+                        row.api
+                    )
+                });
+            let consumed = rusty_js_jit::ic_table::expectation_metadata_for_entry(live)
+                .expect("live LeJIT expectation metadata");
+
+            assert_eq!(
+                consumed.receiver, generated.receiver,
+                "{} live LeJIT receiver drifted",
+                row.api
+            );
+            assert_eq!(
+                consumed.kind, generated.kind,
+                "{} live LeJIT kind drifted",
+                row.api
+            );
+            assert_eq!(
+                consumed.arity, generated.arity,
+                "{} live LeJIT arity drifted",
+                row.api
+            );
+            assert_eq!(
+                consumed.extern_name, generated.extern_name,
+                "{} live LeJIT extern drifted",
+                row.api
+            );
+            assert_eq!(
+                consumed.arg_domains, generated.arg_domains,
+                "{} live LeJIT argument domain drifted",
+                row.api
+            );
+            assert_eq!(
+                consumed.return_domain, generated.return_domain,
+                "{} live LeJIT return domain drifted",
+                row.api
+            );
+            assert_eq!(
+                consumed.override_guard, generated.override_guard,
+                "{} live LeJIT override guard drifted",
+                row.api
+            );
+            assert_eq!(
+                consumed.deopt_bailouts, generated.deopt_bailouts,
+                "{} live LeJIT bailout list drifted",
+                row.api
+            );
+        }
+
+        assert_eq!(
+            manifest_lejit_rows, 1,
+            "native API manifest LeJIT fan-out cardinality changed; update the fanout audit"
+        );
     }
 
     #[test]
@@ -5806,10 +7456,8 @@ mod tests {
         );
         assert_eq!(
             crate::native_api_manifest_generated::
-                string_code_point_at_generated_cruftscript_stdlib_signature_spec()
-                .expect("String.prototype.codePointAt must have generated CruftScript facts")
-                .returns,
-            &["Number", "Undefined"]
+                string_code_point_at_generated_cruftscript_stdlib_signature_spec(),
+            None
         );
     }
 
@@ -5897,10 +7545,8 @@ mod tests {
         assert!(BUFFER_WRITE_INT8.validation.signed);
         assert_eq!(
             crate::native_api_manifest_generated::
-                buffer_write_uint8_generated_cruftscript_stdlib_signature_spec()
-                .expect("Buffer.prototype.writeUInt8 must have generated CruftScript facts")
-                .boundary_safe,
-            false
+                buffer_write_uint8_generated_cruftscript_stdlib_signature_spec(),
+            None
         );
     }
 
@@ -6724,7 +8370,7 @@ mod tests {
         );
         assert_eq!(
             actual,
-            r#"{"shape":[["copy",4,true,true,true,true,true,false,false],["fill",4,true,true,true,true,true,false,false],["slice",2,true,true,true,true,true,false,false],["subarray",2,true,true,true,true,true,false,false]],"results":[[3,0,99,100,101],[3,0,1,2,3],["TypeError",null],[true,1,1,1,1],[true,0,97,98,97,98],[255,255,255,255],["TypeError","ERR_UNKNOWN_ENCODING"],[true,[9,3],[1,9,3,4]],[true,[2,8],[1,2,8,4]],2],"construct":["TypeError","TypeError","TypeError","TypeError"]}"#
+            r#"{"shape":[["copy",4,true,true,true,true,true,false,false],["fill",4,true,true,true,true,true,false,false],["slice",2,true,true,true,true,true,false,false],["subarray",2,true,true,true,true,true,false,false]],"results":[[3,0,99,100,101],[3,0,1,2,3],["TypeError","ERR_INVALID_ARG_TYPE"],[true,1,1,1,1],[true,0,97,98,97,98],[255,255,255,255],["TypeError","ERR_UNKNOWN_ENCODING"],[true,[9,3],[1,9,3,4]],[true,[2,8],[1,2,8,4]],2],"construct":["TypeError","TypeError","TypeError","TypeError"]}"#
         );
     }
 
@@ -6818,7 +8464,7 @@ mod tests {
         );
         assert_eq!(
             actual,
-            r#"{"shape":[["alloc",3,true,true,true,true,true,false,false],["allocUnsafe",1,true,true,true,true,true,false,false],["allocUnsafeSlow",1,true,true,true,true,true,false,false],["concat",2,true,true,true,true,true,false,false],["isBuffer",1,true,true,true,true,true,false,false],["of",0,true,true,true,false,null,null,null],["from",3,true,true,true,true,true,false,false]],"results":[[0,0,0,0],[97,98,97,98,97],[255,255,255,255],["TypeError","ERR_UNKNOWN_ENCODING"],["RangeError",null],["TypeError",null],3,["RangeError",null],3,[1,2,3],[1,2,3],[1,0,0],["TypeError",null],[true,false,false],[1,255,3],[1,255,3],[2,4],[[9,3],[1,9,3,4]],[5,6],["TypeError","ERR_INVALID_ARG_TYPE"],["TypeError","ERR_INVALID_ARG_TYPE"],[0,0,0],[104,105],["TypeError","ERR_INVALID_ARG_TYPE"]]}"#
+            r#"{"shape":[["alloc",3,true,true,true,true,true,false,false],["allocUnsafe",1,true,true,true,true,true,false,false],["allocUnsafeSlow",1,true,true,true,true,true,false,false],["concat",2,true,true,true,true,true,false,false],["isBuffer",1,true,true,true,true,true,false,false],["of",0,true,true,true,false,null,null,null],["from",3,true,true,true,true,true,false,false]],"results":[[0,0,0,0],[97,98,97,98,97],[255,255,255,255],["TypeError","ERR_UNKNOWN_ENCODING"],["RangeError","ERR_OUT_OF_RANGE"],["TypeError","ERR_INVALID_ARG_TYPE"],3,["RangeError","ERR_OUT_OF_RANGE"],3,[1,2,3],[1,2,3],[1,0,0],["TypeError","ERR_INVALID_ARG_TYPE"],[true,false,false],[1,255,3],[1,255,3],[2,4],[[9,3],[1,9,3,4]],[5,6],["TypeError","ERR_INVALID_ARG_TYPE"],["TypeError","ERR_INVALID_ARG_TYPE"],[0,0,0],[104,105],["TypeError","ERR_INVALID_ARG_TYPE"]]}"#
         );
     }
 
@@ -9674,7 +11320,367 @@ mod tests {
     }
 
     #[test]
+    fn date_constructor_static_manifest_rows_are_generated_checked_and_fast_path_ineligible() {
+        assert_eq!(DATE_CONSTRUCTOR.receiver, NativeApiReceiver::Date);
+        assert_eq!(DATE_CONSTRUCTOR.kind, NativeApiKind::Constructor);
+        assert_eq!(DATE_CONSTRUCTOR.arity, 7);
+        assert_eq!(DATE_CONSTRUCTOR.registration.property, "Date");
+        assert_eq!(DATE_CONSTRUCTOR.registration.length, 7);
+        assert_eq!(DATE_CONSTRUCTOR.registration.writable, true);
+        assert_eq!(DATE_CONSTRUCTOR.registration.enumerable, false);
+        assert_eq!(DATE_CONSTRUCTOR.registration.configurable, true);
+        assert_eq!(DATE_CONSTRUCTOR.registration.constructor, true);
+        assert_eq!(DATE_CONSTRUCTOR.registration.function_prototype, true);
+        assert_eq!(
+            DATE_CONSTRUCTOR.validation.receiver,
+            NativeApiReceiver::Date
+        );
+        assert_eq!(
+            DATE_CONSTRUCTOR.validation.receiver_semantics,
+            "date-constructor"
+        );
+        assert_eq!(DATE_CONSTRUCTOR.returns, &[NativeApiDomain::Date]);
+        assert!(DATE_CONSTRUCTOR.ihi.is_none());
+        assert!(DATE_CONSTRUCTOR.jit_ic.is_none());
+        assert!(DATE_CONSTRUCTOR.lejit_expectation.is_none());
+        assert!(DATE_CONSTRUCTOR.fixtures.contains(&"construct-vs-call"));
+        assert!(MANIFEST_ROWS
+            .iter()
+            .any(|candidate| candidate.api == "Date"));
+
+        assert_eq!(DATE_NOW.receiver, NativeApiReceiver::Date);
+        assert_eq!(DATE_NOW.kind, NativeApiKind::StaticMethod);
+        assert_eq!(DATE_NOW.arity, 0);
+        assert_eq!(DATE_NOW.authority, NativeApiAuthority::AmbientTime);
+        assert_eq!(DATE_NOW.validation.effect, NativeApiEffect::ReadsWallClock);
+        assert_eq!(DATE_NOW.validation.receiver_semantics, "date-static");
+        assert!(DATE_NOW.fixtures.contains(&"authority-boundary"));
+
+        for row in [DATE_NOW, DATE_PARSE, DATE_UTC] {
+            assert_eq!(row.receiver, NativeApiReceiver::Date);
+            assert_eq!(row.kind, NativeApiKind::StaticMethod);
+            assert_eq!(row.registration.property, row.property);
+            assert_eq!(row.registration.writable, true);
+            assert_eq!(row.registration.enumerable, false);
+            assert_eq!(row.registration.configurable, true);
+            assert_eq!(row.registration.constructor, false);
+            assert_eq!(row.registration.function_prototype, false);
+            assert_eq!(row.validation.receiver, NativeApiReceiver::Date);
+            assert!(row.ihi.is_none(), "{} must not claim IHI", row.api);
+            assert!(row.jit_ic.is_none(), "{} must not claim JIT", row.api);
+            assert!(
+                row.lejit_expectation.is_none(),
+                "{} must not claim LeJIT",
+                row.api
+            );
+            assert!(row.fixtures.contains(&"consumer-ineligible"));
+            assert!(MANIFEST_ROWS
+                .iter()
+                .any(|candidate| candidate.api == row.api));
+        }
+
+        assert_eq!(DATE_PARSE.arity, 1);
+        assert_eq!(
+            DATE_PARSE.validation.encoding_policy,
+            "selected-iso-parser-policy"
+        );
+        assert_eq!(DATE_UTC.arity, 7);
+        assert_eq!(DATE_UTC.validation.range_window, "timeclip");
+
+        for row in [
+            DATE_GET_TIME,
+            DATE_VALUE_OF,
+            DATE_TO_ISO_STRING,
+            DATE_TO_JSON,
+            DATE_TO_UTC_STRING,
+        ] {
+            assert_eq!(row.receiver, NativeApiReceiver::Date);
+            assert_eq!(row.kind, NativeApiKind::Method);
+            assert_eq!(row.registration.property, row.property);
+            assert_eq!(row.registration.writable, true);
+            assert_eq!(row.registration.enumerable, false);
+            assert_eq!(row.registration.configurable, true);
+            assert_eq!(row.registration.constructor, false);
+            assert_eq!(row.registration.function_prototype, false);
+            assert_eq!(row.validation.receiver, NativeApiReceiver::Date);
+            assert_eq!(row.validation.receiver_semantics, "date-instance");
+            assert!(row.ihi.is_none(), "{} must not claim IHI", row.api);
+            assert!(row.jit_ic.is_none(), "{} must not claim JIT", row.api);
+            assert!(
+                row.lejit_expectation.is_none(),
+                "{} must not claim LeJIT",
+                row.api
+            );
+            assert!(row.fixtures.contains(&"consumer-ineligible"));
+            assert!(MANIFEST_ROWS
+                .iter()
+                .any(|candidate| candidate.api == row.api));
+        }
+
+        assert_eq!(DATE_TO_JSON.arity, 1);
+        assert_eq!(
+            DATE_TO_JSON.returns,
+            &[NativeApiDomain::String, NativeApiDomain::Null]
+        );
+        assert_eq!(DATE_TO_ISO_STRING.validation.range_window, "timeclip");
+        assert!(!MANIFEST_ROWS
+            .iter()
+            .any(|candidate| candidate.api == "Date.prototype.toString"));
+
+        for row in [
+            DATE_GET_UTC_FULL_YEAR,
+            DATE_GET_UTC_MONTH,
+            DATE_GET_UTC_DATE,
+            DATE_GET_UTC_DAY,
+            DATE_GET_UTC_HOURS,
+            DATE_GET_UTC_MINUTES,
+            DATE_GET_UTC_SECONDS,
+            DATE_GET_UTC_MILLISECONDS,
+        ] {
+            assert_eq!(row.receiver, NativeApiReceiver::Date);
+            assert_eq!(row.kind, NativeApiKind::Method);
+            assert_eq!(row.arity, 0);
+            assert_eq!(row.returns, &[NativeApiDomain::Number]);
+            assert_eq!(row.registration.property, row.property);
+            assert_eq!(row.registration.writable, true);
+            assert_eq!(row.registration.enumerable, false);
+            assert_eq!(row.registration.configurable, true);
+            assert_eq!(row.validation.receiver, NativeApiReceiver::Date);
+            assert_eq!(row.validation.argument_shape, "date-utc-field-read");
+            assert_eq!(row.validation.encoding_policy, "utc-calendar-field");
+            assert_eq!(
+                row.validation.negative_or_infinite_result,
+                NativeApiExceptionalResult::NumberNaN
+            );
+            assert!(row.fixtures.contains(&"utc-field"));
+            assert!(row.ihi.is_none(), "{} must not claim IHI", row.api);
+            assert!(row.jit_ic.is_none(), "{} must not claim JIT", row.api);
+            assert!(
+                row.lejit_expectation.is_none(),
+                "{} must not claim LeJIT",
+                row.api
+            );
+            assert!(MANIFEST_ROWS
+                .iter()
+                .any(|candidate| candidate.api == row.api));
+        }
+
+        for local in [
+            "Date.prototype.getFullYear",
+            "Date.prototype.getMonth",
+            "Date.prototype.getDate",
+            "Date.prototype.getDay",
+            "Date.prototype.getHours",
+            "Date.prototype.getMinutes",
+            "Date.prototype.getSeconds",
+            "Date.prototype.getMilliseconds",
+            "Date.prototype.getTimezoneOffset",
+        ] {
+            assert!(
+                !MANIFEST_ROWS.iter().any(|candidate| candidate.api == local),
+                "{local} must stay routed until local timezone authority closes"
+            );
+        }
+
+        for row in [
+            DATE_SET_TIME,
+            DATE_SET_UTC_FULL_YEAR,
+            DATE_SET_UTC_MONTH,
+            DATE_SET_UTC_DATE,
+            DATE_SET_UTC_HOURS,
+            DATE_SET_UTC_MINUTES,
+            DATE_SET_UTC_SECONDS,
+            DATE_SET_UTC_MILLISECONDS,
+        ] {
+            assert_eq!(row.receiver, NativeApiReceiver::Date);
+            assert_eq!(row.kind, NativeApiKind::Method);
+            assert_eq!(row.returns, &[NativeApiDomain::Number]);
+            assert_eq!(row.registration.property, row.property);
+            assert_eq!(row.registration.writable, true);
+            assert_eq!(row.registration.enumerable, false);
+            assert_eq!(row.registration.configurable, true);
+            assert_eq!(row.validation.receiver, NativeApiReceiver::Date);
+            assert_eq!(row.validation.effect, NativeApiEffect::MutatesDateTimeValue);
+            assert_eq!(row.validation.receiver_semantics, "date-instance");
+            assert_eq!(row.validation.range_window, "timeclip");
+            assert!(row.fixtures.contains(&"mutation-return"));
+            assert!(row.ihi.is_none(), "{} must not claim IHI", row.api);
+            assert!(row.jit_ic.is_none(), "{} must not claim JIT", row.api);
+            assert!(
+                row.lejit_expectation.is_none(),
+                "{} must not claim LeJIT",
+                row.api
+            );
+            assert!(MANIFEST_ROWS
+                .iter()
+                .any(|candidate| candidate.api == row.api));
+        }
+        assert_eq!(DATE_SET_TIME.arity, 1);
+        assert_eq!(
+            DATE_SET_TIME.validation.argument_shape,
+            "date-set-timevalue"
+        );
+        assert_eq!(DATE_SET_UTC_FULL_YEAR.arity, 3);
+        assert_eq!(DATE_SET_UTC_HOURS.arity, 4);
+        assert_eq!(
+            DATE_SET_UTC_HOURS.validation.argument_shape,
+            "date-utc-field-set"
+        );
+
+        for local in [
+            "Date.prototype.setFullYear",
+            "Date.prototype.setMonth",
+            "Date.prototype.setDate",
+            "Date.prototype.setHours",
+            "Date.prototype.setMinutes",
+            "Date.prototype.setSeconds",
+            "Date.prototype.setMilliseconds",
+            "Date.prototype.getYear",
+            "Date.prototype.setYear",
+        ] {
+            assert!(
+                !MANIFEST_ROWS.iter().any(|candidate| candidate.api == local),
+                "{local} must stay routed until local timezone authority closes"
+            );
+        }
+    }
+
+    #[test]
     fn arraybuffer_lifecycle_manifest_rows_are_generated_checked_and_fast_path_ineligible() {
+        assert_eq!(
+            ARRAYBUFFER_CONSTRUCTOR.receiver,
+            NativeApiReceiver::ArrayBuffer
+        );
+        assert_eq!(ARRAYBUFFER_CONSTRUCTOR.kind, NativeApiKind::Constructor);
+        assert_eq!(ARRAYBUFFER_CONSTRUCTOR.arity, 1);
+        assert_eq!(ARRAYBUFFER_CONSTRUCTOR.registration.property, "ArrayBuffer");
+        assert_eq!(ARRAYBUFFER_CONSTRUCTOR.registration.length, 1);
+        assert_eq!(ARRAYBUFFER_CONSTRUCTOR.registration.writable, true);
+        assert_eq!(ARRAYBUFFER_CONSTRUCTOR.registration.enumerable, false);
+        assert_eq!(ARRAYBUFFER_CONSTRUCTOR.registration.configurable, true);
+        assert_eq!(ARRAYBUFFER_CONSTRUCTOR.registration.constructor, true);
+        assert_eq!(
+            ARRAYBUFFER_CONSTRUCTOR.registration.function_prototype,
+            true
+        );
+        assert_eq!(
+            ARRAYBUFFER_CONSTRUCTOR.validation.receiver,
+            NativeApiReceiver::ArrayBuffer
+        );
+        assert_eq!(
+            ARRAYBUFFER_CONSTRUCTOR.validation.receiver_semantics,
+            "arraybuffer-construct-only"
+        );
+        assert_eq!(
+            ARRAYBUFFER_CONSTRUCTOR.returns,
+            &[NativeApiDomain::ArrayBuffer]
+        );
+        assert!(ARRAYBUFFER_CONSTRUCTOR.ihi.is_none());
+        assert!(ARRAYBUFFER_CONSTRUCTOR.jit_ic.is_none());
+        assert!(ARRAYBUFFER_CONSTRUCTOR.lejit_expectation.is_none());
+        assert!(ARRAYBUFFER_CONSTRUCTOR
+            .fixtures
+            .contains(&"consumer-ineligible"));
+        assert!(MANIFEST_ROWS
+            .iter()
+            .any(|candidate| candidate.api == "ArrayBuffer"));
+
+        for row in [
+            ARRAYBUFFER_BYTE_LENGTH,
+            ARRAYBUFFER_MAX_BYTE_LENGTH,
+            ARRAYBUFFER_DETACHED,
+            ARRAYBUFFER_RESIZABLE,
+        ] {
+            assert_eq!(row.receiver, NativeApiReceiver::ArrayBuffer);
+            assert_eq!(row.kind, NativeApiKind::Accessor);
+            assert_eq!(row.arity, 0);
+            assert_eq!(row.registration.property, row.property);
+            assert_eq!(row.registration.length, 0);
+            assert_eq!(row.registration.writable, false);
+            assert_eq!(row.registration.enumerable, false);
+            assert_eq!(row.registration.configurable, true);
+            assert_eq!(row.registration.constructor, false);
+            assert_eq!(row.registration.function_prototype, false);
+            assert_eq!(row.validation.receiver, NativeApiReceiver::ArrayBuffer);
+            assert_eq!(
+                row.validation.receiver_semantics,
+                "arraybuffer-lifecycle-accessor"
+            );
+            assert_eq!(row.validation.effect, NativeApiEffect::Pure);
+            assert!(row.ihi.is_none(), "{} must not claim IHI", row.api);
+            assert!(row.jit_ic.is_none(), "{} must not claim JIT", row.api);
+            assert!(
+                row.lejit_expectation.is_none(),
+                "{} must not claim LeJIT",
+                row.api
+            );
+            assert!(row.fixtures.contains(&"consumer-ineligible"));
+            assert!(MANIFEST_ROWS
+                .iter()
+                .any(|candidate| candidate.api == row.api));
+        }
+        assert_eq!(ARRAYBUFFER_BYTE_LENGTH.returns, &[NativeApiDomain::Number]);
+        assert_eq!(
+            ARRAYBUFFER_MAX_BYTE_LENGTH.returns,
+            &[NativeApiDomain::Number]
+        );
+        assert_eq!(ARRAYBUFFER_DETACHED.returns, &[NativeApiDomain::Boolean]);
+        assert_eq!(ARRAYBUFFER_RESIZABLE.returns, &[NativeApiDomain::Boolean]);
+
+        assert_eq!(
+            SHAREDARRAYBUFFER_CONSTRUCTOR.receiver,
+            NativeApiReceiver::SharedArrayBuffer
+        );
+        assert_eq!(
+            SHAREDARRAYBUFFER_CONSTRUCTOR.kind,
+            NativeApiKind::Constructor
+        );
+        assert_eq!(SHAREDARRAYBUFFER_CONSTRUCTOR.registration.constructor, true);
+        assert_eq!(
+            SHAREDARRAYBUFFER_CONSTRUCTOR
+                .registration
+                .function_prototype,
+            true
+        );
+        assert_eq!(
+            SHAREDARRAYBUFFER_CONSTRUCTOR.returns,
+            &[NativeApiDomain::SharedArrayBuffer]
+        );
+        assert_eq!(SHAREDARRAYBUFFER_BYTE_LENGTH.kind, NativeApiKind::Accessor);
+        assert_eq!(SHAREDARRAYBUFFER_BYTE_LENGTH.registration.writable, false);
+        assert_eq!(
+            SHAREDARRAYBUFFER_BYTE_LENGTH.returns,
+            &[NativeApiDomain::Number]
+        );
+        assert_eq!(SHAREDARRAYBUFFER_SLICE.kind, NativeApiKind::Method);
+        assert_eq!(SHAREDARRAYBUFFER_SLICE.arity, 2);
+        assert_eq!(
+            SHAREDARRAYBUFFER_SLICE.returns,
+            &[NativeApiDomain::SharedArrayBuffer]
+        );
+        for row in [
+            SHAREDARRAYBUFFER_CONSTRUCTOR,
+            SHAREDARRAYBUFFER_BYTE_LENGTH,
+            SHAREDARRAYBUFFER_SLICE,
+        ] {
+            assert_eq!(row.receiver, NativeApiReceiver::SharedArrayBuffer);
+            assert_eq!(
+                row.validation.receiver,
+                NativeApiReceiver::SharedArrayBuffer
+            );
+            assert!(row.ihi.is_none(), "{} must not claim IHI", row.api);
+            assert!(row.jit_ic.is_none(), "{} must not claim JIT", row.api);
+            assert!(
+                row.lejit_expectation.is_none(),
+                "{} must not claim LeJIT",
+                row.api
+            );
+            assert!(row.fixtures.contains(&"consumer-ineligible"));
+            assert!(MANIFEST_ROWS
+                .iter()
+                .any(|candidate| candidate.api == row.api));
+        }
+
         for row in [
             ARRAYBUFFER_IS_VIEW,
             ARRAYBUFFER_SLICE,
@@ -9814,5 +11820,65 @@ mod tests {
             actual,
             r#"{"ctorShape":[["ArrayBuffer","function",1,true,false,true,"ok",true,false,false],["SharedArrayBuffer","function",1,true,false,true,"ok",true,false,false],["isView","function",1,true,false,true,"TypeError",false,false,false]],"protoShape":[["slice","function",2,true,false,true,"TypeError",false,false,false],["resize","function",1,true,false,true,"TypeError",false,false,false],["transfer","function",0,true,false,true,"TypeError",false,false,false],["transferToFixedLength","function",0,true,false,true,"TypeError",false,false,false]],"getterShape":[["byteLength","function",0,false,false,true,"TypeError",false,true,false],["maxByteLength","function",0,false,false,true,"TypeError",false,true,false],["detached","function",0,false,false,true,"TypeError",false,true,false],["resizable","function",0,false,false,true,"TypeError",false,true,false]],"allocation":[4,true,true,true,false,[2,3],false,2],"errors":["TypeError","RangeError","RangeError","TypeError","TypeError"],"detach":[0,"TypeError","TypeError",true,0,null],"lifecycle":[[4,12,true,true],null,[8,12,true,true],[6,12,true,true],[0,true],[2,2,false,true,true]],"sab":[4,true,"function","DataCloneError"]}"#
         );
+    }
+
+    #[test]
+    fn math_data_property_manifest_rows_are_non_callable_facts() {
+        assert_eq!(DATA_PROPERTY_MANIFEST_ROWS.len(), 9);
+        assert!(!MANIFEST_ROWS.iter().any(|row| row.api == "Math.E"));
+        assert!(!MANIFEST_ROWS
+            .iter()
+            .any(|row| row.api == "Math[Symbol.toStringTag]"));
+
+        let numeric = [
+            ("Math.E", "E", "4005bf0a8b145769"),
+            ("Math.LN10", "LN10", "40026bb1bbb55516"),
+            ("Math.LN2", "LN2", "3fe62e42fefa39ef"),
+            ("Math.LOG10E", "LOG10E", "3fdbcb7b1526e50e"),
+            ("Math.LOG2E", "LOG2E", "3ff71547652b82fe"),
+            ("Math.PI", "PI", "400921fb54442d18"),
+            ("Math.SQRT1_2", "SQRT1_2", "3fe6a09e667f3bcd"),
+            ("Math.SQRT2", "SQRT2", "3ff6a09e667f3bcd"),
+        ];
+        for (api, property, bits) in numeric {
+            let row = DATA_PROPERTY_MANIFEST_ROWS
+                .iter()
+                .find(|row| row.api == api)
+                .expect("missing Math numeric data property row");
+            assert_eq!(row.receiver, NativeApiReceiver::Math);
+            assert_eq!(row.kind, NativeApiKind::DataProperty);
+            assert_eq!(row.property, property);
+            assert_eq!(
+                row.data_property.property_key_kind,
+                NativeApiPropertyKeyKind::String
+            );
+            assert_eq!(
+                row.data_property.value_domain,
+                NativeApiDataValueDomain::Number
+            );
+            assert_eq!(row.data_property.number_bits, bits);
+            assert!(!row.data_property.writable);
+            assert!(!row.data_property.enumerable);
+            assert!(!row.data_property.configurable);
+            assert!(row.fixtures.contains(&"consumer-ineligible"));
+        }
+
+        let tag = DATA_PROPERTY_MANIFEST_ROWS
+            .iter()
+            .find(|row| row.api == "Math[Symbol.toStringTag]")
+            .expect("missing Math @@toStringTag data property row");
+        assert_eq!(tag.property, "Symbol.toStringTag");
+        assert_eq!(
+            tag.data_property.property_key_kind,
+            NativeApiPropertyKeyKind::WellKnownSymbol
+        );
+        assert_eq!(
+            tag.data_property.value_domain,
+            NativeApiDataValueDomain::String
+        );
+        assert_eq!(tag.data_property.string_value, "Math");
+        assert!(!tag.data_property.writable);
+        assert!(!tag.data_property.enumerable);
+        assert!(tag.data_property.configurable);
     }
 }

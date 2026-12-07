@@ -533,7 +533,7 @@ fn is_module_exports(e: &Expr) -> bool {
 
 fn member_prop_name(p: &MemberProperty) -> Option<String> {
     match p {
-        MemberProperty::Identifier { name, .. } => Some(name.clone()),
+        MemberProperty::Identifier { name, .. } => Some(name.to_string()),
         MemberProperty::Computed { expr, .. } => {
             if let Expr::StringLiteral { value, .. } = expr {
                 Some(value.clone())
@@ -1423,8 +1423,69 @@ fn skip_js_comment_or_string(bytes: &[u8], i: usize) -> Option<usize> {
             }
             Some(bytes.len())
         }
+        b'/' if looks_like_regex_literal(bytes, i) => Some(skip_regex_literal(bytes, i)),
         _ => None,
     }
+}
+
+fn looks_like_regex_literal(bytes: &[u8], slash: usize) -> bool {
+    let mut i = slash;
+    while i > 0 {
+        i -= 1;
+        if bytes[i].is_ascii_whitespace() {
+            continue;
+        }
+        return matches!(
+            bytes[i],
+            b'(' | b'['
+                | b'{'
+                | b','
+                | b'='
+                | b':'
+                | b';'
+                | b'!'
+                | b'?'
+                | b'&'
+                | b'|'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'%'
+                | b'~'
+                | b'^'
+                | b'<'
+                | b'>'
+        );
+    }
+    true
+}
+
+fn skip_regex_literal(bytes: &[u8], slash: usize) -> usize {
+    let mut i = slash + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.saturating_add(2),
+            b'[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                return i;
+            }
+            b'\n' | b'\r' => return i,
+            _ => i += 1,
+        }
+    }
+    i
 }
 
 fn skip_quoted(bytes: &[u8], i: usize, quote: u8) -> usize {
@@ -1556,6 +1617,24 @@ mod tests {
         );
         assert!(s.module_exports_reassigned);
         assert_eq!(s.named, vec!["Service"]);
+    }
+
+    #[test]
+    fn source_scan_preserves_object_literal_exports_after_regex_literals() {
+
+        let s = extract_static_export_shape_from_cjs_source(
+            r#"const internal = /file="[^"]*"/g;
+               module.exports = { assertSnapshot, spawnAndAssert, defaultTransform };"#,
+        );
+        assert!(s.module_exports_reassigned);
+        assert_eq!(
+            s.named,
+            vec![
+                "assertSnapshot".to_string(),
+                "spawnAndAssert".to_string(),
+                "defaultTransform".to_string(),
+            ]
+        );
     }
 
     #[test]

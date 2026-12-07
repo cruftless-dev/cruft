@@ -75,7 +75,6 @@ static CALENDAR_BCP47: &[&str] = &[
     "islamic-umalqura",
     "iso8601",
     "japanese",
-    "orthodox",
     "persian",
     "roc",
 ];

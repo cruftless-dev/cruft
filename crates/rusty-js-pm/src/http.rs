@@ -184,7 +184,7 @@ fn exchange(
     );
     session
         .send_application_data(&request)
-        .map_err(|e| HttpError::Tls(format!("send: {e:?}")))?;
+        .map_err(|e| HttpError::Tls(format!("send: {}", e.external_message())))?;
 
     let mut raw = Vec::<u8>::new();
     let mut accumulator = Vec::<u8>::new();
@@ -204,7 +204,7 @@ fn exchange(
             }
             Err(rusty_tls::record::TlsError::CloseNotify) => break,
             Err(rusty_tls::record::TlsError::UnexpectedEnd) => break,
-            Err(e) => return Err(HttpError::Tls(format!("recv: {e:?}"))),
+            Err(e) => return Err(HttpError::Tls(format!("recv: {}", e.external_message()))),
         }
     }
     parse_response(&raw).map_err(|e| HttpError::Codec(format!("{e:?}")))
@@ -245,8 +245,14 @@ fn pm_http_get_raw(url: &str, accept: &str) -> Result<rusty_http_codec::ParsedRe
     if dbg {
         eprintln!("[pm_http_get] connecting → {}:{}", u.host, u.port);
     }
-    let mut session = tls_connect(&u.host, u.port, &trust_store)
-        .map_err(|e| HttpError::Tls(format!("connect {}:{}: {e:?}", u.host, u.port)))?;
+    let mut session = tls_connect(&u.host, u.port, &trust_store).map_err(|e| {
+        HttpError::Tls(format!(
+            "connect {}:{}: {}",
+            u.host,
+            u.port,
+            e.external_message()
+        ))
+    })?;
     if dbg {
         eprintln!("[pm_http_get] handshake OK");
     }

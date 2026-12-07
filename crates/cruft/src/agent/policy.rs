@@ -3,7 +3,9 @@ use super::integrity::agent_integrity_for_path;
 use super::model::agent_load_model_fixture;
 use super::named_network::agent_load_osv_fixture;
 use super::run::{agent_load_event_schema, agent_validate_run_id};
-use super::tools::{agent_validate_fs_read_pattern, is_agent_builtin_tool_specifier};
+use super::tools::{
+    agent_tool_method_json, agent_validate_fs_read_pattern, is_agent_builtin_tool_specifier,
+};
 use crate::{json_escape, json_string_literal};
 use std::process::ExitCode;
 
@@ -1154,6 +1156,16 @@ fn agent_policy_explain_json(
             .map(|v| v.len())
             .unwrap_or(0)
     };
+    let tools = agent_policy_string_array_field(object, "tools").unwrap_or_default();
+    let approval_required_tools =
+        agent_policy_string_array_field(object, "approval_required_tools").unwrap_or_default();
+    let approved_tools =
+        agent_policy_string_array_field(object, "approved_tools").unwrap_or_default();
+    let secrets = agent_policy_string_array_field(object, "secrets").unwrap_or_default();
+    let secret_tools = secrets
+        .iter()
+        .filter_map(|scope| scope.split_once('=').map(|(tool, _)| tool.to_string()))
+        .collect::<Vec<_>>();
     let count_object = |key: &str| {
         object
             .get(key)
@@ -1183,6 +1195,34 @@ fn agent_policy_explain_json(
         count_object("import_hook_integrity")
     ));
     out.push_str("  },\n");
+    out.push_str("  \"effective_tool_manifest\": [");
+    for (i, tool) in tools.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("{\"state\":\"granted\",\"configured\":true,\"method\":");
+        out.push_str(&agent_tool_method_json(tool));
+        out.push_str(",\"approval_required\":");
+        out.push_str(if approval_required_tools.iter().any(|t| t == tool) {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"approved\":");
+        out.push_str(if approved_tools.iter().any(|t| t == tool) {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"secret_scoped\":");
+        out.push_str(if secret_tools.iter().any(|t| t == tool) {
+            "true"
+        } else {
+            "false"
+        });
+        out.push('}');
+    }
+    out.push_str("],\n");
     out.push_str("  \"resolved_paths\": {\n");
     let mut first = true;
     agent_policy_json_path_entry(

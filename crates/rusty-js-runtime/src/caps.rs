@@ -1,5 +1,5 @@
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -87,6 +87,14 @@ impl ModuleId {
             provenance: ModuleProvenance::Builtin,
         }
     }
+
+    pub fn public_url(&self) -> String {
+        self.url
+            .split("#cruft-cjs-prefix=")
+            .next()
+            .unwrap_or(&self.url)
+            .to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -139,17 +147,34 @@ impl PathPolicy {
     }
 }
 
-fn path_allowed_for_fs_op(policy: &PathPolicy, path: &std::path::Path) -> bool {
-    if policy.allows(path) {
-        return true;
+fn canonical_fs_target(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
+        return Some(canonical);
     }
-    if path.is_absolute() {
-        return false;
+
+    let mut ancestor = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let mut target = canonical;
+            for component in suffix.iter().rev() {
+                target.push(component);
+            }
+            return Some(target);
+        }
+        let name = ancestor.file_name()?.to_os_string();
+        suffix.push(name);
+        ancestor = ancestor.parent()?;
     }
-    std::env::current_dir()
-        .ok()
-        .map(|cwd| policy.allows(&cwd.join(path)))
-        .unwrap_or(false)
+}
+
+fn path_allowed_for_fs_op(policy: &PathPolicy, path: &Path) -> bool {
+    canonical_fs_target(path).is_some_and(|target| policy.allows(&target))
 }
 
 #[derive(Debug, Clone)]
@@ -343,13 +368,15 @@ pub enum SchedulerOp {
     Microtask,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Process {
     pub may_exit: bool,
     pub may_read_cwd: bool,
     pub may_read_pid: bool,
 
     pub may_spawn: bool,
+
+    pub spawn_allowlist: Option<Vec<String>>,
 }
 
 impl Process {
@@ -359,6 +386,7 @@ impl Process {
             may_read_cwd: true,
             may_read_pid: true,
             may_spawn: true,
+            spawn_allowlist: None,
         }
     }
     pub fn none() -> Self {
@@ -367,8 +395,36 @@ impl Process {
             may_read_cwd: false,
             may_read_pid: false,
             may_spawn: false,
+            spawn_allowlist: Some(Vec::new()),
         }
     }
+}
+
+fn canonical_spawn_program(program: &str) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 || candidate.is_absolute() {
+        return std::fs::canonicalize(candidate).ok();
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find_map(|candidate| std::fs::canonicalize(candidate).ok())
+}
+
+fn spawn_allowed_by(cap: &Process, program: &str) -> bool {
+    if !cap.may_spawn {
+        return false;
+    }
+    let Some(allowed) = &cap.spawn_allowlist else {
+        return true;
+    };
+    allowed.iter().any(|entry| {
+        entry == program
+            || matches!(
+                (canonical_spawn_program(entry), canonical_spawn_program(program)),
+                (Some(granted), Some(requested)) if granted == requested
+            )
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -609,7 +665,7 @@ impl AuditLog {
             .map(|d| d.as_micros())
             .unwrap_or(0);
         self.records.push(AuditRecord {
-            caller: caller.url.clone(),
+            caller: caller.public_url(),
             capability,
             operation: op.to_string(),
             timestamp_micros,
@@ -657,7 +713,7 @@ impl CapDispatcher {
     ) {
         if let Ok(mut g) = self.per_module.lock() {
             g.insert(
-                url.to_string(),
+                Self::grant_key(url).to_string(),
                 ModuleGrant {
                     fs,
                     net,
@@ -670,10 +726,18 @@ impl CapDispatcher {
     }
 
     fn module_grant(&self, url: &str) -> Option<ModuleGrant> {
+        let key = Self::grant_key(url);
         self.per_module
             .lock()
             .ok()
-            .and_then(|g| g.get(url).cloned())
+            .and_then(|g| g.get(key).or_else(|| g.get(url)).cloned())
+    }
+
+    fn grant_key(url: &str) -> &str {
+        match url.find("#cruft-cjs-prefix=") {
+            Some(i) => &url[..i],
+            None => url,
+        }
     }
 
     pub fn with_net_grant(mut self, net: Net) -> Self {
@@ -720,7 +784,7 @@ impl CapDispatcher {
                     Err(CapabilityError {
                         capability: "fs",
                         operation: op_desc,
-                        calling_module: caller.url.clone(),
+                        calling_module: caller.public_url(),
                         mode: self.mode,
                         hint: Some(format!(
                             "add to cruft-caps.json: {{ \"fs\": [\"{}\"] }} for fs {action}",
@@ -758,7 +822,7 @@ impl CapDispatcher {
                     Err(CapabilityError {
                         capability: "stdio",
                         operation: op_desc,
-                        calling_module: caller.url.clone(),
+                        calling_module: caller.public_url(),
                         mode: self.mode,
                         hint: Some(format!(
                             "add to cruft-caps.json: {{ \"stdio\": {{ \"{stream}\": true }} }}"
@@ -788,7 +852,7 @@ impl CapDispatcher {
                     ClockResolution::Disabled => Err(CapabilityError {
                         capability: "clock",
                         operation: op_desc,
-                        calling_module: caller.url.clone(),
+                        calling_module: caller.public_url(),
                         mode: self.mode,
                         hint: Some(
                             "no cruft-caps.json grant surface exists for clock yet; avoid clock access or run outside --sealed".into(),
@@ -821,7 +885,7 @@ impl CapDispatcher {
                     Err(CapabilityError {
                         capability: "scheduler",
                         operation: op_desc,
-                        calling_module: caller.url.clone(),
+                        calling_module: caller.public_url(),
                         mode: self.mode,
                         hint: Some(format!(
                             "no cruft-caps.json grant surface exists for scheduler {kind} yet; avoid scheduler access or run outside --sealed"
@@ -842,13 +906,15 @@ impl CapDispatcher {
             ProcessOp::Exit(_) => c.may_exit,
             ProcessOp::ReadCwd => c.may_read_cwd,
             ProcessOp::ReadPid => c.may_read_pid,
-            ProcessOp::Spawn { .. } => c.may_spawn,
+            ProcessOp::Spawn { program } => spawn_allowed_by(c, program),
         };
         let (allowed, op_desc) = match &op {
             ProcessOp::Exit(c) => (cap.may_exit, format!("exit({c})")),
             ProcessOp::ReadCwd => (cap.may_read_cwd, "cwd()".into()),
             ProcessOp::ReadPid => (cap.may_read_pid, "pid".into()),
-            ProcessOp::Spawn { program } => (cap.may_spawn, format!("spawn({program})")),
+            ProcessOp::Spawn { program } => {
+                (spawn_allowed_by(cap, program), format!("spawn({program})"))
+            }
         };
         self.record_audit(caller, "process", &op_desc);
         match self.mode {
@@ -878,7 +944,7 @@ impl CapDispatcher {
                     Err(CapabilityError {
                         capability: "process",
                         operation: op_desc,
-                        calling_module: caller.url.clone(),
+                        calling_module: caller.public_url(),
                         mode: self.mode,
                         hint: Some(hint),
                     })
@@ -923,7 +989,7 @@ impl CapDispatcher {
                     Err(CapabilityError {
                         capability: "env",
                         operation: op_desc,
-                        calling_module: caller.url.clone(),
+                        calling_module: caller.public_url(),
                         mode: self.mode,
                         hint: Some(hint),
                     })
@@ -953,7 +1019,7 @@ impl CapDispatcher {
                     Err(CapabilityError {
                         capability: "net",
                         operation: op_desc,
-                        calling_module: caller.url.clone(),
+                        calling_module: caller.public_url(),
                         mode: self.mode,
                         hint: Some(op.hint()),
                     })
@@ -981,7 +1047,7 @@ impl CapDispatcher {
             CapMode::SealedDeps | CapMode::Sealed => Err(CapabilityError {
                 capability: "native-addon",
                 operation: op_desc,
-                calling_module: caller.url.clone(),
+                calling_module: caller.public_url(),
                 mode: self.mode,
                 hint: Some(
                     ".node native addons execute arbitrary host code; run outside sealed modes"
@@ -1186,6 +1252,28 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].capability, "fs");
         assert!(records[0].operation.contains("/etc/passwd"));
+    }
+
+    #[test]
+    fn cjs_diagnostic_fragment_is_not_exposed_in_audit_or_denial_callers() {
+        let caller =
+            ModuleId::dependency("file:///proj/node_modules/pkg/index.js#cruft-cjs-prefix=36");
+
+        let audit = CapDispatcher::audit_mode();
+        audit
+            .require_fs(&Fs::none(), FsOp::Read("/data/x".into()), &caller)
+            .expect("audit mode permits the effect");
+        let records = audit.drain_audit();
+        assert_eq!(records[0].caller, "file:///proj/node_modules/pkg/index.js");
+
+        let sealed = CapDispatcher::new(CapMode::Sealed);
+        let denial = sealed
+            .require_fs(&Fs::none(), FsOp::Read("/data/x".into()), &caller)
+            .expect_err("sealed mode denies the ungranted effect");
+        assert_eq!(
+            denial.calling_module,
+            "file:///proj/node_modules/pkg/index.js"
+        );
     }
 
     #[test]
